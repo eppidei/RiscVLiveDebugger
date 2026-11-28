@@ -49,7 +49,7 @@ RiscVLiveDebugger/
 ├── ocd_backend.py           # OpenOCD TCP socket client, colorized console launcher, .map & .lst parsers
 ├── widgets_telemetry.py     # BaseWidget (drag/resize/scrollbars), VarSlider, EnumSelector, ReadMonitor, Plotter, Loader, AliveLight
 ├── widgets_breakpoints.py   # BaseBreakpointWidget, BreakOnFunc, BreakOnLine, BreakOnVar
-├── widgets_roi.py           # RegionSelectorWidget (2D rectangular region selector & linear formula evaluator)
+├── widgets_roi.py           # RoiCropWidget (2D rectangular region selector & linear formula evaluator)
 ├── requirements.txt         # customtkinter, matplotlib
 ├── README.md
 ├── LICENSE                  # Apache 2.0
@@ -66,7 +66,7 @@ RiscVLiveDebugger/
                                         |
                       Local TCP Socket (Port 6666 / TCL IPC)
 - Thread-safe Mutex Lock (self.jtag_lock)
-- Atomic Halt -> Read/Write -> Resume (Telemetry & Batch Sync)
+- Atomic Halt -> Read/Write -> Resume (Telemetry, Batch Sync & Aligned Plots)
 - Hardware Trigger -> Full RAM Snapshot (Breakpoints)
                                         |
 +---------------------------------------v---------------------------------------+
@@ -113,7 +113,7 @@ The GUI resolves variable addresses automatically by parsing the GNU Linker `.ma
 ### 3. When Uncached Memory (LSRAM) Is Strictly Necessary (Hardware Cache Barrier)
 On Microchip Mi-V cores, OpenOCD accesses memory when halted by injecting RISC-V load/store instructions (`lw`/`sw`) into the **Debug Program Buffer** and executing them **through the halted CPU's own Load/Store Unit (LSU)**. Because OpenOCD's memory accesses travel through the **exact same L1 Data Cache (D-Cache)** as your firmware:
 
-- **CPU-Only Control Variables (Cached RAM Works):** Global `volatile` variables written by the GUI (`VarSlider`, `EnumSelectorWidget`) and read exclusively by the CPU remain naturally coherent even in cached RAM. OpenOCD writes through the halted CPU's LSU directly into the D-Cache; when the CPU resumes, `volatile` forces a load instruction that hits the updated D-Cache line.
+- **CPU-Only Control Variables (Cached RAM Works):** Global `volatile` variables written by the GUI (`VarSlider`, `EnumSelectorWidget`, `RoiCropWidget`) and read exclusively by the CPU remain naturally coherent even in cached RAM. OpenOCD writes through the halted CPU's LSU directly into the D-Cache; when the CPU resumes, `volatile` forces a load instruction that hits the updated D-Cache line.
 - **FPGA Fabric / DMA Monitor Variables (Uncached LSRAM Mandatory):** If a monitored variable or buffer (e.g., hardware counters, DMA transfer buffers, status words, or shared memory windows) is updated by **FPGA fabric logic (AXI4 master / DMA)** rather than the CPU, the CPU's D-Cache will hold stale lines. Placing those buffers in **uncached LSRAM** (typically mapped at `0x60000000` on PolarFire Mi-V designs) forces the CPU's LSU to bypass the D-Cache and read physical memory directly.
 - **Deterministic Cache Footprint for Large Dumps:** Placing large arrays read by the **Memory Block Plotter** into uncached LSRAM prevents JTAG block dumps from evicting time-critical firmware data out of the D-Cache (cache thrashing).
 
@@ -197,8 +197,19 @@ Every widget on the dashboard is a movable, resizable 2D tile snapped to a `20 p
 - **Resize Tile (`◢` Bottom-Right Grip):** Drag the bottom-right corner to resize any widget horizontally or vertically. Internal plots, sliders, and scrollable lists scale automatically.
 - **Automatic Viewport Sliding Bars (`BaseWidget`):** Whenever a tile is resized narrower or shorter than its content (for example, when the red `X` delete button or right-side controls are pushed past the tile edge), horizontal and/or vertical scrollbars appear automatically inside the tile along with mouse-wheel scrolling and a right-click **Delete Widget** fallback menu.
 - **Save / Load Layout (`layout.json`):** Saves all active widgets, their configured symbols/parameters, and their exact `(x, y, width, height)` geometry coordinates.
-- **Sync from Target (`Sync from Target`):** Manually reads live target RAM values for write-capable widgets (`VarSlider`, `EnumSelectorWidget`, and `RegionSelectorWidget`, excluding `MemFileLoader`) in a single coherent halt/read/resume pass so loaded layouts reflect actual software state without overwriting presets automatically on load. Also available via right-click on individual write-capable widgets.
-- **Align Plots (`Align Plots`):** Synchronizes active `ReadMonitor` plots running in `Auto` mode to the oldest running master plot—pre-padding newer traces with `NaN` so they start plotting at the master's current X coordinate, adopting the master's buffer and interval, and polling all aligned plots together in a single JTAG halt cycle.
+
+### Toolbar Synchronization Controls
+
+#### Sync Write Widgets (`Sync from Target`)
+- **Explicit User-Triggered Pull:** Loading a `.json` layout initializes write-capable widgets to their saved or default values without automatically halting the CPU. Clicking **`Sync from Target`** reads live RAM values from the running target and updates all write-capable widgets (`VarSlider`, `EnumSelectorWidget`, and `RoiCropWidget`, excluding `MemFileLoader`) to match the firmware's current state.
+- **Single-Halt Coherent Batch Read:** Deduplicates all active target addresses across write widgets and reads them in one microsecond `halt ➔ read all ➔ resume` transaction.
+- **Silent UI Updates & Safeguards:** Updates sliders, segmented choice buttons, and 2D region coordinates silently without echoing writes back to RAM. Automatically expands `VarSlider` `[Min, Max]` bounds if firmware holds a value outside the current range, deselects `EnumSelectorWidget` buttons if firmware holds an unmatched value, and reconstructs `RoiCropWidget` bounds via a $4 \times 4$ linear solver.
+- **Per-Widget Sync:** Right-clicking any individual write-capable widget provides a context-menu **`Sync from Target`** option to sync only that widget.
+
+#### Synchronize Plots (`Align Plots`)
+- **Master-Follower X-Axis Alignment:** When multiple `ReadMonitor` widgets have `Plot` and `Auto` enabled at different times, clicking **`Align Plots`** selects the longest-running plot as the reference master and aligns all newer active plots to it.
+- **History Preservation (`NaN` Pre-Padding):** Pre-fills newer plots with `NaN` across the master's existing sample history so the master trace remains intact while newer traces start drawing at the exact current X coordinate, adopting the master's `Buffer` depth and `ms` poll interval.
+- **Single-Halt Lockstep Polling:** Transfers all aligned plots to a unified batch polling loop that samples every aligned variable inside a single `halt ➔ read all ➔ resume` cycle so traces never drift apart on the X axis.
 
 ---
 
