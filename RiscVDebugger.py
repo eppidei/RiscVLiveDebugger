@@ -41,7 +41,7 @@ ctk.set_default_color_theme("blue")
 class ModernOpenOCD_GUI(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.title("PolarFire Live Tuner & Telemetry Dashboard — by Leonardo Di Carlo")
+        self.title("RISC-V Live Tuner & Telemetry Dashboard")
         self.geometry("1180x880")
 
         self.symbol_table = {}
@@ -175,7 +175,7 @@ class ModernOpenOCD_GUI(ctk.CTk):
 
         author_lbl = ctk.CTkLabel(
             footer_frame,
-            text="PolarFire Live Tuner & Telemetry Dashboard  |  Developed by Leonardo Di Carlo",
+            text="RISC-V Live Tuner & Telemetry Dashboard  |  Developed by Leonardo Di Carlo",
             font=("Consolas", 11),
             text_color="#777777",
             anchor="w",
