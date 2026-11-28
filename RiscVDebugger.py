@@ -4,6 +4,7 @@ import os
 import re
 import threading
 import traceback
+from collections import deque
 import customtkinter as ctk
 from tkinter import filedialog
 
@@ -31,7 +32,6 @@ from widgets_breakpoints import (
     BreakOnLineWidget,
     BreakOnVarWidget,
 )
-
 from widgets_roi import RoiCropWidget
 
 ctk.set_appearance_mode("Dark")
@@ -41,7 +41,7 @@ ctk.set_default_color_theme("blue")
 class ModernOpenOCD_GUI(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.title("RISC-V Live Tuner & Telemetry Dashboard")
+        self.title("PolarFire Live Tuner & Telemetry Dashboard — by Leonardo Di Carlo")
         self.geometry("1180x880")
 
         self.symbol_table = {}
@@ -53,6 +53,10 @@ class ModernOpenOCD_GUI(ctk.CTk):
         self.target_halted_at_bp = False
         self.abort_transfers = False
         self.ocd_process = None
+
+        self._sync_plot_timer = None
+        self._sync_plot_busy = False
+        self._sync_plot_interval = 500
 
         self.ocd_exe_path = ctk.StringVar()
         self.ocd_cfg_path = ctk.StringVar()
@@ -86,26 +90,34 @@ class ModernOpenOCD_GUI(ctk.CTk):
         file_frame = ctk.CTkFrame(self, fg_color="transparent")
         file_frame.pack(fill="x", padx=20, pady=5)
 
-        ctk.CTkButton(file_frame, text="Upload .map File", width=125, command=self.load_map_file).pack(side="left")
+        ctk.CTkButton(file_frame, text="Upload .map File", width=120, command=self.load_map_file).pack(side="left")
         self.map_label = ctk.CTkLabel(file_frame, text="No .map loaded.", text_color="gray")
-        self.map_label.pack(side="left", padx=(8, 20))
+        self.map_label.pack(side="left", padx=(6, 14))
 
         ctk.CTkButton(
-            file_frame, text="Upload .lst File (Opt)", width=145, fg_color="#37474F", hover_color="#263238", command=self.load_lst_file
+            file_frame, text="Upload .lst File (Opt)", width=140, fg_color="#37474F", hover_color="#263238", command=self.load_lst_file
         ).pack(side="left")
-        self.lst_label = ctk.CTkLabel(file_frame, text="Optional (for Break on Line)", text_color="gray")
-        self.lst_label.pack(side="left", padx=8)
+        self.lst_label = ctk.CTkLabel(file_frame, text="Optional (.lst)", text_color="gray")
+        self.lst_label.pack(side="left", padx=6)
 
-        ctk.CTkButton(file_frame, text="Save Layout", width=90, fg_color="#555555", command=self.save_layout).pack(side="right")
-        ctk.CTkButton(file_frame, text="Load Layout", width=90, fg_color="#555555", command=self.load_layout).pack(side="right", padx=8)
+        ctk.CTkButton(file_frame, text="Save Layout", width=88, fg_color="#555555", command=self.save_layout).pack(side="right")
+        ctk.CTkButton(file_frame, text="Load Layout", width=88, fg_color="#555555", command=self.load_layout).pack(side="right", padx=6)
         ctk.CTkButton(
             file_frame,
             text="Sync from Target",
-            width=125,
+            width=120,
             fg_color="#00838F",
             hover_color="#006064",
             command=self.sync_write_widgets,
-        ).pack(side="right", padx=(8, 0))
+        ).pack(side="right", padx=(6, 0))
+        ctk.CTkButton(
+            file_frame,
+            text="Align Plots",
+            width=92,
+            fg_color="#0277BD",
+            hover_color="#01579B",
+            command=self.align_read_plots,
+        ).pack(side="right", padx=(6, 0))
 
         add_frame = ctk.CTkFrame(self, fg_color="transparent")
         add_frame.pack(fill="x", padx=20, pady=(2, 10))
@@ -163,16 +175,30 @@ class ModernOpenOCD_GUI(ctk.CTk):
 
         author_lbl = ctk.CTkLabel(
             footer_frame,
-            text="RISC-V Live Tuner & Telemetry Dashboard  |  Developed by Leonardo Di Carlo",
+            text="PolarFire Live Tuner & Telemetry Dashboard  |  Developed by Leonardo Di Carlo",
             font=("Consolas", 11),
             text_color="#777777",
             anchor="w",
         )
         author_lbl.pack(side="left")
 
+    def _cancel_sync_plot_timer(self):
+        if self._sync_plot_timer is not None:
+            try:
+                self.after_cancel(self._sync_plot_timer)
+            except Exception:
+                pass
+            self._sync_plot_timer = None
+
     def disable_all_auto_poll(self):
-        """Disables Auto Poll on all instantiated widgets immediately."""
+        """Disables Auto Poll and synchronized plot timers on all instantiated widgets immediately."""
+        self._cancel_sync_plot_timer()
         for widget in self.scrollable_frame.winfo_children():
+            if hasattr(widget, "_plot_synced"):
+                widget._plot_synced = False
+                widget._sync_gen += 1
+            if hasattr(widget, "cancel_poll_timer"):
+                widget.cancel_poll_timer()
             if hasattr(widget, "auto_poll") and widget.auto_poll.get():
                 widget.auto_poll.set(False)
                 if isinstance(widget, AliveLightWidget):
@@ -193,6 +219,187 @@ class ModernOpenOCD_GUI(ctk.CTk):
                     widget.resume_btn.configure(state="disabled")
                 if hasattr(widget, "status_lbl"):
                     widget.status_lbl.configure(text="Status: Disarmed", text_color="gray")
+
+    # --- PLOT X-AXIS ALIGNMENT & SINGLE-HALT LOCKSTEP POLLING ---
+    def align_read_plots(self):
+        """Aligns newer active ReadMonitor plots to the oldest running master plot and locks their polling tick."""
+        self.abort_transfers = False
+
+        raw_candidates = [
+            w for w in self.scrollable_frame.winfo_children()
+            if isinstance(w, ReadMonitor)
+            and w.winfo_exists()
+            and w.show_plot.get()
+            and w.auto_poll.get()
+        ]
+
+        candidates = []
+        for w in raw_candidates:
+            name = w.var_name.get()
+            if w.get_resolved_addr(name):
+                candidates.append(w)
+            else:
+                w.value_label.configure(text="ERR")
+                w.auto_poll.set(False)
+                w._plot_synced = False
+                w.cancel_poll_timer()
+                self.log_msg(f"Align Plots Skip: '{name}' is not a valid map symbol or hex address.")
+
+        if len(candidates) < 2:
+            self.log_msg("Align Plots: Enable both 'Plot' and 'Auto' on at least two valid Read Var widgets first.")
+            return
+
+        self._cancel_sync_plot_timer()
+
+        # Prefer an already-synced active widget as master; otherwise pick the earliest-started widget
+        synced_existing = [w for w in candidates if w._plot_synced and len(w.y_data) > 0]
+        if synced_existing:
+            master = min(synced_existing, key=lambda w: w._poll_start_time)
+        else:
+            master = min(candidates, key=lambda w: w._poll_start_time)
+
+        buf_sz = master.get_buffer_capacity()
+        interval = master.get_poll_interval_ms()
+        master_x = list(master.x_data)
+        master_sample_idx = master._sample_idx
+
+        newly_aligned = 0
+        for w in candidates:
+            w.cancel_poll_timer()
+            w._sync_gen += 1  # Invalidate any stale pre-alignment JTAG read still in flight
+
+            if w is master or (w._plot_synced and list(w.x_data) == master_x):
+                w._plot_synced = True
+                if w.y_data.maxlen != buf_sz:
+                    w.plot_buffer_size.set(str(buf_sz))
+                    w.x_data = deque(w.x_data, maxlen=buf_sz)
+                    w.y_data = deque(w.y_data, maxlen=buf_sz)
+                w.poll_interval.set(str(interval))
+                w.update_plot_visuals()
+            else:
+                w.plot_buffer_size.set(str(buf_sz))
+                w.poll_interval.set(str(interval))
+                w.x_data = deque(master_x, maxlen=buf_sz)
+                w.y_data = deque([float("nan")] * len(master_x), maxlen=buf_sz)
+                w._sample_idx = master_sample_idx
+                w._plot_synced = True
+                w.update_plot_visuals()
+                newly_aligned += 1
+
+        self._sync_plot_interval = interval
+        self.log_msg(
+            f"Aligned {len(candidates)} plots ({newly_aligned} newly joined) to master "
+            f"'{master.var_name.get()}' at X={master_sample_idx} ({interval} ms, buffer={buf_sz})."
+        )
+        self._run_synced_plot_tick()
+
+    def _run_synced_plot_tick(self):
+        self._sync_plot_timer = None
+        if self.abort_transfers:
+            return
+
+        synced_widgets = [
+            w for w in self.scrollable_frame.winfo_children()
+            if isinstance(w, ReadMonitor)
+            and w.winfo_exists()
+            and w._plot_synced
+            and w.auto_poll.get()
+            and w.show_plot.get()
+        ]
+        if not synced_widgets:
+            return
+
+        interval = synced_widgets[0].get_poll_interval_ms()
+        self._sync_plot_interval = interval
+
+        if self._sync_plot_busy:
+            self._sync_plot_timer = self.after(interval, self._run_synced_plot_tick)
+            return
+
+        # Build deduplicated JTAG read batch while keeping per-widget generation tokens
+        widget_jobs = []
+        unique_reads = []
+        seen = set()
+        cmd_map = {"8": "mdb", "16": "mdh", "32": "mdw"}
+
+        for w in synced_widgets:
+            addr = w.get_resolved_addr(w.var_name.get())
+            if not addr:
+                w.value_label.configure(text="ERR")
+                w.auto_poll.set(False)
+                w._plot_synced = False
+                continue
+            v_type = w.var_type.get()
+            mem_cmd = cmd_map.get(v_type.replace("uint", "").replace("int", ""), "mdw")
+            key = (addr, mem_cmd)
+            if key not in seen:
+                seen.add(key)
+                unique_reads.append(key)
+            widget_jobs.append((w, key, w._sync_gen))
+
+        if not widget_jobs:
+            return
+
+        self._sync_plot_busy = True
+
+        def _batch_read_task():
+            outputs = {}
+            try:
+                with self.jtag_lock:
+                    if self.abort_transfers:
+                        return
+                    try:
+                        with OpenOCDSession(timeout=2.5) as ocd:
+                            if self.target_halted_at_bp:
+                                for addr, mem_cmd in unique_reads:
+                                    outputs[(addr, mem_cmd)] = ocd.send(f"{mem_cmd} {addr}")
+                            else:
+                                state = ocd.send("[target current] curstate")
+                                if "halted" in state:
+                                    self.after(0, self.disable_all_auto_poll)
+                                    for addr, mem_cmd in unique_reads:
+                                        outputs[(addr, mem_cmd)] = ocd.send(f"{mem_cmd} {addr}")
+                                else:
+                                    ocd.send("halt; wait_halt")
+                                    try:
+                                        for addr, mem_cmd in unique_reads:
+                                            outputs[(addr, mem_cmd)] = ocd.send(f"{mem_cmd} {addr}")
+                                    finally:
+                                        ocd.send("resume")
+                    except Exception:
+                        return
+
+                if not self.abort_transfers:
+                    def _deliver_batch():
+                        for w, key, gen in widget_jobs:
+                            if w.winfo_exists() and w._plot_synced:
+                                w.process_read_result(
+                                    outputs.get(key, ""),
+                                    sync_gen=gen,
+                                    from_sync_tick=True,
+                                )
+
+                    self.after(0, _deliver_batch)
+            finally:
+                self._sync_plot_busy = False
+                if not self.abort_transfers:
+                    self.after(0, self._schedule_next_synced_tick)
+
+        threading.Thread(target=_batch_read_task, daemon=True).start()
+
+    def _schedule_next_synced_tick(self):
+        if self.abort_transfers or self._sync_plot_timer is not None:
+            return
+        any_active = any(
+            isinstance(w, ReadMonitor)
+            and w.winfo_exists()
+            and w._plot_synced
+            and w.auto_poll.get()
+            and w.show_plot.get()
+            for w in self.scrollable_frame.winfo_children()
+        )
+        if any_active:
+            self._sync_plot_timer = self.after(self._sync_plot_interval, self._run_synced_plot_tick)
 
     def refresh_other_widgets_halted(self):
         for widget in self.scrollable_frame.winfo_children():
@@ -307,7 +514,6 @@ class ModernOpenOCD_GUI(ctk.CTk):
             self.log_msg("Sync: No write-capable widgets on the workspace to sync.")
             return
 
-        # Collect unique (addr, mem_cmd) pairs across all targeted write widgets
         unique_reqs = []
         seen = set()
         active_widgets = []
@@ -419,7 +625,6 @@ class ModernOpenOCD_GUI(ctk.CTk):
                     new_w = cls(self.scrollable_frame, self)
                     new_w._adopt_children_into_viewport()
                     new_w.set_state(state)
-                    # Restore exact (x, y, w, h) AFTER set_state so saved sizes are never overwritten
                     new_w.set_geometry_state(state)
                     loaded_count += 1
                 else:

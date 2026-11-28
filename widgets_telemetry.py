@@ -1,7 +1,9 @@
 # widgets_telemetry.py
+import math
 import re
 import struct
 import threading
+import time
 import tkinter as tk
 from collections import deque
 import customtkinter as ctk
@@ -768,7 +770,7 @@ class EnumSelectorWidget(BaseWidget):
                 )
         finally:
             self._syncing = False
-            
+
     def get_state(self):
         return {
             "widget_type": "enum_selector",
@@ -808,8 +810,15 @@ class ReadMonitor(BaseWidget):
         self.y_min = ctk.StringVar(value="-10")
         self.y_max = ctk.StringVar(value="100")
 
+        self.x_data = deque(maxlen=100)
         self.y_data = deque(maxlen=100)
+        self._sample_idx = 0
+
         self._busy = False
+        self._poll_timer = None
+        self._poll_start_time = 0.0
+        self._plot_synced = False
+        self._sync_gen = 0
 
         config_frame = ctk.CTkFrame(self, fg_color="transparent")
         config_frame.pack(fill="x", padx=10, pady=(4, 4))
@@ -903,6 +912,33 @@ class ReadMonitor(BaseWidget):
         self.canvas = FigureCanvasTkAgg(self.fig, master=self.plot_frame)
         self.canvas.get_tk_widget().pack(fill="both", expand=True, padx=10, pady=(0, 10))
 
+    def get_poll_interval_ms(self) -> int:
+        try:
+            interval = int(self.poll_interval.get())
+            if interval < 50:
+                interval = 50
+                self.poll_interval.set("50")
+            return interval
+        except ValueError:
+            self.poll_interval.set("500")
+            return 500
+
+    def get_buffer_capacity(self) -> int:
+        try:
+            buf_sz = max(10, int(self.plot_buffer_size.get()))
+            return buf_sz
+        except ValueError:
+            self.plot_buffer_size.set("100")
+            return 100
+
+    def cancel_poll_timer(self):
+        if self._poll_timer is not None:
+            try:
+                self.after_cancel(self._poll_timer)
+            except Exception:
+                pass
+            self._poll_timer = None
+
     def _apply_optional_panes(self):
         """Packs or unpacks the bitfield and plot frames inside _inner_frame without resetting custom tile sizes."""
         self._adopt_children_into_viewport()
@@ -938,14 +974,34 @@ class ReadMonitor(BaseWidget):
     def toggle_plot(self):
         self._apply_optional_panes()
         self._recalc_read_tile_height()
+        # If Plot is hidden while part of a synced plot group, hand back to normal individual polling
+        if not self.show_plot.get() and self._plot_synced:
+            self._plot_synced = False
+            if self.auto_poll.get():
+                self.execute_read()
 
     def clear_plot(self):
+        self.x_data.clear()
         self.y_data.clear()
+        self._sample_idx = 0
+        if self._plot_synced:
+            self._plot_synced = False
+            self._sync_gen += 1
+            if self.auto_poll.get():
+                self._poll_start_time = time.monotonic()
+                self.execute_read()
         self.update_plot_visuals()
 
     def toggle_poll(self):
         if self.auto_poll.get():
+            self._poll_start_time = time.monotonic()
+            self._plot_synced = False
+            self._sync_gen += 1
             self.execute_read()
+        else:
+            self._plot_synced = False
+            self._sync_gen += 1
+            self.cancel_poll_timer()
 
     def execute_read(self, halted_only=False):
         if not self.winfo_exists():
@@ -961,22 +1017,19 @@ class ReadMonitor(BaseWidget):
         if not addr:
             self.value_label.configure(text="ERR")
             self.auto_poll.set(False)
+            self._plot_synced = False
+            self.cancel_poll_timer()
             self.app.log_msg(f"Wait: '{name}' is not a valid map symbol or hex address!")
             return
 
-        try:
-            interval = int(self.poll_interval.get())
-            if interval < 50:
-                interval = 50
-                self.poll_interval.set("50")
-        except ValueError:
-            interval = 500
-            self.poll_interval.set("500")
-
+        interval = self.get_poll_interval_ms()
         v_type = self.var_type.get()
         cmd_map = {"8": "mdb", "16": "mdh", "32": "mdw"}
         mem_cmd = cmd_map.get(v_type.replace("uint", "").replace("int", ""), "mdw")
+
         self._busy = True
+        my_gen = self._sync_gen
+        is_manual_while_synced = self._plot_synced and not halted_only
 
         def _read_task():
             try:
@@ -998,7 +1051,14 @@ class ReadMonitor(BaseWidget):
                                     ocd.send("resume")
 
                             if not getattr(self.app, "abort_transfers", False):
-                                self.after(0, lambda: self.process_read_result(read_output))
+                                self.after(
+                                    0,
+                                    lambda: self.process_read_result(
+                                        read_output,
+                                        sync_gen=my_gen,
+                                        skip_plot_append=is_manual_while_synced,
+                                    ),
+                                )
                     except Exception:
                         pass
             finally:
@@ -1006,18 +1066,27 @@ class ReadMonitor(BaseWidget):
                 if (
                     self.winfo_exists()
                     and self.auto_poll.get()
+                    and not self._plot_synced
                     and not halted_only
+                    and my_gen == self._sync_gen
                     and not getattr(self.app, "abort_transfers", False)
                 ):
-                    self.after(interval, self.execute_read)
+                    self._poll_timer = self.after(interval, self.execute_read)
 
         threading.Thread(target=_read_task, daemon=True).start()
 
-    def process_read_result(self, response):
+    def process_read_result(self, response, sync_gen=None, from_sync_tick=False, skip_plot_append=False):
         if not self.winfo_exists():
             return
+        if sync_gen is not None and sync_gen != self._sync_gen:
+            return
 
-        match = re.search(r":\s*([0-9a-fA-F]+)", response)
+        buf_sz = self.get_buffer_capacity()
+        if self.y_data.maxlen != buf_sz:
+            self.x_data = deque(self.x_data, maxlen=buf_sz)
+            self.y_data = deque(self.y_data, maxlen=buf_sz)
+
+        match = re.search(r":\s*([0-9a-fA-F]+)", response or "")
         if match:
             try:
                 raw_val = int(match.group(1), 16)
@@ -1075,32 +1144,50 @@ class ReadMonitor(BaseWidget):
                         else:
                             bf["label"].configure(text="-")
 
-                try:
-                    buf_sz = max(10, int(self.plot_buffer_size.get()))
-                except ValueError:
-                    buf_sz = 100
-
-                if self.y_data.maxlen != buf_sz:
-                    self.y_data = deque(self.y_data, maxlen=buf_sz)
-
-                self.y_data.append(numeric_val)
-
-                if self.show_plot.get():
-                    self.update_plot_visuals()
-
+                if not skip_plot_append:
+                    self.x_data.append(self._sample_idx)
+                    self.y_data.append(numeric_val)
+                    self._sample_idx += 1
+                    if self.show_plot.get():
+                        self.update_plot_visuals()
+                return
             except ValueError:
                 pass
 
+        # Keep synced X-axis indices strictly locked even if a single JTAG response failed to parse
+        if from_sync_tick and not skip_plot_append:
+            self.x_data.append(self._sample_idx)
+            self.y_data.append(float("nan"))
+            self._sample_idx += 1
+            if self.show_plot.get():
+                self.update_plot_visuals()
+
     def update_plot_visuals(self):
-        self.line.set_ydata(self.y_data)
-        self.line.set_xdata(range(len(self.y_data)))
+        xs = list(self.x_data)
+        ys = list(self.y_data)
+        if len(xs) != len(ys):
+            xs = list(range(len(ys)))
+
+        self.line.set_xdata(xs)
+        self.line.set_ydata(ys)
 
         buf_sz = self.y_data.maxlen if self.y_data.maxlen else 100
-        self.ax.set_xlim(0, max(1, buf_sz - 1))
+        if xs and xs[-1] >= buf_sz:
+            x_max = xs[-1]
+            self.ax.set_xlim(x_max - buf_sz + 1, x_max)
+        else:
+            self.ax.set_xlim(0, max(1, buf_sz - 1))
 
         if self.auto_scale.get():
-            self.ax.relim()
-            self.ax.autoscale_view(scalex=False, scaley=True)
+            finite_ys = [v for v in ys if not math.isnan(v)]
+            if finite_ys:
+                ymin, ymax = min(finite_ys), max(finite_ys)
+                if ymin == ymax:
+                    pad = max(1.0, abs(ymin) * 0.1)
+                    self.ax.set_ylim(ymin - pad, ymax + pad)
+                else:
+                    pad = (ymax - ymin) * 0.08
+                    self.ax.set_ylim(ymin - pad, ymax + pad)
         else:
             try:
                 ymin = float(self.y_min.get())
@@ -1151,7 +1238,6 @@ class ReadMonitor(BaseWidget):
                 self.bitfield_rows[i]["name"].set(bf_state.get("name", ""))
                 self.bitfield_rows[i]["range"].set(bf_state.get("range", ""))
 
-        # Apply pane visibility without overwriting custom saved tile height (w, h)
         self._apply_optional_panes()
         if "h" not in state and (self.show_bitfields.get() or self.show_plot.get()):
             self._recalc_read_tile_height()
