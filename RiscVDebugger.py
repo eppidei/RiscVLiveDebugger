@@ -4,6 +4,7 @@ import os
 import re
 import threading
 import traceback
+import tkinter as tk
 from collections import deque
 import customtkinter as ctk
 from tkinter import filedialog
@@ -38,6 +39,81 @@ ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
 
 
+class ToolTip:
+    """Lightweight hover tooltip that adds clarity without taking screen space."""
+
+    def __init__(self, widget, text: str, delay_ms: int = 450):
+        self.widget = widget
+        self.text = text
+        self.delay_ms = delay_ms
+        self._after_id = None
+        self._tip_win = None
+
+        widget.bind("<Enter>", self._on_enter, add="+")
+        widget.bind("<Leave>", self._on_leave, add="+")
+        widget.bind("<ButtonPress>", self._on_leave, add="+")
+
+    def _on_enter(self, _event=None):
+        self._cancel()
+        if self.text:
+            self._after_id = self.widget.after(self.delay_ms, self._show)
+
+    def _on_leave(self, _event=None):
+        self._cancel()
+        self._hide()
+
+    def _cancel(self):
+        if self._after_id is not None:
+            try:
+                self.widget.after_cancel(self._after_id)
+            except Exception:
+                pass
+            self._after_id = None
+
+    def _show(self):
+        self._after_id = None
+        if self._tip_win is not None or not self.text:
+            return
+        try:
+            if not self.widget.winfo_exists():
+                return
+            tw = tk.Toplevel(self.widget)
+            tw.wm_overrideredirect(True)
+            tw.wm_attributes("-topmost", True)
+
+            lbl = tk.Label(
+                tw,
+                text=self.text,
+                bg="#111111",
+                fg="#E0E0E0",
+                font=("Consolas", 10),
+                padx=8,
+                pady=4,
+                justify="left",
+                highlightthickness=1,
+                highlightbackground="#555555",
+            )
+            lbl.pack()
+            tw.update_idletasks()
+
+            tip_w = tw.winfo_reqwidth()
+            screen_w = self.widget.winfo_screenwidth()
+            x = min(self.widget.winfo_rootx() + 8, max(10, screen_w - tip_w - 12))
+            y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+            tw.wm_geometry(f"+{x}+{y}")
+            self._tip_win = tw
+        except tk.TclError:
+            self._tip_win = None
+
+    def _hide(self):
+        if self._tip_win is not None:
+            try:
+                self._tip_win.destroy()
+            except Exception:
+                pass
+            self._tip_win = None
+
+
 class ModernOpenOCD_GUI(ctk.CTk):
     def __init__(self):
         super().__init__()
@@ -57,6 +133,7 @@ class ModernOpenOCD_GUI(ctk.CTk):
         self._sync_plot_timer = None
         self._sync_plot_busy = False
         self._sync_plot_interval = 500
+        self._tooltips = []
 
         self.ocd_exe_path = ctk.StringVar()
         self.ocd_cfg_path = ctk.StringVar()
@@ -66,112 +143,294 @@ class ModernOpenOCD_GUI(ctk.CTk):
         self.build_ui()
         self.log_msg("Ready. Load a .map file (and optional .lst file for Break on Line).")
 
+    def _tip(self, widget, text: str):
+        tp = ToolTip(widget, text)
+        self._tooltips.append(tp)
+        return tp
+
+    def _make_capsule(self, parent, tag_text: str, tag_color: str = "#8A8A8A", border_color: str = "#383838"):
+        """Creates a compact labeled toolbar group capsule."""
+        cap = ctk.CTkFrame(
+            parent,
+            fg_color="#1B1B1B",
+            border_width=1,
+            border_color=border_color,
+            corner_radius=6,
+        )
+        tag = ctk.CTkLabel(
+            cap,
+            text=tag_text,
+            font=("Consolas", 10, "bold"),
+            text_color=tag_color,
+        )
+        tag.pack(side="left", padx=(8, 6), pady=4)
+
+        sep = ctk.CTkFrame(cap, width=1, height=18, fg_color="#333333")
+        sep.pack(side="left", padx=(0, 6), pady=5)
+        return cap
+
     def build_ui(self):
-        ocd_frame = ctk.CTkFrame(self, fg_color="#1E1E1E", border_width=1, border_color="#555555")
-        ocd_frame.pack(fill="x", padx=20, pady=(15, 5))
+        btn_h = 25
 
-        ctk.CTkLabel(ocd_frame, text="OpenOCD Exe:").grid(row=0, column=0, padx=10, pady=5)
-        ctk.CTkEntry(ocd_frame, textvariable=self.ocd_exe_path, width=240).grid(row=0, column=1, padx=5, pady=5)
-        ctk.CTkButton(ocd_frame, text="Browse", width=60, command=self.browse_exe).grid(row=0, column=2, padx=5, pady=5)
+        # =====================================================================
+        # BAR 1: OPENOCD SERVER & TARGET CONNECTION
+        # =====================================================================
+        ocd_frame = ctk.CTkFrame(
+            self,
+            fg_color="#1B1B1B",
+            border_width=1,
+            border_color="#383838",
+            corner_radius=6,
+        )
+        ocd_frame.pack(fill="x", padx=20, pady=(10, 3))
+        ocd_frame.grid_columnconfigure(2, weight=1)
+        ocd_frame.grid_columnconfigure(5, weight=1)
 
-        ctk.CTkLabel(ocd_frame, text="Main CFG:").grid(row=0, column=3, padx=10, pady=5)
-        ctk.CTkEntry(ocd_frame, textvariable=self.ocd_cfg_path, width=240).grid(row=0, column=4, padx=5, pady=5)
-        ctk.CTkButton(ocd_frame, text="Browse", width=60, command=self.browse_cfg).grid(row=0, column=5, padx=5, pady=5)
+        ctk.CTkLabel(
+            ocd_frame, text="OPENOCD", font=("Consolas", 10, "bold"), text_color="#80CBC4"
+        ).grid(row=0, column=0, padx=(10, 6), pady=5)
+
+        ctk.CTkLabel(ocd_frame, text="Exe:").grid(row=0, column=1, padx=(4, 4), pady=5)
+        ctk.CTkEntry(ocd_frame, textvariable=self.ocd_exe_path, width=190, height=26).grid(
+            row=0, column=2, padx=2, pady=5, sticky="ew"
+        )
+        btn_exe = ctk.CTkButton(ocd_frame, text="Browse", width=56, height=26, command=self.browse_exe)
+        btn_exe.grid(row=0, column=3, padx=(2, 10), pady=5)
+        self._tip(btn_exe, "Select openocd executable")
+
+        ctk.CTkLabel(ocd_frame, text="CFG:").grid(row=0, column=4, padx=(4, 4), pady=5)
+        ctk.CTkEntry(ocd_frame, textvariable=self.ocd_cfg_path, width=190, height=26).grid(
+            row=0, column=5, padx=2, pady=5, sticky="ew"
+        )
+        btn_cfg = ctk.CTkButton(ocd_frame, text="Browse", width=56, height=26, command=self.browse_cfg)
+        btn_cfg.grid(row=0, column=6, padx=(2, 12), pady=5)
+        self._tip(btn_cfg, "Select target OpenOCD .cfg script")
 
         self.btn_start_ocd = ctk.CTkButton(
-            ocd_frame, text="Start OpenOCD", fg_color="#00695C", hover_color="#004D40", command=self.toggle_openocd
+            ocd_frame,
+            text="Start OpenOCD",
+            width=112,
+            height=26,
+            fg_color="#00695C",
+            hover_color="#004D40",
+            command=self.toggle_openocd,
         )
-        self.btn_start_ocd.grid(row=0, column=6, padx=15, pady=5)
+        self.btn_start_ocd.grid(row=0, column=7, padx=(4, 6), pady=5)
+        self._tip(self.btn_start_ocd, "Start or stop the local OpenOCD server (port 6666)")
 
-        ctk.CTkButton(
-            ocd_frame, text="Reset CPU", width=80, fg_color="#D84315", hover_color="#BF360C", command=self.reset_target
-        ).grid(row=0, column=7, padx=5, pady=5)
+        btn_rst = ctk.CTkButton(
+            ocd_frame,
+            text="Reset CPU",
+            width=82,
+            height=26,
+            fg_color="#D84315",
+            hover_color="#BF360C",
+            command=self.reset_target,
+        )
+        btn_rst.grid(row=0, column=8, padx=(0, 8), pady=5)
+        self._tip(btn_rst, "Clear all hardware triggers and issue 'reset run'")
 
-        file_frame = ctk.CTkFrame(self, fg_color="transparent")
-        file_frame.pack(fill="x", padx=20, pady=5)
+        # =====================================================================
+        # BAR 2: SYMBOLS  |  LIVE SYNC  |  LAYOUT
+        # =====================================================================
+        mid_bar = ctk.CTkFrame(self, fg_color="transparent")
+        mid_bar.pack(fill="x", padx=20, pady=3)
 
-        ctk.CTkButton(file_frame, text="Upload .map File", width=120, command=self.load_map_file).pack(side="left")
-        self.map_label = ctk.CTkLabel(file_frame, text="No .map loaded.", text_color="gray")
-        self.map_label.pack(side="left", padx=(6, 14))
+        # Group 2A: Firmware Symbols (Left)
+        sym_cap = self._make_capsule(mid_bar, "SYMBOLS", tag_color="#90CAF9")
+        sym_cap.pack(side="left")
 
-        ctk.CTkButton(
-            file_frame, text="Upload .lst File (Opt)", width=140, fg_color="#37474F", hover_color="#263238", command=self.load_lst_file
-        ).pack(side="left")
-        self.lst_label = ctk.CTkLabel(file_frame, text="Optional (.lst)", text_color="gray")
-        self.lst_label.pack(side="left", padx=6)
+        btn_map = ctk.CTkButton(sym_cap, text="Load .map", width=78, height=btn_h, command=self.load_map_file)
+        btn_map.pack(side="left", padx=(0, 5), pady=4)
+        self._tip(btn_map, "Load GNU linker .map file to resolve global variable and function addresses")
 
-        ctk.CTkButton(file_frame, text="Save Layout", width=88, fg_color="#555555", command=self.save_layout).pack(side="right")
-        ctk.CTkButton(file_frame, text="Load Layout", width=88, fg_color="#555555", command=self.load_layout).pack(side="right", padx=6)
-        ctk.CTkButton(
-            file_frame,
+        self.map_label = ctk.CTkLabel(sym_cap, text="No .map", text_color="gray", font=("Consolas", 11))
+        self.map_label.pack(side="left", padx=(0, 10), pady=4)
+        self._map_tip = self._tip(self.map_label, "No .map file loaded")
+
+        btn_lst = ctk.CTkButton(
+            sym_cap,
+            text="Load .lst",
+            width=74,
+            height=btn_h,
+            fg_color="#37474F",
+            hover_color="#263238",
+            command=self.load_lst_file,
+        )
+        btn_lst.pack(side="left", padx=(0, 5), pady=4)
+        self._tip(btn_lst, "Optional: Load disassembly .lst file for C source-line breakpoints")
+
+        self.lst_label = ctk.CTkLabel(sym_cap, text="Opt .lst", text_color="gray", font=("Consolas", 11))
+        self.lst_label.pack(side="left", padx=(0, 8), pady=4)
+        self._lst_tip = self._tip(self.lst_label, "Optional .lst file not loaded")
+
+        # Group 2C: Workspace Layout Geometry & Persistence (Far Right)
+        layout_cap = self._make_capsule(mid_bar, "LAYOUT", tag_color="#B0BEC5")
+        layout_cap.pack(side="right")
+
+        btn_arrange = ctk.CTkButton(
+            layout_cap,
+            text="Arrange",
+            width=66,
+            height=btn_h,
+            fg_color="#455A64",
+            hover_color="#37474F",
+            command=self.arrange_layout,
+        )
+        btn_arrange.pack(side="left", padx=(0, 5), pady=4)
+        self._tip(btn_arrange, "Pack scattered or overlapping widgets neatly into the 2D grid")
+
+        btn_load = ctk.CTkButton(
+            layout_cap,
+            text="Load",
+            width=52,
+            height=btn_h,
+            fg_color="#555555",
+            hover_color="#424242",
+            command=self.load_layout,
+        )
+        btn_load.pack(side="left", padx=(0, 5), pady=4)
+        self._tip(btn_load, "Restore dashboard widgets and 2D tile positions from JSON")
+
+        btn_save = ctk.CTkButton(
+            layout_cap,
+            text="Save",
+            width=52,
+            height=btn_h,
+            fg_color="#555555",
+            hover_color="#424242",
+            command=self.save_layout,
+        )
+        btn_save.pack(side="left", padx=(0, 8), pady=4)
+        self._tip(btn_save, "Save current widgets, parameters, and 2D tile sizes/positions to JSON")
+
+        # Group 2B: Live Target & Plot Synchronization (Middle-Right)
+        sync_cap = self._make_capsule(mid_bar, "LIVE SYNC", tag_color="#4DD0E1")
+        sync_cap.pack(side="right", padx=(0, 8))
+
+        btn_sync = ctk.CTkButton(
+            sync_cap,
             text="Sync from Target",
-            width=120,
+            width=118,
+            height=btn_h,
             fg_color="#00838F",
             hover_color="#006064",
             command=self.sync_write_widgets,
-        ).pack(side="right", padx=(6, 0))
-        ctk.CTkButton(
-            file_frame,
+        )
+        btn_sync.pack(side="left", padx=(0, 5), pady=4)
+        self._tip(btn_sync, "Read live target RAM values into write widgets (Slider, Enum, ROI)")
+
+        btn_align = ctk.CTkButton(
+            sync_cap,
             text="Align Plots",
-            width=92,
+            width=84,
+            height=btn_h,
             fg_color="#0277BD",
             hover_color="#01579B",
             command=self.align_read_plots,
-        ).pack(side="right", padx=(6, 0))
+        )
+        btn_align.pack(side="left", padx=(0, 8), pady=4)
+        self._tip(btn_align, "Align active Auto-Poll Read plots on the X-axis and poll together in one halt")
 
-        add_frame = ctk.CTkFrame(self, fg_color="transparent")
-        add_frame.pack(fill="x", padx=20, pady=(2, 10))
+        # =====================================================================
+        # BAR 3: WIDGET PALETTE GROUPED BY ROLE (MONITOR | WRITE / TUNE | BREAKPOINTS)
+        # =====================================================================
+        palette_bar = ctk.CTkFrame(self, fg_color="transparent")
+        palette_bar.pack(fill="x", padx=20, pady=(3, 6))
 
-        ctk.CTkButton(
-            add_frame, text="+ Read Var", width=85, fg_color="#0277BD", hover_color="#01579B",
+        # Group 3A: Passive Telemetry / Read-Only Monitors
+        mon_cap = self._make_capsule(palette_bar, "MONITOR", tag_color="#64B5F6", border_color="#283B4A")
+        mon_cap.pack(side="left")
+
+        b_read = ctk.CTkButton(
+            mon_cap, text="+ Read Var", width=80, height=btn_h, fg_color="#0277BD", hover_color="#01579B",
             command=lambda: ReadMonitor(self.scrollable_frame, self),
-        ).pack(side="left", padx=(0, 5))
-        ctk.CTkButton(
-            add_frame, text="+ Write Slider", width=92, fg_color="#2E7D32", hover_color="#1B5E20",
-            command=lambda: VarSlider(self.scrollable_frame, self),
-        ).pack(side="left", padx=(0, 5))
-        ctk.CTkButton(
-            add_frame, text="+ Enum Switch", width=98, fg_color="#3F51B5", hover_color="#303F9F",
-            command=lambda: EnumSelectorWidget(self.scrollable_frame, self),
-        ).pack(side="left", padx=(0, 5))
-        ctk.CTkButton(
-            add_frame, text="+ ROI Cropper", width=98, fg_color="#00ACC1", hover_color="#00838F", text_color="black",
-            command=lambda: RoiCropWidget(self.scrollable_frame, self),
-        ).pack(side="left", padx=(0, 5))
-        ctk.CTkButton(
-            add_frame, text="+ Mem Plotter", width=92, fg_color="#8E24AA", hover_color="#6A1B9A",
+        )
+        b_read.pack(side="left", padx=(0, 5), pady=4)
+        self._tip(b_read, "Read single variable with fixed-point scaling, bitfields, and live plot")
+
+        b_plot = ctk.CTkButton(
+            mon_cap, text="+ Mem Plotter", width=92, height=btn_h, fg_color="#8E24AA", hover_color="#6A1B9A",
             command=lambda: MemBlockPlotter(self.scrollable_frame, self),
-        ).pack(side="left", padx=(0, 5))
-        ctk.CTkButton(
-            add_frame, text="+ Mem Loader", width=92, fg_color="#F57C00", hover_color="#E65100",
+        )
+        b_plot.pack(side="left", padx=(0, 5), pady=4)
+        self._tip(b_plot, "Dump and plot contiguous RAM arrays as histogram bars or waveforms")
+
+        b_alive = ctk.CTkButton(
+            mon_cap, text="+ Alive Light", width=84, height=btn_h, fg_color="#FBC02D", hover_color="#F9A825",
+            text_color="black", command=lambda: AliveLightWidget(self.scrollable_frame, self),
+        )
+        b_alive.pack(side="left", padx=(0, 8), pady=4)
+        self._tip(b_alive, "Boolean/heartbeat status indicator lamp (non-zero = TRUE)")
+
+        # Group 3B: Active Target Memory Writers / Tuners
+        wrt_cap = self._make_capsule(palette_bar, "WRITE / TUNE", tag_color="#81C784", border_color="#263E2A")
+        wrt_cap.pack(side="left", padx=8)
+
+        b_slider = ctk.CTkButton(
+            wrt_cap, text="+ Slider", width=68, height=btn_h, fg_color="#2E7D32", hover_color="#1B5E20",
+            command=lambda: VarSlider(self.scrollable_frame, self),
+        )
+        b_slider.pack(side="left", padx=(0, 5), pady=4)
+        self._tip(b_slider, "Debounced continuous numeric write slider")
+
+        b_enum = ctk.CTkButton(
+            wrt_cap, text="+ Enum", width=64, height=btn_h, fg_color="#3F51B5", hover_color="#303F9F",
+            command=lambda: EnumSelectorWidget(self.scrollable_frame, self),
+        )
+        b_enum.pack(side="left", padx=(0, 5), pady=4)
+        self._tip(b_enum, "Discrete mode/choice segmented button writer (ints or floats)")
+
+        b_roi = ctk.CTkButton(
+            wrt_cap, text="+ ROI", width=58, height=btn_h, fg_color="#00ACC1", hover_color="#00838F",
+            text_color="black", command=lambda: RoiCropWidget(self.scrollable_frame, self),
+        )
+        b_roi.pack(side="left", padx=(0, 5), pady=4)
+        self._tip(b_roi, "Interactive 2D rectangular region selector with linear formula outputs")
+
+        b_loader = ctk.CTkButton(
+            wrt_cap, text="+ Mem Loader", width=88, height=btn_h, fg_color="#F57C00", hover_color="#E65100",
             command=lambda: MemFileLoader(self.scrollable_frame, self),
-        ).pack(side="left", padx=(0, 5))
-        ctk.CTkButton(
-            add_frame, text="+ Alive Light", width=86, fg_color="#FBC02D", hover_color="#F9A825", text_color="black",
-            command=lambda: AliveLightWidget(self.scrollable_frame, self),
-        ).pack(side="left", padx=(0, 10))
+        )
+        b_loader.pack(side="left", padx=(0, 8), pady=4)
+        self._tip(b_loader, "Batch-upload .hex/.dat/.txt buffer data into target RAM")
 
-        ctk.CTkButton(
-            add_frame, text="+ Break on Func", width=105, fg_color="#00838F", hover_color="#006064",
+        # Group 3C: Hardware Breakpoints & Watchpoints (CPU Halting)
+        bp_cap = self._make_capsule(palette_bar, "BREAKPOINTS", tag_color="#FF8A65", border_color="#4A2C23")
+        bp_cap.pack(side="left")
+
+        b_bpf = ctk.CTkButton(
+            bp_cap, text="+ Func", width=62, height=btn_h, fg_color="#00838F", hover_color="#006064",
             command=lambda: BreakOnFuncWidget(self.scrollable_frame, self),
-        ).pack(side="left", padx=(0, 5))
-        ctk.CTkButton(
-            add_frame, text="+ Break on Line", width=105, fg_color="#00695C", hover_color="#004D40",
-            command=lambda: BreakOnLineWidget(self.scrollable_frame, self),
-        ).pack(side="left", padx=(0, 5))
-        ctk.CTkButton(
-            add_frame, text="+ Break on Var", width=102, fg_color="#D84315", hover_color="#BF360C",
-            command=lambda: BreakOnVarWidget(self.scrollable_frame, self),
-        ).pack(side="left")
+        )
+        b_bpf.pack(side="left", padx=(0, 5), pady=4)
+        self._tip(b_bpf, "Hardware execution breakpoint on C function entry (.map)")
 
+        b_bpl = ctk.CTkButton(
+            bp_cap, text="+ Line", width=62, height=btn_h, fg_color="#00695C", hover_color="#004D40",
+            command=lambda: BreakOnLineWidget(self.scrollable_frame, self),
+        )
+        b_bpl.pack(side="left", padx=(0, 5), pady=4)
+        self._tip(b_bpl, "Hardware execution breakpoint on source file:line (.lst)")
+
+        b_bpv = ctk.CTkButton(
+            bp_cap, text="+ Var", width=60, height=btn_h, fg_color="#D84315", hover_color="#BF360C",
+            command=lambda: BreakOnVarWidget(self.scrollable_frame, self),
+        )
+        b_bpv.pack(side="left", padx=(0, 8), pady=4)
+        self._tip(b_bpv, "Hardware data watchpoint on variable read/write/access (.map)")
+
+        # =====================================================================
+        # 2D WIDGET WORKSPACE, LOG CONSOLE & FOOTER
+        # =====================================================================
         self.scrollable_frame = ctk.CTkScrollableFrame(self, corner_radius=10)
-        self.scrollable_frame.pack(side="top", fill="both", expand=True, padx=20, pady=5)
+        self.scrollable_frame.pack(side="top", fill="both", expand=True, padx=20, pady=4)
 
         self.log_text = ctk.CTkTextbox(self, height=100, state="disabled", font=("Consolas", 12))
-        self.log_text.pack(pady=(15, 5), padx=20, fill="x")
+        self.log_text.pack(pady=(10, 4), padx=20, fill="x")
 
         footer_frame = ctk.CTkFrame(self, fg_color="transparent")
-        footer_frame.pack(fill="x", padx=20, pady=(0, 10))
+        footer_frame.pack(fill="x", padx=20, pady=(0, 8))
 
         author_lbl = ctk.CTkLabel(
             footer_frame,
@@ -220,6 +479,49 @@ class ModernOpenOCD_GUI(ctk.CTk):
                 if hasattr(widget, "status_lbl"):
                     widget.status_lbl.configure(text="Status: Disarmed", text_color="gray")
 
+    # --- 2D WORKSPACE AUTO-ARRANGE ---
+    def arrange_layout(self):
+        """Packs all active widgets neatly into the 2D grid while preserving sizes and visual order."""
+        tiles = [
+            w for w in self.scrollable_frame.winfo_children()
+            if isinstance(w, BaseWidget) and w.winfo_exists()
+        ]
+        if not tiles:
+            self.log_msg("Arrange Layout: No widgets on the workspace.")
+            return
+
+        # Group roughly aligned horizontal rows (within 50px Y) so left-to-right order is preserved
+        by_y = sorted(tiles, key=lambda w: (w._tile_y, w._tile_x))
+        ordered_tiles = []
+        current_band = [by_y[0]]
+        band_anchor_y = by_y[0]._tile_y
+
+        for w in by_y[1:]:
+            if abs(w._tile_y - band_anchor_y) <= 50:
+                current_band.append(w)
+            else:
+                ordered_tiles.extend(sorted(current_band, key=lambda t: t._tile_x))
+                current_band = [w]
+                band_anchor_y = w._tile_y
+        ordered_tiles.extend(sorted(current_band, key=lambda t: t._tile_x))
+
+        self.scrollable_frame.update_idletasks()
+        placed = []
+        for w in ordered_tiles:
+            nx, ny = w._find_first_free_spot(placed)
+            w._tile_x = int(nx)
+            w._tile_y = int(ny)
+            w.place(x=w._tile_x, y=w._tile_y)
+            w._lift_handles()
+            placed.append(w)
+
+        placed[-1]._update_canvas_height(allow_shrink=True)
+        p_canvas = placed[-1]._get_workspace_canvas()
+        if p_canvas is not None and p_canvas.winfo_exists():
+            p_canvas.yview_moveto(0.0)
+
+        self.log_msg(f"Arranged {len(placed)} widget(s) neatly onto the 2D grid.")
+
     # --- PLOT X-AXIS ALIGNMENT & SINGLE-HALT LOCKSTEP POLLING ---
     def align_read_plots(self):
         """Aligns newer active ReadMonitor plots to the oldest running master plot and locks their polling tick."""
@@ -251,7 +553,6 @@ class ModernOpenOCD_GUI(ctk.CTk):
 
         self._cancel_sync_plot_timer()
 
-        # Prefer an already-synced active widget as master; otherwise pick the earliest-started widget
         synced_existing = [w for w in candidates if w._plot_synced and len(w.y_data) > 0]
         if synced_existing:
             master = min(synced_existing, key=lambda w: w._poll_start_time)
@@ -266,7 +567,7 @@ class ModernOpenOCD_GUI(ctk.CTk):
         newly_aligned = 0
         for w in candidates:
             w.cancel_poll_timer()
-            w._sync_gen += 1  # Invalidate any stale pre-alignment JTAG read still in flight
+            w._sync_gen += 1
 
             if w is master or (w._plot_synced and list(w.x_data) == master_x):
                 w._plot_synced = True
@@ -316,7 +617,6 @@ class ModernOpenOCD_GUI(ctk.CTk):
             self._sync_plot_timer = self.after(interval, self._run_synced_plot_tick)
             return
 
-        # Build deduplicated JTAG read batch while keeping per-widget generation tokens
         widget_jobs = []
         unique_reads = []
         seen = set()
@@ -474,12 +774,14 @@ class ModernOpenOCD_GUI(ctk.CTk):
             self.func_symbols = sym_funcs
 
             fname = os.path.basename(filepath)
+            short_name = (fname[:15] + "…") if len(fname) > 16 else fname
             self.map_label.configure(
-                text=f"{fname} ({len(self.var_symbols)} vars, {len(self.func_symbols)} funcs)",
+                text=f"{short_name} ({len(self.var_symbols)}v/{len(self.func_symbols)}f)",
                 text_color="#4CAF50",
             )
+            self._map_tip.text = f"{fname} — {len(self.var_symbols)} RAM vars, {len(self.func_symbols)} functions"
             self.log_msg(
-                f"Loaded .map: {len(self.var_symbols)} RAM variables and {len(self.func_symbols)} functions ready to scroll & select."
+                f"Loaded .map ({fname}): {len(self.var_symbols)} RAM variables and {len(self.func_symbols)} functions ready."
             )
             self.notify_symbol_files_updated()
         except Exception as e:
@@ -492,8 +794,10 @@ class ModernOpenOCD_GUI(ctk.CTk):
         try:
             self.lst_table = parse_lst_file(filepath)
             fname = os.path.basename(filepath)
-            self.lst_label.configure(text=f"{fname} ({len(self.lst_table)} lines)", text_color="#4CAF50")
-            self.log_msg(f"Loaded optional .lst file: mapped {len(self.lst_table)} source lines to instruction addresses.")
+            short_name = (fname[:15] + "…") if len(fname) > 16 else fname
+            self.lst_label.configure(text=f"{short_name} ({len(self.lst_table)}L)", text_color="#4CAF50")
+            self._lst_tip.text = f"{fname} — {len(self.lst_table)} mapped source lines"
+            self.log_msg(f"Loaded optional .lst ({fname}): mapped {len(self.lst_table)} source lines to instruction addresses.")
             self.notify_symbol_files_updated()
         except Exception as e:
             self.log_msg(f"ERROR reading .lst file: {e}")
