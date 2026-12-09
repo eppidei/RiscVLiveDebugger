@@ -12,7 +12,7 @@ from tkinter import filedialog
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 
-from ocd_backend import OpenOCDSession
+from ocd_backend import OpenOCDSession, resolve_array_or_symbol
 
 def decode_ocd_word(raw_u32: int, v_type: str):
     """Converts a raw unsigned hex integer from OpenOCD into a typed Python int or float."""
@@ -679,19 +679,35 @@ class BaseWidget(ctk.CTkFrame):
         self._update_canvas_height(allow_shrink=True)
         self.after(20, self._on_viewport_configure)
 
+    def _get_elem_bytes(self) -> int:
+        if hasattr(self, "var_type"):
+            vt = self.var_type.get()
+            return 1 if "8" in vt else (2 if "16" in vt else 4)
+        if hasattr(self, "word_size"):
+            ws = self.word_size.get()
+            return 1 if ws == "8" else (2 if ws == "16" else 4)
+        if hasattr(self, "wp_len"):
+            try:
+                return max(1, int(self.wp_len.get()))
+            except ValueError:
+                return 4
+        return 4
+
+    def resolve_target_addr(self, addr_str: str, elem_bytes: int = None):
+        if elem_bytes is None:
+            elem_bytes = self._get_elem_bytes()
+        return resolve_array_or_symbol(
+            addr_str,
+            symbol_table=self.app.symbol_table,
+            var_symbols=self.app.var_symbols,
+            func_symbols=self.app.func_symbols,
+            elem_bytes=elem_bytes,
+            lst_table=self.app.lst_table,
+        )
+
     def get_resolved_addr(self, addr_str):
-        addr_str = addr_str.strip()
-        if addr_str in self.app.symbol_table:
-            return self.app.symbol_table[addr_str]
-        if addr_str in self.app.func_symbols:
-            return self.app.func_symbols[addr_str]
-        if addr_str in self.app.var_symbols:
-            return self.app.var_symbols[addr_str]
-        try:
-            int(addr_str, 16)
-            return addr_str if addr_str.startswith("0x") else "0x" + addr_str
-        except ValueError:
-            return None
+        addr, _ = self.resolve_target_addr(addr_str)
+        return addr
 
 
 class VarSlider(BaseWidget):
@@ -1117,12 +1133,15 @@ class ReadMonitor(BaseWidget):
         self._poll_start_time = 0.0
         self._plot_synced = False
         self._sync_gen = 0
+        self._last_logged_array_res = None
 
         config_frame = ctk.CTkFrame(self, fg_color="transparent")
         config_frame.pack(fill="x", padx=10, pady=(4, 4))
 
         ctk.CTkLabel(config_frame, text="Read | Addr/Name:").grid(row=0, column=0, padx=(5, 2))
-        ctk.CTkEntry(config_frame, textvariable=self.var_name, width=130).grid(row=0, column=1, padx=2)
+        name_entry = ctk.CTkEntry(config_frame, textvariable=self.var_name, width=130)
+        name_entry.grid(row=0, column=1, padx=2)
+        name_entry.bind("<Return>", lambda e: self.execute_read())
 
         ctk.CTkLabel(config_frame, text="Type:").grid(row=0, column=2, padx=(10, 2))
         ctk.CTkComboBox(
@@ -1311,17 +1330,24 @@ class ReadMonitor(BaseWidget):
             return
 
         name = self.var_name.get()
-        addr = self.get_resolved_addr(name)
+        v_type = self.var_type.get()
+        addr, err_msg = self.resolve_target_addr(name)
         if not addr:
             self.value_label.configure(text="ERR")
             self.auto_poll.set(False)
             self._plot_synced = False
             self.cancel_poll_timer()
-            self.app.log_msg(f"Wait: '{name}' is not a valid map symbol or hex address!")
+            self.app.log_msg(err_msg or f"Wait: '{name}' is not a valid map symbol or hex address!")
             return
 
+        # Log the computed hex address once whenever an array expression/type changes (never spams Auto Poll)
+        if "[" in name:
+            res_key = (name.strip(), v_type, addr)
+            if res_key != self._last_logged_array_res:
+                self._last_logged_array_res = res_key
+                self.app.log_msg(f"ReadVar Array: '{name.strip()}' ({v_type}) -> {addr}")
+
         interval = self.get_poll_interval_ms()
-        v_type = self.var_type.get()
         cmd_map = {"8": "mdb", "16": "mdh", "32": "mdw"}
         mem_cmd = cmd_map.get(v_type.replace("uint", "").replace("int", ""), "mdw")
 

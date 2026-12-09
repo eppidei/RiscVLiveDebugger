@@ -51,7 +51,6 @@ def start_openocd_console(exe_path: str, cfg_path: str):
     cfg_file = os.path.basename(cfg_path)
 
     if os.name == "nt":
-        # Merge stderr into stdout via cmd.exe first so PowerShell never wraps lines in RemoteException
         ps_script = (
             "$host.UI.RawUI.WindowTitle = 'OpenOCD Live Console'; "
             f"cmd /c '\"\"{exe_path}\" -s \"{cfg_dir}\" -f \"{cfg_file}\" 2>&1\"' | ForEach-Object {{ "
@@ -106,7 +105,10 @@ def parse_map_file(filepath: str):
     def classify_section(sec_str):
         if any(k in sec_str for k in (".text", ".init", ".ram_code", ".itim", ".fast_code", ".vector")):
             return "func"
-        if any(k in sec_str for k in (".data", ".bss", ".sdata", ".sbss", ".uncached", "COMMON", ".noinit", ".l2")):
+        if any(
+            k in sec_str
+            for k in (".data", ".bss", ".sdata", ".sbss", ".rodata", ".srodata", ".uncached", "COMMON", ".noinit", ".l2")
+        ):
             return "var"
         return None
 
@@ -126,7 +128,7 @@ def parse_map_file(filepath: str):
                     pending_sub_sym = None
                     pending_sub_kind = None
 
-            # 2. Input subsection (e.g. " .text.my_func" or " .bss.my_var")
+            # 2. Input subsection (e.g. " .text.my_func" or " .bss.myarray")
             m_sub = re.match(
                 r"^\s+(\.[a-zA-Z0-9_.$*]+|COMMON)(?:\s+(0x[0-9a-fA-F]+)\s+(0x[0-9a-fA-F]+))?",
                 line,
@@ -136,7 +138,7 @@ def parse_map_file(filepath: str):
                 kind = classify_section(sub_section) or classify_section(top_section)
 
                 sub_sym = None
-                for prefix in (".text.", ".data.", ".bss.", ".sdata.", ".sbss.", ".uncached_lsram."):
+                for prefix in (".text.", ".data.", ".bss.", ".sdata.", ".sbss.", ".rodata.", ".srodata.", ".uncached_lsram."):
                     if sub_section.startswith(prefix):
                         candidate = sub_section[len(prefix):]
                         if candidate not in ignored_subsections and re.match(r"^[a-zA-Z_]\w*$", candidate):
@@ -232,3 +234,106 @@ def parse_lst_file(filepath: str):
                     pending_line_key = None
 
     return lst_table
+
+
+def _lookup_base_symbol_or_hex(name: str, symbol_table: dict, var_symbols: dict, func_symbols: dict):
+    """Resolves a base C symbol name or hex literal to a canonical '0xXXXXXXXX' address string."""
+    if var_symbols and name in var_symbols:
+        return var_symbols[name]
+    if symbol_table and name in symbol_table:
+        return symbol_table[name]
+    if func_symbols and name in func_symbols:
+        return func_symbols[name]
+
+    # Accept 0x-prefixed hex, digit-leading hex, or full 8+ digit hex addresses
+    # (prevents short variable names like 'adc0' from being misread as 0x0000ADC0 when .map isn't loaded)
+    if re.fullmatch(r"0[xX][0-9a-fA-F]+|\d[0-9a-fA-F]*|[0-9a-fA-F]{8,}", name):
+        return f"0x{int(name, 16):08X}"
+    return None
+
+
+def resolve_array_or_symbol(
+    expr: str,
+    symbol_table: dict,
+    var_symbols: dict = None,
+    func_symbols: dict = None,
+    elem_bytes: int = 4,
+    lst_table: dict = None,
+):
+    """
+    Resolves:
+      - Plain symbol or hex address: 'status_flags', '0x60000000'
+      - 1D array element: 'myarray[3]', 'myarray [3]', 'myarray[0x03]', '0x60000000[3]'
+    Returns:
+      (resolved_addr_hex_or_None, tip_or_error_msg_or_None)
+    """
+    raw = (expr or "").strip()
+    if not raw:
+        return None, "Wait: Enter a variable name, array element (e.g. myarray[3]), or 0x hex address."
+
+    # 1. Direct scalar symbol or plain hex address
+    direct = _lookup_base_symbol_or_hex(raw, symbol_table, var_symbols, func_symbols)
+    if direct:
+        return direct, None
+
+    # 2. Tip if user types struct field or pointer dereference syntax
+    if "." in raw or "->" in raw or raw.startswith("*"):
+        if not symbol_table and not lst_table:
+            return None, (
+                f"Tip: Cannot resolve '{raw}' (no .map/.lst loaded). Note: .lst only maps code lines; "
+                "struct fields & pointers require .elf DWARF info. Right now 1D arrays like myarray[3] work with .map."
+            )
+        return None, (
+            f"Tip: Struct/pointer syntax '{raw}' needs C type layouts from an .elf file "
+            "(.map and .lst don't store struct member offsets). Right now 1D arrays like myarray[3] are supported."
+        )
+
+    # 3. 1D array indexing: 'myarray[3]' or 'myarray [3]'
+    if "[" in raw or "]" in raw:
+        if raw.count("[") > 1 or raw.count("]") > 1:
+            return None, (
+                f"Tip: Multi-dimensional indexing '{raw}' isn't supported yet — "
+                "use a flat 1D index (e.g. myarray[row * COLS + col])."
+            )
+
+        m_arr = re.fullmatch(r"([^\[\]]+?)\s*\[\s*([^\]]*)\s*\]", raw)
+        if not m_arr:
+            return None, f"Array Syntax Error in '{raw}': use 'myarray[index]', e.g. myarray[3]."
+
+        base_name = m_arr.group(1).strip()
+        idx_str = m_arr.group(2).strip()
+        if not idx_str:
+            return None, f"Array Syntax Error: Empty index in '{raw}'. Use e.g. {base_name}[0]."
+
+        try:
+            idx = int(idx_str, 0)
+        except ValueError:
+            return None, f"Array Index Error: '{idx_str}' in '{raw}' must be an integer (e.g. 3 or 0x3)."
+
+        if idx < 0:
+            return None, f"Array Index Error: Negative index ({idx}) is not valid in '{raw}'."
+
+        base_addr = _lookup_base_symbol_or_hex(base_name, symbol_table, var_symbols, func_symbols)
+        if not base_addr:
+            if not symbol_table:
+                lst_note = (
+                    " (.lst only maps code lines, not RAM arrays)"
+                    if lst_table
+                    else f" (no .lst needed for 1D arrays; element size uses Type = {elem_bytes} B)"
+                )
+                return None, (
+                    f"Tip: Cannot resolve '{raw}' because no .map file is loaded. "
+                    f"Click 'Load .map' first{lst_note}."
+                )
+            return None, (
+                f"Wait: Base array '{base_name}' (from '{raw}') was not found in the loaded .map file! "
+                "(Ensure it is a global non-static array.)"
+            )
+
+        addr_int = int(base_addr, 16) + idx * max(1, int(elem_bytes))
+        return f"0x{addr_int:08X}", None
+
+    # 4. Unresolved plain symbol
+    if not symbol_table:
+        return None, f"Tip: Cannot resolve '{raw}' — click 'Load .map' first (or enter a 0x hex address)."
+    return None, f"Wait: '{raw}' is not a valid .map symbol or hex address!"

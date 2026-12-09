@@ -538,14 +538,15 @@ class ModernOpenOCD_GUI(ctk.CTk):
         candidates = []
         for w in raw_candidates:
             name = w.var_name.get()
-            if w.get_resolved_addr(name):
+            addr, err_msg = w.resolve_target_addr(name)
+            if addr:
                 candidates.append(w)
             else:
                 w.value_label.configure(text="ERR")
                 w.auto_poll.set(False)
                 w._plot_synced = False
                 w.cancel_poll_timer()
-                self.log_msg(f"Align Plots Skip: '{name}' is not a valid map symbol or hex address.")
+                self.log_msg(f"Align Plots Skip: {err_msg or f'{name!r} is not a valid map symbol or hex address.'}")
 
         if len(candidates) < 2:
             self.log_msg("Align Plots: Enable both 'Plot' and 'Auto' on at least two valid Read Var widgets first.")
