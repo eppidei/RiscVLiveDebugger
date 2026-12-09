@@ -4,7 +4,12 @@ import struct
 import threading
 import customtkinter as ctk
 
-from ocd_backend import OpenOCDSession
+from ocd_backend import (
+    OpenOCDSession,
+    get_active_ocd_bp_addrs,
+    perform_riscv_step,
+    read_riscv_pc,
+)
 from widgets_telemetry import BaseWidget
 
 
@@ -20,6 +25,8 @@ class BaseBreakpointWidget(BaseWidget):
 
         self.is_armed = False
         self.is_halted_here = False
+        self._stepping = False
+        self._no_lst_tip_shown = False
         self.active_bp_addr = None
         self.keep_armed = ctk.BooleanVar(value=True)
         self.global_fmt = ctk.StringVar(value="Hex")
@@ -36,18 +43,59 @@ class BaseBreakpointWidget(BaseWidget):
 
         # 2. Status & Action Bar
         ctrl_frame = ctk.CTkFrame(self, fg_color="transparent")
-        ctrl_frame.pack(fill="x", padx=15, pady=(2, 6))
+        ctrl_frame.pack(fill="x", padx=12, pady=(2, 6))
 
-        self.arm_btn = ctk.CTkButton(ctrl_frame, text="Arm Breakpoint", width=120, fg_color="#00838F", hover_color="#006064", command=self.toggle_arm)
-        self.arm_btn.pack(side="left", padx=(0, 10))
+        self.arm_btn = ctk.CTkButton(
+            ctrl_frame,
+            text="Arm Breakpoint",
+            width=112,
+            fg_color="#00838F",
+            hover_color="#006064",
+            command=self.toggle_arm,
+        )
+        self.arm_btn.pack(side="left", padx=(0, 6))
 
-        self.resume_btn = ctk.CTkButton(ctrl_frame, text="Resume Code", width=110, fg_color="#2E7D32", hover_color="#1B5E20", state="disabled", command=self.resume_target)
-        self.resume_btn.pack(side="left", padx=(0, 10))
+        self.step_over_btn = ctk.CTkButton(
+            ctrl_frame,
+            text="Step Over",
+            width=86,
+            fg_color="#1565C0",
+            hover_color="#0D47A1",
+            state="disabled",
+            command=lambda: self.step_target(mode="over"),
+        )
+        self.step_over_btn.pack(side="left", padx=(0, 6))
 
-        ctk.CTkCheckBox(ctrl_frame, text="Keep Armed on Resume", variable=self.keep_armed, width=140).pack(side="left", padx=5)
+        self.step_into_btn = ctk.CTkButton(
+            ctrl_frame,
+            text="Step Into",
+            width=82,
+            fg_color="#455A64",
+            hover_color="#37474F",
+            state="disabled",
+            command=lambda: self.step_target(mode="into"),
+        )
+        self.step_into_btn.pack(side="left", padx=(0, 6))
 
-        self.status_lbl = ctk.CTkLabel(ctrl_frame, text="Status: Disarmed", font=("Consolas", 13, "bold"), text_color="gray")
-        self.status_lbl.pack(side="left", padx=15)
+        self.resume_btn = ctk.CTkButton(
+            ctrl_frame,
+            text="Resume Code",
+            width=102,
+            fg_color="#2E7D32",
+            hover_color="#1B5E20",
+            state="disabled",
+            command=self.resume_target,
+        )
+        self.resume_btn.pack(side="left", padx=(0, 8))
+
+        ctk.CTkCheckBox(ctrl_frame, text="Keep Armed on Resume", variable=self.keep_armed, width=140).pack(
+            side="left", padx=4
+        )
+
+        self.status_lbl = ctk.CTkLabel(
+            ctrl_frame, text="Status: Disarmed", font=("Consolas", 12, "bold"), text_color="gray"
+        )
+        self.status_lbl.pack(side="left", padx=10)
 
         # 3. Side-by-Side Split Container
         split_frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -61,10 +109,14 @@ class BaseBreakpointWidget(BaseWidget):
 
         left_hdr = ctk.CTkFrame(left_pane, fg_color="transparent")
         left_hdr.pack(fill="x", padx=6, pady=4)
-        self.selector_title_lbl = ctk.CTkLabel(left_hdr, text=self.selector_title, font=("Consolas", 12, "bold"), text_color="#4DD0E1")
+        self.selector_title_lbl = ctk.CTkLabel(
+            left_hdr, text=self.selector_title, font=("Consolas", 12, "bold"), text_color="#4DD0E1"
+        )
         self.selector_title_lbl.pack(side="left", padx=4)
 
-        sel_filter_entry = ctk.CTkEntry(left_hdr, textvariable=self.selector_filter_var, width=110, placeholder_text="Search list...")
+        sel_filter_entry = ctk.CTkEntry(
+            left_hdr, textvariable=self.selector_filter_var, width=110, placeholder_text="Search list..."
+        )
         sel_filter_entry.pack(side="right", padx=4)
         sel_filter_entry.bind("<KeyRelease>", lambda e: self.apply_selector_filter())
 
@@ -78,12 +130,16 @@ class BaseBreakpointWidget(BaseWidget):
         right_hdr = ctk.CTkFrame(right_pane, fg_color="transparent")
         right_hdr.pack(fill="x", padx=6, pady=4)
 
-        ctk.CTkLabel(right_hdr, text="Variables Snapshot on Hit:", font=("Consolas", 12, "bold")).pack(side="left", padx=4)
+        ctk.CTkLabel(right_hdr, text="Variables Snapshot on Hit:", font=("Consolas", 12, "bold")).pack(
+            side="left", padx=4
+        )
         filter_entry = ctk.CTkEntry(right_hdr, textvariable=self.filter_var, width=105, placeholder_text="Filter var...")
         filter_entry.pack(side="left", padx=6)
         filter_entry.bind("<KeyRelease>", lambda e: self.apply_filter())
 
-        ctk.CTkComboBox(right_hdr, variable=self.global_fmt, values=self.FORMATS, width=85, command=self.apply_global_format).pack(side="right", padx=4)
+        ctk.CTkComboBox(
+            right_hdr, variable=self.global_fmt, values=self.FORMATS, width=85, command=self.apply_global_format
+        ).pack(side="right", padx=4)
         ctk.CTkLabel(right_hdr, text="Format All:").pack(side="right", padx=2)
 
         self.var_scroll = ctk.CTkScrollableFrame(right_pane, height=175, corner_radius=5, fg_color="#1E1E1E")
@@ -106,6 +162,49 @@ class BaseBreakpointWidget(BaseWidget):
 
     def resolve_trigger_command(self):
         return None
+
+    def _set_halt_action_buttons(self, enabled: bool):
+        st = "normal" if enabled else "disabled"
+        self.step_over_btn.configure(state=st)
+        self.step_into_btn.configure(state=st)
+        self.resume_btn.configure(state=st)
+
+    def _format_pc_loc(self, pc_int: int = None, pc_str: str = None) -> str:
+        if pc_int is None and pc_str:
+            try:
+                pc_int = int(pc_str, 16)
+            except ValueError:
+                pass
+        if pc_int is not None:
+            base = f"0x{pc_int:08X}"
+            line_map = getattr(self.app, "lst_addr_to_line", None) or {}
+            src_line = line_map.get(pc_int)
+            return f"{base} ({src_line})" if src_line else base
+        return pc_str or "unknown"
+
+    def _read_all_vars_locked(self, ocd) -> dict:
+        results = {}
+        for var_name, info in self.var_rows.items():
+            out = ocd.send(f"mdw {info['addr']}")
+            m_val = re.search(r":\s*([0-9a-fA-F]+)", out or "")
+            if m_val:
+                results[var_name] = int(m_val.group(1), 16)
+        return results
+
+    def _apply_var_snapshot_ui(self, results: dict, highlight_changes: bool = True) -> int:
+        changed_count = 0
+        for var_name, raw_val in results.items():
+            info = self.var_rows.get(var_name)
+            if not info:
+                continue
+            prev_raw = info["raw"]
+            changed = highlight_changes and (prev_raw is not None) and (prev_raw != raw_val)
+            if changed:
+                changed_count += 1
+            info["raw"] = raw_val
+            self.update_single_row_display(var_name)
+            info["val_lbl"].configure(text_color="#FFD740" if changed else "#00E676")
+        return changed_count
 
     def on_symbol_files_updated(self):
         self.populate_selector_rows()
@@ -181,9 +280,13 @@ class BaseBreakpointWidget(BaseWidget):
             row.pack(fill="x", pady=1, padx=2)
 
             ctk.CTkLabel(row, text=var_name, font=("Consolas", 11), width=155, anchor="w").pack(side="left", padx=(2, 4))
-            ctk.CTkLabel(row, text=addr, font=("Consolas", 10), text_color="#888888", width=85, anchor="w").pack(side="left", padx=2)
+            ctk.CTkLabel(row, text=addr, font=("Consolas", 10), text_color="#888888", width=85, anchor="w").pack(
+                side="left", padx=2
+            )
 
-            val_lbl = ctk.CTkLabel(row, text="---", font=("Consolas", 12, "bold"), text_color="#00E676", width=130, anchor="w")
+            val_lbl = ctk.CTkLabel(
+                row, text="---", font=("Consolas", 12, "bold"), text_color="#00E676", width=130, anchor="w"
+            )
             val_lbl.pack(side="left", padx=6)
 
             fmt_var = ctk.StringVar(value=self.global_fmt.get())
@@ -274,7 +377,7 @@ class BaseBreakpointWidget(BaseWidget):
                 with self.app.jtag_lock:
                     try:
                         with OpenOCDSession(timeout=2.0) as ocd:
-                            state = ocd.send("[[target current] curstate]")
+                            state = ocd.send("[target current] curstate")
                             was_running = "running" in state
                             if was_running:
                                 ocd.send("halt; wait_halt")
@@ -297,6 +400,7 @@ class BaseBreakpointWidget(BaseWidget):
 
     def disarm_breakpoint(self, resume_after=False):
         clear_cmd = getattr(self, "clear_cmd", None)
+        was_owner_of_halt = self.is_halted_here
         self.is_armed = False
         self.is_halted_here = False
 
@@ -304,7 +408,7 @@ class BaseBreakpointWidget(BaseWidget):
             with self.app.jtag_lock:
                 try:
                     with OpenOCDSession(timeout=2.0) as ocd:
-                        state = ocd.send("[[target current] curstate]")
+                        state = ocd.send("[target current] curstate")
                         was_running = "running" in state
                         if was_running:
                             ocd.send("halt; wait_halt")
@@ -313,12 +417,14 @@ class BaseBreakpointWidget(BaseWidget):
                         if was_running or resume_after:
                             ocd.send("resume")
                             self.app.target_halted_at_bp = False
+                        elif was_owner_of_halt:
+                            self.app.target_halted_at_bp = False
                 except Exception:
                     pass
 
             if self.winfo_exists():
                 self.after(0, lambda: self.arm_btn.configure(text="Arm Breakpoint", fg_color="#00838F", hover_color="#006064"))
-                self.after(0, lambda: self.resume_btn.configure(state="disabled"))
+                self.after(0, lambda: self._set_halt_action_buttons(False))
                 self.after(0, lambda: self.status_lbl.configure(text="Status: Disarmed", text_color="gray"))
                 self.after(0, lambda: self.app.log_msg("Breakpoint disarmed."))
 
@@ -329,21 +435,25 @@ class BaseBreakpointWidget(BaseWidget):
             return
         if getattr(self.app, "session_detached", False):
             return
+        if getattr(self.app, "target_halted_at_bp", False):
+            self.after(250, self.poll_for_halt)
+            return
 
         def _check_task():
             hit_detected = False
             with self.app.jtag_lock:
-                if getattr(self.app, "session_detached", False):
-                    return
-                try:
-                    with OpenOCDSession(timeout=1.5) as ocd:
-                        state = ocd.send("[[target current] curstate]")
-                        if "halted" in state:
-                            hit_detected = True
-                            self.is_halted_here = True
-                            self.app.target_halted_at_bp = True
-                except Exception:
+                if getattr(self.app, "session_detached", False) or getattr(self.app, "target_halted_at_bp", False):
                     pass
+                else:
+                    try:
+                        with OpenOCDSession(timeout=1.5) as ocd:
+                            state = ocd.send("[target current] curstate")
+                            if "halted" in state:
+                                hit_detected = True
+                                self.is_halted_here = True
+                                self.app.target_halted_at_bp = True
+                    except Exception:
+                        pass
 
             if hit_detected:
                 self.after(0, self.on_breakpoint_hit)
@@ -356,45 +466,128 @@ class BaseBreakpointWidget(BaseWidget):
         if not self.winfo_exists():
             return
         self.app.disable_all_auto_poll()
-        self.resume_btn.configure(state="normal")
         self.status_lbl.configure(text="HALTED! Reading variables...", text_color="#FF5252")
 
         def _snapshot_task():
-            pc_str = "unknown"
+            pc_int = None
             results = {}
             with self.app.jtag_lock:
                 try:
                     with OpenOCDSession(timeout=4.0) as ocd:
-                        pc_out = ocd.send("reg pc")
-                        m_pc = re.search(r"0x[0-9a-fA-F]+", pc_out)
-                        if m_pc:
-                            pc_str = m_pc.group(0)
-
-                        for var_name, info in self.var_rows.items():
-                            out = ocd.send(f"mdw {info['addr']}")
-                            m_val = re.search(r":\s*([0-9a-fA-F]+)", out)
-                            if m_val:
-                                results[var_name] = int(m_val.group(1), 16)
+                        pc_int = read_riscv_pc(ocd)
+                        results = self._read_all_vars_locked(ocd)
                 except Exception as e:
-                    self.after(0, lambda: self.app.log_msg(f"Snapshot Read ERROR: {e}"))
+                    self.after(0, lambda err=str(e): self.app.log_msg(f"Snapshot Read ERROR: {err}"))
 
             def _apply_ui():
                 if not self.winfo_exists():
                     return
-                for var_name, raw_val in results.items():
-                    if var_name in self.var_rows:
-                        self.var_rows[var_name]["raw"] = raw_val
-                        self.update_single_row_display(var_name)
-                self.status_lbl.configure(text=f"HALTED @ PC={pc_str}", text_color="#FF5252")
-                self.app.log_msg(f"Breakpoint hit at PC={pc_str}. Auto-poll disabled; updated {len(results)} variables.")
+                self._apply_var_snapshot_ui(results, highlight_changes=True)
+                loc_str = self._format_pc_loc(pc_int=pc_int)
+                self._set_halt_action_buttons(True)
+                self.status_lbl.configure(text=f"HALTED @ PC={loc_str}", text_color="#FF5252")
+                self.app.log_msg(
+                    f"Breakpoint hit at PC={loc_str}. Auto-poll disabled; updated {len(results)} variables."
+                )
                 self.app.refresh_other_widgets_halted()
 
             self.after(0, _apply_ui)
 
         threading.Thread(target=_snapshot_task, daemon=True).start()
 
+    def step_target(self, mode: str = "over"):
+        """Executes Step Over or Step Into while halted, then refreshes variables and PC/line."""
+        if not self.is_halted_here or self._stepping or getattr(self.app, "session_detached", False):
+            return
+
+        self._stepping = True
+        self._set_halt_action_buttons(False)
+        self.arm_btn.configure(state="disabled")
+        action_lbl = "Step Over" if mode == "over" else "Step Into"
+        self.status_lbl.configure(text=f"{action_lbl}...", text_color="#4DD0E1")
+
+        addr_to_line = getattr(self.app, "lst_addr_to_line", None)
+        clear_cmd = getattr(self, "clear_cmd", None)
+        set_cmd = getattr(self, "set_cmd", None)
+
+        def _step_task():
+            step_info = None
+            results = {}
+            err_str = None
+            with self.app.jtag_lock:
+                try:
+                    with OpenOCDSession(timeout=5.0) as ocd:
+                        state = (ocd.send("[target current] curstate") or "").strip().lower()
+                        if "halted" not in state:
+                            err_str = f"Target is not halted ({state})."
+                        else:
+                            if self.is_armed and clear_cmd:
+                                ocd.send(clear_cmd)
+                            try:
+                                step_info = perform_riscv_step(
+                                    ocd,
+                                    mode=mode,
+                                    addr_to_line=addr_to_line,
+                                )
+                            finally:
+                                if self.is_armed and set_cmd:
+                                    try:
+                                        ocd.send(set_cmd)
+                                    except Exception:
+                                        pass
+                            results = self._read_all_vars_locked(ocd)
+                except Exception as e:
+                    err_str = str(e)
+
+            def _apply_step_ui():
+                self._stepping = False
+                if not self.winfo_exists():
+                    return
+                self.arm_btn.configure(state="normal")
+                if not self.is_halted_here:
+                    return
+                self._set_halt_action_buttons(True)
+
+                if err_str:
+                    self.status_lbl.configure(text="HALTED (Step Error)", text_color="#FF5252")
+                    self.app.log_msg(f"{action_lbl} ERROR: {err_str}")
+                    return
+
+                changed = self._apply_var_snapshot_ui(results, highlight_changes=True)
+                pc_int = step_info.get("pc")
+                loc_str = self._format_pc_loc(pc_int=pc_int)
+                self.status_lbl.configure(text=f"HALTED @ PC={loc_str}", text_color="#FF5252")
+                self.app.refresh_other_widgets_halted()
+
+                if step_info.get("error"):
+                    self.app.log_msg(f"{action_lbl} Stopped: {step_info['error']}")
+                    return
+
+                if not addr_to_line and not self._no_lst_tip_shown:
+                    self._no_lst_tip_shown = True
+                    self.app.log_msg(
+                        "Tip: No .lst file loaded — stepping 1 instruction (or over jal/jalr calls). "
+                        "Click 'Load .lst' to step whole C source lines."
+                    )
+
+                steps_n = step_info.get("steps", 1)
+                calls_n = step_info.get("calls_skipped", 0)
+                if step_info.get("note") == "timeout":
+                    self.app.log_msg(
+                        f"{action_lbl} Timeout (3.0s): Callee did not return — halted CPU safely at PC={loc_str}."
+                    )
+                else:
+                    extra = f", {calls_n} call(s) skipped" if calls_n else ""
+                    self.app.log_msg(
+                        f"{action_lbl} -> PC={loc_str} [{steps_n} inst(s){extra}, {changed} var(s) changed]"
+                    )
+
+            self.after(0, _apply_step_ui)
+
+        threading.Thread(target=_step_task, daemon=True).start()
+
     def resume_target(self):
-        if not self.is_halted_here:
+        if not self.is_halted_here or self._stepping:
             return
         keep = self.keep_armed.get()
 
@@ -402,8 +595,17 @@ class BaseBreakpointWidget(BaseWidget):
             with self.app.jtag_lock:
                 try:
                     with OpenOCDSession(timeout=2.0) as ocd:
+                        cur_pc = read_riscv_pc(ocd)
                         ocd.send(self.clear_cmd)
+                        active_bps = get_active_ocd_bp_addrs(ocd)
+                        had_other_bp = cur_pc in active_bps
+                        if had_other_bp:
+                            ocd.send(f"rbp 0x{cur_pc:08X}")
+
                         ocd.send("step")
+
+                        if had_other_bp:
+                            ocd.send(f"bp 0x{cur_pc:08X} 2 hw")
                         if keep:
                             ocd.send(self.set_cmd)
                         ocd.send("resume")
@@ -414,7 +616,7 @@ class BaseBreakpointWidget(BaseWidget):
                     def _update_ui():
                         if not self.winfo_exists():
                             return
-                        self.resume_btn.configure(state="disabled")
+                        self._set_halt_action_buttons(False)
                         if keep:
                             self.status_lbl.configure(text=f"Armed ({self.bp_desc})", text_color="#FFD740")
                             self.app.log_msg("Target resumed (breakpoint re-armed).")
@@ -427,34 +629,30 @@ class BaseBreakpointWidget(BaseWidget):
 
                     self.after(0, _update_ui)
                 except Exception as e:
-                    self.after(0, lambda: self.app.log_msg(f"Resume ERROR: {e}"))
+                    self.after(0, lambda err=str(e): self.app.log_msg(f"Resume ERROR: {err}"))
 
         threading.Thread(target=_resume_task, daemon=True).start()
 
     def set_detached_ui(self, detached: bool, pc_str: str = None):
-        """Freezes/restores breakpoint controls across a JTAG Detach -> Resume Session handoff."""
+        """Freezes/restores breakpoint and step controls across a JTAG Detach -> Resume Session handoff."""
         if not self.winfo_exists():
             return
         if detached:
             self.arm_btn.configure(state="disabled")
-            self.resume_btn.configure(state="disabled")
+            self._set_halt_action_buttons(False)
             if self.is_halted_here:
-                self.status_lbl.configure(
-                    text=f"DETACHED @ PC={pc_str or 'halted'} (JTAG Free)",
-                    text_color="#CE93D8",
-                )
+                loc = self._format_pc_loc(pc_str=pc_str)
+                self.status_lbl.configure(text=f"DETACHED @ PC={loc} (JTAG Free)", text_color="#CE93D8")
             elif self.is_armed:
                 self.status_lbl.configure(text="Paused (JTAG Detached)", text_color="#CE93D8")
         else:
             self.arm_btn.configure(state="normal")
             if self.is_halted_here:
-                self.resume_btn.configure(state="normal")
-                self.status_lbl.configure(
-                    text=f"HALTED @ PC={pc_str or 'halted'} (Verified)",
-                    text_color="#FF5252",
-                )
+                self._set_halt_action_buttons(True)
+                loc = self._format_pc_loc(pc_str=pc_str)
+                self.status_lbl.configure(text=f"HALTED @ PC={loc} (Verified)", text_color="#FF5252")
             elif self.is_armed:
-                self.resume_btn.configure(state="disabled")
+                self._set_halt_action_buttons(False)
                 self.status_lbl.configure(text=f"Armed ({self.bp_desc})", text_color="#FFD740")
                 self.after(200, self.poll_for_halt)
 
@@ -465,7 +663,7 @@ class BaseBreakpointWidget(BaseWidget):
         self.is_armed = False
         self.is_halted_here = False
         self.arm_btn.configure(state="normal", text="Arm Breakpoint", fg_color="#00838F", hover_color="#006064")
-        self.resume_btn.configure(state="disabled")
+        self._set_halt_action_buttons(False)
         self.status_lbl.configure(text=f"Disarmed ({detail})", text_color="#FFB74D")
 
     def destroy(self):
@@ -485,7 +683,9 @@ class BreakOnFuncWidget(BaseBreakpointWidget):
         ctk.CTkEntry(parent, textvariable=self.func_name, width=220).pack(side="left", padx=5)
         self.addr_preview = ctk.CTkLabel(parent, text="", font=("Consolas", 11), text_color="#4DD0E1")
         self.addr_preview.pack(side="left", padx=10)
-        ctk.CTkButton(parent, text="X", width=30, fg_color="#C62828", hover_color="#b71c1c", command=self.destroy).pack(side="right", padx=5)
+        ctk.CTkButton(parent, text="X", width=30, fg_color="#C62828", hover_color="#b71c1c", command=self.destroy).pack(
+            side="right", padx=5
+        )
 
     def get_selector_dict(self):
         return self.app.func_symbols
@@ -526,9 +726,13 @@ class BreakOnLineWidget(BaseBreakpointWidget):
     def build_specific_controls(self, parent):
         ctk.CTkLabel(parent, text="Break on Line | Selected file.c:line / Hex:").pack(side="left", padx=(5, 5))
         ctk.CTkEntry(parent, textvariable=self.line_spec, width=220).pack(side="left", padx=5)
-        self.resolved_lbl = ctk.CTkLabel(parent, text="(Load optional .lst or enter 0x addr)", text_color="gray", font=("Consolas", 11))
+        self.resolved_lbl = ctk.CTkLabel(
+            parent, text="(Load optional .lst or enter 0x addr)", text_color="gray", font=("Consolas", 11)
+        )
         self.resolved_lbl.pack(side="left", padx=10)
-        ctk.CTkButton(parent, text="X", width=30, fg_color="#C62828", hover_color="#b71c1c", command=self.destroy).pack(side="right", padx=5)
+        ctk.CTkButton(parent, text="X", width=30, fg_color="#C62828", hover_color="#b71c1c", command=self.destroy).pack(
+            side="right", padx=5
+        )
 
     def get_selector_dict(self):
         return self.app.lst_table
@@ -552,7 +756,9 @@ class BreakOnLineWidget(BaseBreakpointWidget):
                 addr = self.get_resolved_addr(spec)
 
         if not addr:
-            self.app.log_msg(f"Break on Line Error: Cannot resolve '{spec}'. Load optional .lst file or enter hex address.")
+            self.app.log_msg(
+                f"Break on Line Error: Cannot resolve '{spec}'. Load optional .lst file or enter hex address."
+            )
             return None
         self.resolved_lbl.configure(text=f"-> {addr}", text_color="#00E676")
         return (addr, f"bp {addr} 2 hw", f"rbp {addr}", f"Line: {spec} @ {addr}")
@@ -589,7 +795,9 @@ class BreakOnVarWidget(BaseBreakpointWidget):
         self.addr_preview = ctk.CTkLabel(parent, text="", font=("Consolas", 11), text_color="#FFAB91")
         self.addr_preview.pack(side="left", padx=8)
 
-        ctk.CTkButton(parent, text="X", width=30, fg_color="#C62828", hover_color="#b71c1c", command=self.destroy).pack(side="right", padx=5)
+        ctk.CTkButton(parent, text="X", width=30, fg_color="#C62828", hover_color="#b71c1c", command=self.destroy).pack(
+            side="right", padx=5
+        )
 
     def get_selector_dict(self):
         return self.app.var_symbols if self.app.var_symbols else self.app.symbol_table

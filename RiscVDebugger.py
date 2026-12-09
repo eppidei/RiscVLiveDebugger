@@ -20,7 +20,7 @@ from ocd_backend import (
     wait_for_openocd_ready,
     set_session_detached,
     parse_map_file,
-    parse_lst_file,
+    parse_lst_file_with_addrs,
 )
 
 from widgets_telemetry import (
@@ -128,6 +128,7 @@ class ModernOpenOCD_GUI(ctk.CTk):
         self.var_symbols = {}
         self.func_symbols = {}
         self.lst_table = {}
+        self.lst_addr_to_line = {}
 
         self.jtag_lock = threading.Lock()
         self.target_halted_at_bp = False
@@ -511,8 +512,10 @@ class ModernOpenOCD_GUI(ctk.CTk):
                 widget.is_halted_here = False
                 if hasattr(widget, "arm_btn"):
                     widget.arm_btn.configure(text="Arm Breakpoint", fg_color="#00838F", hover_color="#006064")
-                if hasattr(widget, "resume_btn"):
-                    widget.resume_btn.configure(state="disabled")
+                if hasattr(widget, "_set_halt_action_buttons"):
+                 widget._set_halt_action_buttons(False)
+                elif hasattr(widget, "resume_btn"):
+                 widget.resume_btn.configure(state="disabled")
                 if hasattr(widget, "status_lbl"):
                     widget.status_lbl.configure(text="Status: Disarmed", text_color="gray")
 
@@ -1212,19 +1215,27 @@ class ModernOpenOCD_GUI(ctk.CTk):
             self.log_msg(f"ERROR reading map file: {e}")
 
     def load_lst_file(self):
-        filepath = filedialog.askopenfilename(title="Select .lst File", filetypes=[("Disassembly Listing", "*.lst *.txt"), ("All Files", "*.*")])
-        if not filepath:
-            return
-        try:
-            self.lst_table = parse_lst_file(filepath)
-            fname = os.path.basename(filepath)
-            short_name = (fname[:15] + "…") if len(fname) > 16 else fname
-            self.lst_label.configure(text=f"{short_name} ({len(self.lst_table)}L)", text_color="#4CAF50")
-            self._lst_tip.text = f"{fname} — {len(self.lst_table)} mapped source lines"
-            self.log_msg(f"Loaded optional .lst ({fname}): mapped {len(self.lst_table)} source lines to instruction addresses.")
-            self.notify_symbol_files_updated()
-        except Exception as e:
-            self.log_msg(f"ERROR reading .lst file: {e}")
+     filepath = filedialog.askopenfilename(
+         title="Select .lst File",
+         filetypes=[("Disassembly Listing", "*.lst *.txt"), ("All Files", "*.*")],
+     )
+     if not filepath:
+         return
+     try:
+         self.lst_table, self.lst_addr_to_line = parse_lst_file_with_addrs(filepath)
+         fname = os.path.basename(filepath)
+         short_name = (fname[:15] + "…") if len(fname) > 16 else fname
+         self.lst_label.configure(text=f"{short_name} ({len(self.lst_table)}L)", text_color="#4CAF50")
+         self._lst_tip.text = (
+             f"{fname} — {len(self.lst_table)} source lines, {len(self.lst_addr_to_line)} mapped instructions"
+         )
+         self.log_msg(
+             f"Loaded optional .lst ({fname}): mapped {len(self.lst_table)} C lines "
+             f"({len(self.lst_addr_to_line)} instructions) for Break on Line & C-line Step Over."
+         )
+         self.notify_symbol_files_updated()
+     except Exception as e:
+         self.log_msg(f"ERROR reading .lst file: {e}")
 
     def sync_write_widgets(self, target_widgets=None):
         """Reads live target RAM values once and updates write widgets (excluding MemFileLoader)."""
