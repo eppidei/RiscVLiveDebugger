@@ -4,17 +4,30 @@ import re
 import socket
 import subprocess
 
+# Add `import time` at the top of ocd_backend.py
+import time
+
+_SESSION_DETACHED = False
+
+
+def set_session_detached(detached: bool):
+    """Blocks stray background/manual widget socket calls while JTAG is handed off."""
+    global _SESSION_DETACHED
+    _SESSION_DETACHED = bool(detached)
 
 class OpenOCDSession:
     """Context manager for atomic OpenOCD TCL socket transactions (port 6666)."""
-    def __init__(self, host="127.0.0.1", port=6666, timeout=2.0, connect_timeout=0.3):
+    def __init__(self, host="127.0.0.1", port=6666, timeout=2.0, connect_timeout=0.3, ignore_detach=False):
         self.host = host
         self.port = port
         self.timeout = timeout
         self.connect_timeout = connect_timeout
+        self.ignore_detach = ignore_detach
         self.sock = None
 
     def __enter__(self):
+        if _SESSION_DETACHED and not self.ignore_detach:
+            raise RuntimeError("OpenOCD session is detached. Click 'Resume Session' first.")
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         # Fast timeout for TCP handshake so a stopped OpenOCD fails in 0.3s instead of 2.0s
         self.sock.settimeout(self.connect_timeout)
@@ -22,7 +35,7 @@ class OpenOCDSession:
         # Restore normal timeout for JTAG commands once connected
         self.sock.settimeout(self.timeout)
         return self
-
+    
     def __exit__(self, exc_type, exc_val, exc_tb):
         if self.sock:
             try:
@@ -81,6 +94,42 @@ def stop_openocd_console(proc):
         proc.terminate()
         proc.wait()
 
+def graceful_shutdown_openocd(proc, host="127.0.0.1", port=6666, wait_s=1.5):
+    """Waits for OpenOCD to close port 6666 and release USB JTAG drivers after 'shutdown', then closes console."""
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=0.15):
+                pass
+            time.sleep(0.1)
+        except OSError:
+            break
+    # Brief USB handle settle time before terminating the -NoExit PowerShell wrapper
+    time.sleep(0.2)
+    stop_openocd_console(proc)
+
+
+def wait_for_openocd_ready(proc=None, timeout=8.0):
+    """Polls port 6666 until OpenOCD finishes JTAG target examination and reports curstate."""
+    deadline = time.monotonic() + timeout
+    last_err = "Timed out waiting for OpenOCD TCL port 6666"
+    valid_states = ("halted", "running", "reset", "debug-running")
+
+    while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            return False, "OpenOCD process exited prematurely (check console / USB JTAG driver)."
+        try:
+            with OpenOCDSession(timeout=1.5, connect_timeout=0.25, ignore_detach=True) as ocd:
+                state = ocd.send("[target current] curstate").strip().lower()
+                if any(s in state for s in valid_states):
+                    return True, state
+                if state:
+                    last_err = f"Unexpected target state: {state}"
+        except Exception as e:
+            last_err = str(e)
+        time.sleep(0.25)
+
+    return False, last_err
 
 def parse_map_file(filepath: str):
     """

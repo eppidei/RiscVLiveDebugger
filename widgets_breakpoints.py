@@ -327,10 +327,14 @@ class BaseBreakpointWidget(BaseWidget):
     def poll_for_halt(self):
         if not self.winfo_exists() or not self.is_armed or self.is_halted_here:
             return
+        if getattr(self.app, "session_detached", False):
+            return
 
         def _check_task():
             hit_detected = False
             with self.app.jtag_lock:
+                if getattr(self.app, "session_detached", False):
+                    return
                 try:
                     with OpenOCDSession(timeout=1.5) as ocd:
                         state = ocd.send("[[target current] curstate]")
@@ -343,7 +347,7 @@ class BaseBreakpointWidget(BaseWidget):
 
             if hit_detected:
                 self.after(0, self.on_breakpoint_hit)
-            elif self.is_armed and self.winfo_exists():
+            elif self.is_armed and self.winfo_exists() and not getattr(self.app, "session_detached", False):
                 self.after(200, self.poll_for_halt)
 
         threading.Thread(target=_check_task, daemon=True).start()
@@ -426,6 +430,43 @@ class BaseBreakpointWidget(BaseWidget):
                     self.after(0, lambda: self.app.log_msg(f"Resume ERROR: {e}"))
 
         threading.Thread(target=_resume_task, daemon=True).start()
+
+    def set_detached_ui(self, detached: bool, pc_str: str = None):
+        """Freezes/restores breakpoint controls across a JTAG Detach -> Resume Session handoff."""
+        if not self.winfo_exists():
+            return
+        if detached:
+            self.arm_btn.configure(state="disabled")
+            self.resume_btn.configure(state="disabled")
+            if self.is_halted_here:
+                self.status_lbl.configure(
+                    text=f"DETACHED @ PC={pc_str or 'halted'} (JTAG Free)",
+                    text_color="#CE93D8",
+                )
+            elif self.is_armed:
+                self.status_lbl.configure(text="Paused (JTAG Detached)", text_color="#CE93D8")
+        else:
+            self.arm_btn.configure(state="normal")
+            if self.is_halted_here:
+                self.resume_btn.configure(state="normal")
+                self.status_lbl.configure(
+                    text=f"HALTED @ PC={pc_str or 'halted'} (Verified)",
+                    text_color="#FF5252",
+                )
+            elif self.is_armed:
+                self.resume_btn.configure(state="disabled")
+                self.status_lbl.configure(text=f"Armed ({self.bp_desc})", text_color="#FFD740")
+                self.after(200, self.poll_for_halt)
+
+    def mark_state_altered(self, detail: str):
+        """Disarms widget safely if target state/PC was altered while JTAG was detached."""
+        if not self.winfo_exists():
+            return
+        self.is_armed = False
+        self.is_halted_here = False
+        self.arm_btn.configure(state="normal", text="Arm Breakpoint", fg_color="#00838F", hover_color="#006064")
+        self.resume_btn.configure(state="disabled")
+        self.status_lbl.configure(text=f"Disarmed ({detail})", text_color="#FFB74D")
 
     def destroy(self):
         if self.is_armed:

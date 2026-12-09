@@ -7,7 +7,7 @@ import traceback
 import tkinter as tk
 from collections import deque
 import customtkinter as ctk
-from tkinter import filedialog
+from tkinter import filedialog, messagebox
 
 import matplotlib
 matplotlib.use("TkAgg")
@@ -16,9 +16,13 @@ from ocd_backend import (
     OpenOCDSession,
     start_openocd_console,
     stop_openocd_console,
+    graceful_shutdown_openocd,
+    wait_for_openocd_ready,
+    set_session_detached,
     parse_map_file,
     parse_lst_file,
 )
+
 from widgets_telemetry import (
     BaseWidget,
     VarSlider,
@@ -129,6 +133,8 @@ class ModernOpenOCD_GUI(ctk.CTk):
         self.target_halted_at_bp = False
         self.abort_transfers = False
         self.ocd_process = None
+        self.session_detached = False
+        self.detached_context = None
 
         self._sync_plot_timer = None
         self._sync_plot_busy = False
@@ -191,44 +197,75 @@ class ModernOpenOCD_GUI(ctk.CTk):
         ).grid(row=0, column=0, padx=(10, 6), pady=5)
 
         ctk.CTkLabel(ocd_frame, text="Exe:").grid(row=0, column=1, padx=(4, 4), pady=5)
-        ctk.CTkEntry(ocd_frame, textvariable=self.ocd_exe_path, width=190, height=26).grid(
+        ctk.CTkEntry(ocd_frame, textvariable=self.ocd_exe_path, width=130, height=26).grid(
             row=0, column=2, padx=2, pady=5, sticky="ew"
         )
-        btn_exe = ctk.CTkButton(ocd_frame, text="Browse", width=56, height=26, command=self.browse_exe)
-        btn_exe.grid(row=0, column=3, padx=(2, 10), pady=5)
+        btn_exe = ctk.CTkButton(ocd_frame, text="Browse", width=54, height=26, command=self.browse_exe)
+        btn_exe.grid(row=0, column=3, padx=(2, 8), pady=5)
         self._tip(btn_exe, "Select openocd executable")
 
         ctk.CTkLabel(ocd_frame, text="CFG:").grid(row=0, column=4, padx=(4, 4), pady=5)
-        ctk.CTkEntry(ocd_frame, textvariable=self.ocd_cfg_path, width=190, height=26).grid(
+        ctk.CTkEntry(ocd_frame, textvariable=self.ocd_cfg_path, width=130, height=26).grid(
             row=0, column=5, padx=2, pady=5, sticky="ew"
         )
-        btn_cfg = ctk.CTkButton(ocd_frame, text="Browse", width=56, height=26, command=self.browse_cfg)
-        btn_cfg.grid(row=0, column=6, padx=(2, 12), pady=5)
+        btn_cfg = ctk.CTkButton(ocd_frame, text="Browse", width=54, height=26, command=self.browse_cfg)
+        btn_cfg.grid(row=0, column=6, padx=(2, 10), pady=5)
         self._tip(btn_cfg, "Select target OpenOCD .cfg script")
 
         self.btn_start_ocd = ctk.CTkButton(
             ocd_frame,
             text="Start OpenOCD",
-            width=112,
+            width=106,
             height=26,
             fg_color="#00695C",
             hover_color="#004D40",
             command=self.toggle_openocd,
         )
-        self.btn_start_ocd.grid(row=0, column=7, padx=(4, 6), pady=5)
+        self.btn_start_ocd.grid(row=0, column=7, padx=(2, 4), pady=5)
         self._tip(self.btn_start_ocd, "Start or stop the local OpenOCD server (port 6666)")
 
-        btn_rst = ctk.CTkButton(
+        self.btn_detach_ocd = ctk.CTkButton(
+            ocd_frame,
+            text="Detach Session",
+            width=104,
+            height=26,
+            fg_color="#6A1B9A",
+            hover_color="#4A148C",
+            command=self.detach_openocd_session,
+        )
+        self.btn_detach_ocd.grid(row=0, column=8, padx=(0, 4), pady=5)
+        self._tip(
+            self.btn_detach_ocd,
+            "Snapshot halted CPU state & close OpenOCD to free JTAG pins for external tools (e.g. Identify). Do NOT reset target while detached.",
+        )
+
+        self.btn_resume_ocd = ctk.CTkButton(
+            ocd_frame,
+            text="Resume Session",
+            width=108,
+            height=26,
+            fg_color="#2E7D32",
+            hover_color="#1B5E20",
+            state="disabled",
+            command=self.resume_openocd_session,
+        )
+        self.btn_resume_ocd.grid(row=0, column=9, padx=(0, 4), pady=5)
+        self._tip(
+            self.btn_resume_ocd,
+            "Reconnect OpenOCD after closing external JTAG client, verify halted PC/SP/RA state, and restore breakpoint controls.",
+        )
+
+        self.btn_rst = ctk.CTkButton(
             ocd_frame,
             text="Reset CPU",
-            width=82,
+            width=80,
             height=26,
             fg_color="#D84315",
             hover_color="#BF360C",
             command=self.reset_target,
         )
-        btn_rst.grid(row=0, column=8, padx=(0, 8), pady=5)
-        self._tip(btn_rst, "Clear all hardware triggers and issue 'reset run'")
+        self.btn_rst.grid(row=0, column=10, padx=(0, 8), pady=5)
+        self._tip(self.btn_rst, "Clear all hardware triggers and issue 'reset run'")
 
         # =====================================================================
         # BAR 2: SYMBOLS  |  LIVE SYNC  |  LAYOUT
@@ -724,7 +761,36 @@ class ModernOpenOCD_GUI(ctk.CTk):
         if fp:
             self.ocd_cfg_path.set(fp)
 
+    @staticmethod
+    def _read_reg_hex(ocd, reg_name: str):
+        """Reads a RISC-V register via OpenOCD TCL and returns ('0xXXXXXXXX', int_val) or (None, None)."""
+        try:
+            out = ocd.send(f"reg {reg_name}")
+            m = re.search(r"0x([0-9a-fA-F]+)", out or "")
+            if m:
+                val = int(m.group(1), 16)
+                return f"0x{val:08X}", val
+        except Exception:
+            pass
+        return None, None
+
     def toggle_openocd(self):
+        # Escape hatch if user wants to abandon a detached session without reconnecting
+        if self.session_detached:
+            set_session_detached(False)
+            self.session_detached = False
+            self.detached_context = None
+            self.stop_all_activity()
+            for w in self.scrollable_frame.winfo_children():
+                if hasattr(w, "mark_state_altered"):
+                    w.mark_state_altered("Detach Aborted")
+            self.btn_start_ocd.configure(text="Start OpenOCD", fg_color="#00695C", hover_color="#004D40", state="normal")
+            self.btn_detach_ocd.configure(text="Detach Session", state="normal")
+            self.btn_resume_ocd.configure(text="Resume Session", state="disabled")
+            self.btn_rst.configure(state="normal")
+            self.log_msg("Detached session aborted. Ready to start a fresh OpenOCD session.")
+            return
+
         if self.ocd_process is None:
             exe = self.ocd_exe_path.get().strip()
             cfg = self.ocd_cfg_path.get().strip()
@@ -732,18 +798,375 @@ class ModernOpenOCD_GUI(ctk.CTk):
                 self.log_msg("ERROR: Must select both OpenOCD exe and a .cfg file.")
                 return
             try:
+                set_session_detached(False)
                 self.abort_transfers = False
                 self.ocd_process = start_openocd_console(exe, cfg)
                 self.btn_start_ocd.configure(text="Stop OpenOCD", fg_color="#C62828", hover_color="#b71c1c")
+                self.btn_detach_ocd.configure(text="Detach Session", state="normal")
+                self.btn_resume_ocd.configure(text="Resume Session", state="disabled")
                 self.log_msg("OpenOCD started in colorized console window.")
             except Exception as e:
                 self.log_msg(f"Failed to start OpenOCD: {e}")
         else:
+            set_session_detached(False)
             self.stop_all_activity()
             stop_openocd_console(self.ocd_process)
             self.ocd_process = None
             self.btn_start_ocd.configure(text="Start OpenOCD", fg_color="#00695C", hover_color="#004D40")
             self.log_msg("OpenOCD server stopped. All polling and queued reads flushed.")
+
+    def detach_openocd_session(self):
+        """Snapshots target state, warns user, clears OpenOCD triggers cleanly, and releases JTAG pins."""
+        if self.session_detached:
+            return
+        self.btn_detach_ocd.configure(text="Checking...", state="disabled")
+
+        def _probe_task():
+            with self.jtag_lock:
+                try:
+                    with OpenOCDSession(timeout=2.0, ignore_detach=True) as ocd:
+                        state = ocd.send("[target current] curstate").strip().lower()
+                        was_halted = "halted" in state
+                        pc_str, pc_int = self._read_reg_hex(ocd, "pc") if was_halted else (None, None)
+                        sp_str, sp_int = self._read_reg_hex(ocd, "sp") if was_halted else (None, None)
+                        ra_str, ra_int = self._read_reg_hex(ocd, "ra") if was_halted else (None, None)
+                except Exception as e:
+                    self.after(0, lambda err=str(e): self._on_detach_probe_failed(err))
+                    return
+
+            self.after(
+                0,
+                lambda: self._confirm_and_execute_detach(
+                    state, was_halted, pc_str, pc_int, sp_str, sp_int, ra_str, ra_int
+                ),
+            )
+
+        threading.Thread(target=_probe_task, daemon=True).start()
+
+    def _on_detach_probe_failed(self, err_msg: str):
+        self.btn_detach_ocd.configure(text="Detach Session", state="normal")
+        self.log_msg(f"Detach Failed (Is OpenOCD running on port 6666?): {err_msg}")
+
+    def _confirm_and_execute_detach(self, state, was_halted, pc_str, pc_int, sp_str, sp_int, ra_str, ra_int):
+        halt_before_detach = False
+
+        if not was_halted:
+            ans = messagebox.askyesnocancel(
+                "Target Running — Halt Before Detaching?",
+                "The RISC-V CPU is currently RUNNING (not halted at a breakpoint).\n\n"
+                "• YES: Halt the CPU right now to freeze its PC before releasing JTAG.\n"
+                "• NO: Detach OpenOCD while leaving the CPU free-running.\n"
+                "• CANCEL: Abort detach.\n\n"
+                "Note: Do NOT issue a reset in your external JTAG client while detached.",
+            )
+            if ans is None:
+                self.btn_detach_ocd.configure(text="Detach Session", state="normal")
+                return
+            halt_before_detach = bool(ans)
+        else:
+            ok = messagebox.askokcancel(
+                "Detach OpenOCD Session — JTAG Handoff Warning",
+                f"CPU is currently HALTED at PC = {pc_str or 'unknown'}.\n\n"
+                "OpenOCD will shut down cleanly to release the USB JTAG pins for your hardware debugger "
+                "(e.g. Synopsys Identify / SmartDebug).\n\n"
+                "IMPORTANT HANDOFF RULES:\n"
+                "1. Do NOT reset the CPU/FPGA in the external JTAG tool.\n"
+                "2. Free-running FPGA fabric logic, DMAs, and watchdogs keep clocking while halted.\n"
+                "3. Disconnect/close the external JTAG tool before clicking 'Resume Session'.",
+            )
+            if not ok:
+                self.btn_detach_ocd.configure(text="Detach Session", state="normal")
+                return
+
+        # Freeze auto-polling without wiping armed breakpoint widgets
+        self.abort_transfers = True
+        self.disable_all_auto_poll()
+
+        armed_bps = []
+        for w in self.scrollable_frame.winfo_children():
+            if getattr(w, "is_armed", False) and w.winfo_exists():
+                armed_bps.append(
+                    {
+                        "widget": w,
+                        "set_cmd": getattr(w, "set_cmd", None),
+                        "was_halted_here": bool(getattr(w, "is_halted_here", False)),
+                    }
+                )
+
+        proc_to_close = self.ocd_process
+        self.btn_detach_ocd.configure(text="Detaching...", state="disabled")
+
+        def _detach_worker():
+            nonlocal was_halted, pc_str, pc_int, sp_str, sp_int, ra_str, ra_int
+            with self.jtag_lock:
+                try:
+                    with OpenOCDSession(timeout=2.0, ignore_detach=True) as ocd:
+                        if halt_before_detach:
+                            ocd.send("halt; wait_halt")
+                            was_halted = True
+                            pc_str, pc_int = self._read_reg_hex(ocd, "pc")
+                            sp_str, sp_int = self._read_reg_hex(ocd, "sp")
+                            ra_str, ra_int = self._read_reg_hex(ocd, "ra")
+                        # Clear triggers cleanly so no orphaned tdata1 trigger remains while detached; CPU stays halted
+                        ocd.send("rbp all; rwp all")
+                        ocd.send("shutdown")
+                except Exception:
+                    pass
+
+                graceful_shutdown_openocd(proc_to_close)
+                set_session_detached(True)
+
+            def _apply_detached_ui():
+                self.ocd_process = None
+                self.session_detached = True
+                self.detached_context = {
+                    "was_halted": was_halted,
+                    "halted_by_detach": halt_before_detach,
+                    "pc_str": pc_str,
+                    "pc_int": pc_int,
+                    "sp_str": sp_str,
+                    "sp_int": sp_int,
+                    "ra_str": ra_str,
+                    "ra_int": ra_int,
+                    "armed_bps": armed_bps,
+                }
+
+                for b in armed_bps:
+                    if b["widget"].winfo_exists() and hasattr(b["widget"], "set_detached_ui"):
+                        b["widget"].set_detached_ui(True, pc_str)
+
+                self.btn_start_ocd.configure(text="Abort Detach", fg_color="#555555", hover_color="#424242", state="normal")
+                self.btn_detach_ocd.configure(text="Detached", state="disabled")
+                self.btn_resume_ocd.configure(text="Resume Session", state="normal")
+                self.btn_rst.configure(state="disabled")
+
+                state_desc = f"HALTED at PC={pc_str}" if was_halted else "RUNNING"
+                self.log_msg(
+                    f"[DETACHED] OpenOCD closed & JTAG pins released ({state_desc}). "
+                    "Close external JTAG tool before clicking 'Resume Session'."
+                )
+
+            self.after(0, _apply_detached_ui)
+
+        threading.Thread(target=_detach_worker, daemon=True).start()
+
+    def resume_openocd_session(self):
+        """Re-launches/reconnects OpenOCD, verifies target state & PC/SP/RA, and restores hardware triggers."""
+        if not self.session_detached or not self.detached_context:
+            return
+
+        exe = self.ocd_exe_path.get().strip()
+        cfg = self.ocd_cfg_path.get().strip()
+
+        self.btn_resume_ocd.configure(text="Reconnecting...", state="disabled")
+        self.btn_start_ocd.configure(state="disabled")
+
+        def _resume_worker():
+            spawned_proc = None
+            # 1. Check if an external OpenOCD was already started by the user; otherwise spawn managed OpenOCD
+            already_up, _ = wait_for_openocd_ready(proc=None, timeout=0.4)
+            if not already_up:
+                if not exe or not cfg:
+                    self.after(
+                        0,
+                        lambda: self._on_resume_failed(
+                            "Select OpenOCD Exe and CFG paths (or start external OpenOCD) before clicking 'Resume Session'."
+                        ),
+                    )
+                    return
+                try:
+                    spawned_proc = start_openocd_console(exe, cfg)
+                except Exception as e:
+                    self.after(0, lambda err=str(e): self._on_resume_failed(f"Failed to launch OpenOCD: {err}"))
+                    return
+
+            # 2. Wait for OpenOCD JTAG examination & TCL server readiness
+            ready, state_or_err = wait_for_openocd_ready(proc=spawned_proc, timeout=8.0)
+            if not ready:
+                if spawned_proc is not None:
+                    stop_openocd_console(spawned_proc)
+                self.after(
+                    0,
+                    lambda err=state_or_err: self._on_resume_failed(
+                        f"{err}\n\nEnsure your other JTAG client (e.g. Identify / SmartDebug) is closed so the USB JTAG probe is free."
+                    ),
+                )
+                return
+
+            # 3. Query current state & registers and compare against pre-detach snapshot
+            ctx = self.detached_context
+            with self.jtag_lock:
+                try:
+                    with OpenOCDSession(timeout=2.5, ignore_detach=True) as ocd:
+                        curstate = ocd.send("[target current] curstate").strip().lower()
+                        now_halted = "halted" in curstate
+                        new_pc_str, new_pc_int = self._read_reg_hex(ocd, "pc") if now_halted else (None, None)
+                        new_sp_str, new_sp_int = self._read_reg_hex(ocd, "sp") if now_halted else (None, None)
+                        new_ra_str, new_ra_int = self._read_reg_hex(ocd, "ra") if now_halted else (None, None)
+
+                        expected_halted = ctx["was_halted"]
+                        pc_matches = (ctx["pc_int"] == new_pc_int) if (expected_halted and now_halted) else False
+                        state_intact = (expected_halted and now_halted and pc_matches) or (
+                            not expected_halted and not now_halted
+                        )
+
+                        # Re-register hardware triggers in the new OpenOCD instance only if target state is intact
+                        resynced_count = 0
+                        if state_intact:
+                            for b in ctx["armed_bps"]:
+                                if b["widget"].winfo_exists() and b["set_cmd"]:
+                                    ocd.send(b["set_cmd"])
+                                    resynced_count += 1
+                except Exception as e:
+                    if spawned_proc is not None:
+                        stop_openocd_console(spawned_proc)
+                    self.after(0, lambda err=str(e): self._on_resume_failed(f"JTAG verification query failed: {err}"))
+                    return
+
+                set_session_detached(False)
+                self.abort_transfers = False
+
+            self.after(
+                0,
+                lambda: self._finish_resume_session(
+                    spawned_proc,
+                    curstate,
+                    now_halted,
+                    new_pc_str,
+                    new_pc_int,
+                    new_sp_str,
+                    new_sp_int,
+                    new_ra_str,
+                    new_ra_int,
+                    state_intact,
+                    resynced_count,
+                ),
+            )
+
+        threading.Thread(target=_resume_worker, daemon=True).start()
+
+    def _on_resume_failed(self, msg: str):
+        """Keeps detached snapshot alive so the user can close Identify and retry 'Resume Session'."""
+        self.btn_resume_ocd.configure(text="Resume Session", state="normal")
+        self.btn_start_ocd.configure(state="normal")
+        self.log_msg(f"Resume Session Failed: {msg.splitlines()[0]}")
+        messagebox.showerror("Resume Session Failed — JTAG Busy or Unreachable", msg)
+
+    def _finish_resume_session(
+        self,
+        spawned_proc,
+        curstate,
+        now_halted,
+        new_pc_str,
+        new_pc_int,
+        new_sp_str,
+        new_sp_int,
+        new_ra_str,
+        new_ra_int,
+        state_intact,
+        resynced_count,
+    ):
+        ctx = self.detached_context
+        self.detached_context = None
+        self.session_detached = False
+        if spawned_proc is not None:
+            self.ocd_process = spawned_proc
+
+        # Restore Bar 1 button states
+        if self.ocd_process is not None:
+            self.btn_start_ocd.configure(text="Stop OpenOCD", fg_color="#C62828", hover_color="#b71c1c", state="normal")
+        else:
+            self.btn_start_ocd.configure(text="Start OpenOCD", fg_color="#00695C", hover_color="#004D40", state="normal")
+        self.btn_detach_ocd.configure(text="Detach Session", state="normal")
+        self.btn_resume_ocd.configure(text="Resume Session", state="disabled")
+        self.btn_rst.configure(state="normal")
+
+        expected_halted = ctx["was_halted"]
+
+        # Case 1: Halted state & PC verified intact
+        if expected_halted and state_intact:
+            any_bp_halted = any(b["was_halted_here"] and b["widget"].winfo_exists() for b in ctx["armed_bps"])
+            self.target_halted_at_bp = any_bp_halted
+            for b in ctx["armed_bps"]:
+                if b["widget"].winfo_exists() and hasattr(b["widget"], "set_detached_ui"):
+                    b["widget"].set_detached_ui(False, new_pc_str)
+
+            self.refresh_other_widgets_halted()
+
+            sp_changed = ctx["sp_int"] is not None and new_sp_int is not None and ctx["sp_int"] != new_sp_int
+            ra_changed = ctx["ra_int"] is not None and new_ra_int is not None and ctx["ra_int"] != new_ra_int
+            if sp_changed or ra_changed:
+                warn = (
+                    f"PC still matches ({new_pc_str}), but SP/RA changed while detached:\n"
+                    f"  SP: {ctx['sp_str']} -> {new_sp_str}\n"
+                    f"  RA: {ctx['ra_str']} -> {new_ra_str}\n\n"
+                    "Target was kept HALTED. Inspect variables before resuming execution."
+                )
+                self.log_msg(f"[RESUME WARNING] PC={new_pc_str} matched, but SP/RA changed during detach!")
+                messagebox.showwarning("Register Change Detected During Detach", warn)
+                return
+
+            self.log_msg(
+                f"[RESUMED SESSION] Verified CPU still HALTED at PC={new_pc_str} (SP/RA intact). "
+                f"Re-synced {resynced_count} trigger(s)."
+            )
+
+            # If user halted on-the-fly via Detach (no breakpoint widget holding the halt), offer to resume CPU now
+            if ctx.get("halted_by_detach") and not any_bp_halted:
+                if messagebox.askyesno(
+                    "Session Verified — Resume CPU Execution?",
+                    f"Verified CPU still halted at PC = {new_pc_str}.\n\nResume firmware execution now?",
+                ):
+                    def _unpause():
+                        with self.jtag_lock:
+                            try:
+                                with OpenOCDSession(timeout=2.0) as ocd:
+                                    ocd.send("resume")
+                                self.after(0, lambda: self.log_msg("Target CPU resumed after JTAG handoff."))
+                            except Exception as e:
+                                self.after(0, lambda err=str(e): self.log_msg(f"Resume CPU error: {err}"))
+
+                    threading.Thread(target=_unpause, daemon=True).start()
+            return
+
+        # Case 2: Detached while running and still running
+        if not expected_halted and state_intact:
+            self.target_halted_at_bp = False
+            for b in ctx["armed_bps"]:
+                if b["widget"].winfo_exists() and hasattr(b["widget"], "set_detached_ui"):
+                    b["widget"].set_detached_ui(False)
+            self.log_msg(f"[RESUMED SESSION] Reattached to running target; re-armed {resynced_count} trigger(s).")
+            return
+
+        # Case 3: Target state or PC was altered while detached!
+        self.target_halted_at_bp = False
+        if expected_halted and not now_halted:
+            reason = "Target Now Running"
+            detail_msg = (
+                f"Expected CPU HALTED at PC = {ctx['pc_str']}, but target is now RUNNING ({curstate}).\n\n"
+                "A reset or resume occurred while detached (check your external JTAG tool or OpenOCD .cfg script). "
+                "Previous breakpoints were left disarmed for safety."
+            )
+        elif expected_halted and now_halted:
+            reason = f"PC Moved -> {new_pc_str}"
+            self.refresh_other_widgets_halted()
+            detail_msg = (
+                f"CPU is halted, but Program Counter changed while detached!\n\n"
+                f"  Before Detach: PC = {ctx['pc_str']}\n"
+                f"  On Reconnect:  PC = {new_pc_str}\n\n"
+                "Target remains HALTED for inspection, and previous breakpoints were disarmed so you don't step from an unexpected state."
+            )
+        else:
+            reason = f"Halted @ {new_pc_str}"
+            self.refresh_other_widgets_halted()
+            detail_msg = f"Target was running before detach, but is now HALTED at PC = {new_pc_str}."
+
+        for b in ctx["armed_bps"]:
+            if b["widget"].winfo_exists() and hasattr(b["widget"], "mark_state_altered"):
+                b["widget"].mark_state_altered(reason)
+
+        self.log_msg(f"[STATE ALTERED] {reason} detected on Resume Session! Triggers left disarmed.")
+        messagebox.showwarning("Target State Altered During JTAG Detach", detail_msg)
 
     def reset_target(self):
         def _task():
