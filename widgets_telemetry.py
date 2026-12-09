@@ -60,6 +60,21 @@ class BaseWidget(ctk.CTkFrame):
         "BreakOnVarWidget": (820, 260),
     }
 
+    SUPPORTS_PORTRAIT = False
+
+    PORTRAIT_MIN_SIZES = {
+        "AliveLightWidget": (230, 190),
+        "VarSlider": (230, 280),
+        "EnumSelectorWidget": (240, 260),
+        "MemFileLoader": (240, 230),
+        "ReadMonitor": (250, 210),
+        "MemBlockPlotter": (260, 380),
+        "RoiCropWidget": (460, 560),
+        "BreakOnFuncWidget": (440, 480),
+        "BreakOnLineWidget": (440, 480),
+        "BreakOnVarWidget": (440, 480),
+    }
+
     def __init__(self, parent, **kwargs):
         cls_name = self.__class__.__name__
         def_w, def_h = self.DEFAULT_SIZES.get(cls_name, (580, 150))
@@ -71,6 +86,7 @@ class BaseWidget(ctk.CTkFrame):
         self._tile_h = int(kwargs["height"])
         self._tile_x = 20
         self._tile_y = 20
+        self._is_vertical = False
         self._tile_placed = False
         self._auto_scroll_on_spawn = True
         self._updating_scrollbars = False
@@ -113,6 +129,15 @@ class BaseWidget(ctk.CTkFrame):
     def _get_min_content_size(self):
         """Returns the natural logical content (min_w, min_h) below which tile scrollbars appear."""
         cls_name = self.__class__.__name__
+        if self._is_vertical and self.SUPPORTS_PORTRAIT:
+            min_w, min_h = self.PORTRAIT_MIN_SIZES.get(cls_name, (250, 220))
+            if cls_name == "ReadMonitor":
+                if hasattr(self, "show_bitfields") and self.show_bitfields.get():
+                    min_h += 210
+                if hasattr(self, "show_plot") and self.show_plot.get():
+                    min_h += 260
+            return min_w, min_h
+
         min_w, min_h = self.MIN_CONTENT_SIZES.get(cls_name, (550, 130))
         if cls_name == "ReadMonitor":
             if hasattr(self, "show_bitfields") and self.show_bitfields.get():
@@ -120,6 +145,19 @@ class BaseWidget(ctk.CTkFrame):
             if hasattr(self, "show_plot") and self.show_plot.get():
                 min_h += 230
         return min_w, min_h
+
+    def _check_orientation(self):
+        """Triggers _apply_orientation() only when crossing height > width."""
+        if not self.SUPPORTS_PORTRAIT or not self.winfo_exists():
+            return
+        want_vertical = self._tile_h > self._tile_w
+        if want_vertical != self._is_vertical:
+            self._is_vertical = want_vertical
+            self._apply_orientation(self._is_vertical)
+
+    def _apply_orientation(self, is_vertical: bool):
+        """Overridden by subclasses to rearrange internal widgets vertically or horizontally."""
+        pass
 
     def _build_scroll_viewport(self):
         """Creates a viewport with auto-appearing horizontal & vertical sliding bars."""
@@ -571,6 +609,7 @@ class BaseWidget(ctk.CTkFrame):
             self._tile_h = int(new_h)
             self.configure(width=self._tile_w, height=self._tile_h)
             self._lift_handles()
+            self._check_orientation()
             self._on_viewport_configure()
             self._update_canvas_height(allow_shrink=True)
 
@@ -1105,7 +1144,9 @@ class EnumSelectorWidget(BaseWidget):
 
 
 class ReadMonitor(BaseWidget):
-    # --- SINGLE VARIABLE READ, PLOT, & BITFIELD WIDGET ---
+    # --- SINGLE VARIABLE READ, PLOT, & BITFIELD WIDGET (LANDSCAPE + PORTRAIT) ---
+    SUPPORTS_PORTRAIT = True
+
     def __init__(self, parent, app):
         super().__init__(parent, corner_radius=10, border_width=2, border_color="#0277BD")
         self.app = app
@@ -1135,88 +1176,87 @@ class ReadMonitor(BaseWidget):
         self._sync_gen = 0
         self._last_logged_array_res = None
 
-        config_frame = ctk.CTkFrame(self, fg_color="transparent")
-        config_frame.pack(fill="x", padx=10, pady=(4, 4))
+        # --- TOP CONFIG CONTROLS ---
+        self.config_frame = ctk.CTkFrame(self, fg_color="transparent")
+        self.config_frame.pack(fill="x", padx=10, pady=(4, 4))
 
-        ctk.CTkLabel(config_frame, text="Read | Addr/Name:").grid(row=0, column=0, padx=(5, 2))
-        name_entry = ctk.CTkEntry(config_frame, textvariable=self.var_name, width=130)
-        name_entry.grid(row=0, column=1, padx=2)
-        name_entry.bind("<Return>", lambda e: self.execute_read())
+        self.lbl_title = ctk.CTkLabel(self.config_frame, text="Read | Addr/Name:")
+        self.name_entry = ctk.CTkEntry(self.config_frame, textvariable=self.var_name, width=130)
+        self.name_entry.bind("<Return>", lambda e: self.execute_read())
 
-        ctk.CTkLabel(config_frame, text="Type:").grid(row=0, column=2, padx=(10, 2))
-        ctk.CTkComboBox(
-            config_frame,
+        self.lbl_type = ctk.CTkLabel(self.config_frame, text="Type:")
+        self.type_combo = ctk.CTkComboBox(
+            self.config_frame,
             variable=self.var_type,
             values=["uint8", "uint16", "uint32", "int8", "int16", "int32"],
             width=85,
             command=lambda x: self.execute_read(),
-        ).grid(row=0, column=3, padx=2)
+        )
 
-        ctk.CTkLabel(config_frame, text="Frac Bits:").grid(row=0, column=4, padx=(10, 2))
-        ctk.CTkEntry(config_frame, textvariable=self.frac_bits, width=35).grid(row=0, column=5, padx=2)
+        self.lbl_frac = ctk.CTkLabel(self.config_frame, text="Frac Bits:")
+        self.frac_entry = ctk.CTkEntry(self.config_frame, textvariable=self.frac_bits, width=35)
 
-        ctk.CTkCheckBox(config_frame, text="Bitfields", variable=self.show_bitfields, command=self.toggle_bitfields).grid(row=0, column=6, padx=(15, 5))
-        ctk.CTkCheckBox(config_frame, text="Plot", variable=self.show_plot, command=self.toggle_plot).grid(row=0, column=7, padx=5)
-        ctk.CTkButton(config_frame, text="X", width=30, fg_color="#C62828", hover_color="#b71c1c", command=self.destroy).grid(row=0, column=8, padx=(10, 5))
+        self.chk_bf = ctk.CTkCheckBox(self.config_frame, text="Bitfields", variable=self.show_bitfields, command=self.toggle_bitfields)
+        self.chk_plot = ctk.CTkCheckBox(self.config_frame, text="Plot", variable=self.show_plot, command=self.toggle_plot)
+        self.btn_close = ctk.CTkButton(self.config_frame, text="X", width=30, fg_color="#C62828", hover_color="#b71c1c", command=self.destroy)
 
-        display_frame = ctk.CTkFrame(self, fg_color="transparent")
-        display_frame.pack(fill="x", padx=15, pady=(4, 8))
+        # --- READOUT & POLL CONTROLS ---
+        self.display_frame = ctk.CTkFrame(self, fg_color="transparent")
+        self.display_frame.pack(fill="x", padx=15, pady=(4, 8))
 
-        self.value_label = ctk.CTkLabel(display_frame, text="0", font=("Consolas", 20, "bold"), width=120, anchor="w")
-        self.value_label.pack(side="left", padx=(0, 15))
-
-        self.progress = ctk.CTkProgressBar(display_frame)
-        self.progress.pack(side="left", fill="x", expand=True, padx=10)
+        self.value_label = ctk.CTkLabel(self.display_frame, text="0", font=("Consolas", 20, "bold"), width=120, anchor="w")
+        self.progress = ctk.CTkProgressBar(self.display_frame)
         self.progress.set(0)
 
-        ctk.CTkButton(display_frame, text="Read Now", width=80, command=self.execute_read).pack(side="right")
-        ctk.CTkSwitch(display_frame, text="Auto", variable=self.auto_poll, command=self.toggle_poll).pack(side="right", padx=(10, 5))
-        ctk.CTkLabel(display_frame, text="ms").pack(side="right", padx=(0, 5))
-        ctk.CTkEntry(display_frame, textvariable=self.poll_interval, width=50).pack(side="right")
+        self.ms_entry = ctk.CTkEntry(self.display_frame, textvariable=self.poll_interval, width=50)
+        self.lbl_ms = ctk.CTkLabel(self.display_frame, text="ms")
+        self.sw_auto = ctk.CTkSwitch(self.display_frame, text="Auto", variable=self.auto_poll, command=self.toggle_poll)
+        self.btn_read = ctk.CTkButton(self.display_frame, text="Read Now", width=80, command=self.execute_read)
 
         # --- BITFIELD UI ---
         self.bf_frame = ctk.CTkFrame(self, fg_color="#1E1E1E", corner_radius=5)
         self.bitfield_rows = []
         for _ in range(4):
             row_frame = ctk.CTkFrame(self.bf_frame, fg_color="transparent")
-            row_frame.pack(fill="x", pady=2, padx=10)
+            row_frame.pack(fill="x", pady=2, padx=8)
 
             name_var = ctk.StringVar()
             range_var = ctk.StringVar()
 
-            ctk.CTkLabel(row_frame, text="Field:").pack(side="left")
-            ctk.CTkEntry(row_frame, textvariable=name_var, width=120).pack(side="left", padx=(5, 15))
-
-            ctk.CTkLabel(row_frame, text="Bits:").pack(side="left")
-            ctk.CTkEntry(row_frame, textvariable=range_var, width=80).pack(side="left", padx=5)
-
+            lbl_f = ctk.CTkLabel(row_frame, text="Field:")
+            ent_name = ctk.CTkEntry(row_frame, textvariable=name_var, width=120)
+            lbl_b = ctk.CTkLabel(row_frame, text="Bits:")
+            ent_rng = ctk.CTkEntry(row_frame, textvariable=range_var, width=80)
             val_lbl = ctk.CTkLabel(row_frame, text="-", font=("Consolas", 14, "bold"), text_color="#00FF00", width=120, anchor="w")
-            val_lbl.pack(side="left", padx=15)
 
-            self.bitfield_rows.append({"name": name_var, "range": range_var, "label": val_lbl})
+            self.bitfield_rows.append({
+                "frame": row_frame,
+                "lbl_f": lbl_f,
+                "ent_name": ent_name,
+                "lbl_b": lbl_b,
+                "ent_rng": ent_rng,
+                "name": name_var,
+                "range": range_var,
+                "label": val_lbl,
+            })
 
         # --- PLOT UI ---
         self.plot_frame = ctk.CTkFrame(self, fg_color="#242424", corner_radius=5)
 
-        plot_ctrl_frame = ctk.CTkFrame(self.plot_frame, fg_color="transparent")
-        plot_ctrl_frame.pack(fill="x", padx=10, pady=(5, 0))
+        self.plot_ctrl_frame = ctk.CTkFrame(self.plot_frame, fg_color="transparent")
+        self.plot_ctrl_frame.pack(fill="x", padx=8, pady=(5, 2))
 
-        ctk.CTkLabel(plot_ctrl_frame, text="Buffer:").pack(side="left")
-        ctk.CTkEntry(plot_ctrl_frame, textvariable=self.plot_buffer_size, width=50).pack(side="left", padx=5)
-
-        ctk.CTkCheckBox(plot_ctrl_frame, text="Auto-Y", variable=self.auto_scale, width=60, command=self.update_plot_visuals).pack(side="left", padx=(15, 5))
-
-        ctk.CTkLabel(plot_ctrl_frame, text="Y-Min:").pack(side="left", padx=(5, 2))
-        ctk.CTkEntry(plot_ctrl_frame, textvariable=self.y_min, width=50).pack(side="left", padx=2)
-
-        ctk.CTkLabel(plot_ctrl_frame, text="Y-Max:").pack(side="left", padx=(10, 2))
-        ctk.CTkEntry(plot_ctrl_frame, textvariable=self.y_max, width=50).pack(side="left", padx=2)
-
-        ctk.CTkButton(plot_ctrl_frame, text="Clear", width=60, fg_color="#555555", command=self.clear_plot).pack(side="right")
+        self.lbl_buf = ctk.CTkLabel(self.plot_ctrl_frame, text="Buffer:")
+        self.ent_buf = ctk.CTkEntry(self.plot_ctrl_frame, textvariable=self.plot_buffer_size, width=50)
+        self.chk_autoscale = ctk.CTkCheckBox(self.plot_ctrl_frame, text="Auto-Y", variable=self.auto_scale, width=65, command=self.update_plot_visuals)
+        self.lbl_ymin = ctk.CTkLabel(self.plot_ctrl_frame, text="Y-Min:")
+        self.ent_ymin = ctk.CTkEntry(self.plot_ctrl_frame, textvariable=self.y_min, width=50)
+        self.lbl_ymax = ctk.CTkLabel(self.plot_ctrl_frame, text="Y-Max:")
+        self.ent_ymax = ctk.CTkEntry(self.plot_ctrl_frame, textvariable=self.y_max, width=50)
+        self.btn_clear = ctk.CTkButton(self.plot_ctrl_frame, text="Clear", width=56, fg_color="#555555", command=self.clear_plot)
 
         self.fig = Figure(figsize=(5.5, 2.0), dpi=100)
         self.fig.patch.set_facecolor("#242424")
-        self.fig.subplots_adjust(left=0.09, right=0.98, top=0.9, bottom=0.2)
 
         self.ax = self.fig.add_subplot(111)
         self.ax.set_facecolor("#1E1E1E")
@@ -1227,7 +1267,139 @@ class ReadMonitor(BaseWidget):
         (self.line,) = self.ax.plot([], [], color="#00a8ff", linewidth=1.5)
 
         self.canvas = FigureCanvasTkAgg(self.fig, master=self.plot_frame)
-        self.canvas.get_tk_widget().pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        self.canvas.get_tk_widget().pack(fill="both", expand=True, padx=8, pady=(0, 8))
+
+        self._apply_orientation(False)
+
+    def _apply_orientation(self, is_vertical: bool):
+        """Reflows controls and flips plot axes between Landscape (w >= h) and Portrait (h > w)."""
+        # 1. Config Frame
+        for w in self.config_frame.winfo_children():
+            w.grid_forget()
+        for c in range(9):
+            self.config_frame.grid_columnconfigure(c, weight=0)
+
+        if is_vertical:
+            self.config_frame.grid_columnconfigure(1, weight=1)
+            self.config_frame.grid_columnconfigure(3, weight=1)
+            self.lbl_frac.configure(text="Frac:")
+
+            self.lbl_title.grid(row=0, column=0, columnspan=3, padx=(4, 2), pady=(2, 2), sticky="w")
+            self.btn_close.grid(row=0, column=3, padx=(2, 4), pady=(2, 2), sticky="e")
+            self.name_entry.grid(row=1, column=0, columnspan=4, padx=4, pady=2, sticky="ew")
+
+            self.lbl_type.grid(row=2, column=0, padx=(4, 2), pady=2, sticky="w")
+            self.type_combo.grid(row=2, column=1, padx=2, pady=2, sticky="ew")
+            self.lbl_frac.grid(row=2, column=2, padx=(6, 2), pady=2, sticky="e")
+            self.frac_entry.grid(row=2, column=3, padx=(2, 4), pady=2, sticky="ew")
+
+            self.chk_bf.grid(row=3, column=0, columnspan=2, padx=4, pady=(2, 2), sticky="w")
+            self.chk_plot.grid(row=3, column=2, columnspan=2, padx=4, pady=(2, 2), sticky="w")
+        else:
+            self.lbl_frac.configure(text="Frac Bits:")
+            self.lbl_title.grid(row=0, column=0, padx=(5, 2), pady=2)
+            self.name_entry.grid(row=0, column=1, padx=2, pady=2)
+            self.lbl_type.grid(row=0, column=2, padx=(10, 2), pady=2)
+            self.type_combo.grid(row=0, column=3, padx=2, pady=2)
+            self.lbl_frac.grid(row=0, column=4, padx=(10, 2), pady=2)
+            self.frac_entry.grid(row=0, column=5, padx=2, pady=2)
+            self.chk_bf.grid(row=0, column=6, padx=(15, 5), pady=2)
+            self.chk_plot.grid(row=0, column=7, padx=5, pady=2)
+            self.btn_close.grid(row=0, column=8, padx=(10, 5), pady=2)
+
+        # 2. Readout & Poll Frame
+        for w in self.display_frame.winfo_children():
+            w.grid_forget()
+        for c in range(6):
+            self.display_frame.grid_columnconfigure(c, weight=0)
+
+        if is_vertical:
+            self.display_frame.grid_columnconfigure(0, weight=1)
+            self.value_label.grid(row=0, column=0, columnspan=4, padx=2, pady=(0, 2), sticky="w")
+            self.progress.grid(row=1, column=0, columnspan=4, padx=2, pady=(0, 6), sticky="ew")
+            self.btn_read.grid(row=2, column=0, padx=(2, 4), pady=2, sticky="w")
+            self.sw_auto.grid(row=2, column=1, padx=4, pady=2, sticky="w")
+            self.ms_entry.grid(row=2, column=2, padx=(4, 2), pady=2, sticky="e")
+            self.lbl_ms.grid(row=2, column=3, padx=(0, 2), pady=2, sticky="w")
+        else:
+            self.display_frame.grid_columnconfigure(1, weight=1)
+            self.value_label.grid(row=0, column=0, padx=(0, 12), pady=2, sticky="w")
+            self.progress.grid(row=0, column=1, padx=8, pady=2, sticky="ew")
+            self.ms_entry.grid(row=0, column=2, padx=(8, 2), pady=2)
+            self.lbl_ms.grid(row=0, column=3, padx=(0, 6), pady=2)
+            self.sw_auto.grid(row=0, column=4, padx=6, pady=2)
+            self.btn_read.grid(row=0, column=5, padx=(6, 0), pady=2)
+
+        # 3. Bitfield Rows
+        for bf in self.bitfield_rows:
+            rf = bf["frame"]
+            for w in rf.winfo_children():
+                w.grid_forget()
+            for c in range(5):
+                rf.grid_columnconfigure(c, weight=0)
+
+            if is_vertical:
+                rf.grid_columnconfigure(1, weight=1)
+                bf["ent_name"].configure(width=90)
+                bf["ent_rng"].configure(width=52)
+                bf["lbl_f"].grid(row=0, column=0, padx=(2, 2), pady=1, sticky="w")
+                bf["ent_name"].grid(row=0, column=1, padx=(2, 6), pady=1, sticky="ew")
+                bf["lbl_b"].grid(row=0, column=2, padx=(2, 2), pady=1, sticky="e")
+                bf["ent_rng"].grid(row=0, column=3, padx=(2, 2), pady=1, sticky="e")
+                bf["label"].grid(row=1, column=0, columnspan=4, padx=(6, 2), pady=(0, 3), sticky="w")
+            else:
+                bf["ent_name"].configure(width=120)
+                bf["ent_rng"].configure(width=80)
+                bf["lbl_f"].grid(row=0, column=0, padx=(2, 4), pady=1)
+                bf["ent_name"].grid(row=0, column=1, padx=(0, 12), pady=1)
+                bf["lbl_b"].grid(row=0, column=2, padx=(2, 4), pady=1)
+                bf["ent_rng"].grid(row=0, column=3, padx=(0, 12), pady=1)
+                bf["label"].grid(row=0, column=4, padx=4, pady=1, sticky="w")
+
+        # 4. Plot Controls & Axis Orientation
+        for w in self.plot_ctrl_frame.winfo_children():
+            w.grid_forget()
+        for c in range(9):
+            self.plot_ctrl_frame.grid_columnconfigure(c, weight=0)
+
+        if is_vertical:
+            self.plot_ctrl_frame.grid_columnconfigure(3, weight=1)
+            self.lbl_buf.configure(text="Buf:")
+            self.chk_autoscale.configure(text="Auto-X")
+            self.lbl_ymin.configure(text="X-Min:")
+            self.lbl_ymax.configure(text="X-Max:")
+
+            self.lbl_buf.grid(row=0, column=0, padx=(2, 2), pady=2, sticky="w")
+            self.ent_buf.grid(row=0, column=1, padx=2, pady=2, sticky="w")
+            self.chk_autoscale.grid(row=0, column=2, padx=(8, 4), pady=2, sticky="w")
+            self.btn_clear.grid(row=0, column=3, padx=2, pady=2, sticky="e")
+
+            self.lbl_ymin.grid(row=1, column=0, padx=(2, 2), pady=2, sticky="w")
+            self.ent_ymin.grid(row=1, column=1, padx=2, pady=2, sticky="w")
+            self.lbl_ymax.grid(row=1, column=2, padx=(8, 2), pady=2, sticky="e")
+            self.ent_ymax.grid(row=1, column=3, padx=2, pady=2, sticky="w")
+
+            self.fig.subplots_adjust(left=0.18, right=0.95, top=0.97, bottom=0.08)
+        else:
+            self.plot_ctrl_frame.grid_columnconfigure(7, weight=1)
+            self.lbl_buf.configure(text="Buffer:")
+            self.chk_autoscale.configure(text="Auto-Y")
+            self.lbl_ymin.configure(text="Y-Min:")
+            self.lbl_ymax.configure(text="Y-Max:")
+
+            self.lbl_buf.grid(row=0, column=0, padx=(2, 4), pady=2)
+            self.ent_buf.grid(row=0, column=1, padx=2, pady=2)
+            self.chk_autoscale.grid(row=0, column=2, padx=(12, 4), pady=2)
+            self.lbl_ymin.grid(row=0, column=3, padx=(4, 2), pady=2)
+            self.ent_ymin.grid(row=0, column=4, padx=2, pady=2)
+            self.lbl_ymax.grid(row=0, column=5, padx=(8, 2), pady=2)
+            self.ent_ymax.grid(row=0, column=6, padx=2, pady=2)
+            self.btn_clear.grid(row=0, column=7, padx=2, pady=2, sticky="e")
+
+            self.fig.subplots_adjust(left=0.09, right=0.98, top=0.90, bottom=0.20)
+
+        if self.show_plot.get():
+            self.update_plot_visuals()
 
     def get_poll_interval_ms(self) -> int:
         try:
@@ -1242,8 +1414,7 @@ class ReadMonitor(BaseWidget):
 
     def get_buffer_capacity(self) -> int:
         try:
-            buf_sz = max(10, int(self.plot_buffer_size.get()))
-            return buf_sz
+            return max(10, int(self.plot_buffer_size.get()))
         except ValueError:
             self.plot_buffer_size.set("100")
             return 100
@@ -1257,16 +1428,15 @@ class ReadMonitor(BaseWidget):
             self._poll_timer = None
 
     def _apply_optional_panes(self):
-        """Packs or unpacks the bitfield and plot frames inside _inner_frame without resetting custom tile sizes."""
         self._adopt_children_into_viewport()
         if self.show_bitfields.get():
-            self.bf_frame.pack(fill="x", padx=15, pady=(0, 10), in_=self._inner_frame)
+            self.bf_frame.pack(fill="x", padx=12, pady=(0, 8), in_=self._inner_frame)
             self._adopted_children.add(self.bf_frame)
         else:
             self.bf_frame.pack_forget()
 
         if self.show_plot.get():
-            self.plot_frame.pack(fill="both", expand=True, padx=15, pady=(0, 12), in_=self._inner_frame)
+            self.plot_frame.pack(fill="both", expand=True, padx=12, pady=(0, 10), in_=self._inner_frame)
             self._adopted_children.add(self.plot_frame)
             self.update_plot_visuals()
         else:
@@ -1275,12 +1445,21 @@ class ReadMonitor(BaseWidget):
         self._on_viewport_configure()
 
     def _recalc_read_tile_height(self):
-        h = 145
-        if self.show_bitfields.get():
-            h += 145
-        if self.show_plot.get():
-            h += 245
-        self.set_tile_size(h=h)
+        if self._is_vertical:
+            h = 235
+            if self.show_bitfields.get():
+                h += 215
+            if self.show_plot.get():
+                h += 280
+            # Keep height > width so toggling checkboxes inside a vertical tile stays portrait
+            self.set_tile_size(h=max(self._tile_w + 20, h))
+        else:
+            h = 145
+            if self.show_bitfields.get():
+                h += 145
+            if self.show_plot.get():
+                h += 245
+            self.set_tile_size(h=h)
 
     def toggle_bitfields(self):
         self._apply_optional_panes()
@@ -1291,7 +1470,6 @@ class ReadMonitor(BaseWidget):
     def toggle_plot(self):
         self._apply_optional_panes()
         self._recalc_read_tile_height()
-        # If Plot is hidden while part of a synced plot group, hand back to normal individual polling
         if not self.show_plot.get() and self._plot_synced:
             self._plot_synced = False
             if self.auto_poll.get():
@@ -1331,7 +1509,11 @@ class ReadMonitor(BaseWidget):
 
         name = self.var_name.get()
         v_type = self.var_type.get()
-        addr, err_msg = self.resolve_target_addr(name)
+        if hasattr(self, "resolve_target_addr"):
+            addr, err_msg = self.resolve_target_addr(name)
+        else:
+            addr, err_msg = self.get_resolved_addr(name), None
+
         if not addr:
             self.value_label.configure(text="ERR")
             self.auto_poll.set(False)
@@ -1340,7 +1522,6 @@ class ReadMonitor(BaseWidget):
             self.app.log_msg(err_msg or f"Wait: '{name}' is not a valid map symbol or hex address!")
             return
 
-        # Log the computed hex address once whenever an array expression/type changes (never spams Auto Poll)
         if "[" in name:
             res_key = (name.strip(), v_type, addr)
             if res_key != self._last_logged_array_res:
@@ -1414,7 +1595,6 @@ class ReadMonitor(BaseWidget):
         if match:
             try:
                 raw_val = int(match.group(1), 16)
-
                 v_type = self.var_type.get()
                 is_signed = v_type.startswith("int")
                 bits = 8 if "8" in v_type else (16 if "16" in v_type else 32)
@@ -1452,15 +1632,10 @@ class ReadMonitor(BaseWidget):
                                     low = int(m.group(2)) if m.group(2) else high
                                     if low > high:
                                         high, low = low, high
-
                                     width = high - low + 1
                                     mask = ((1 << width) - 1) << low
                                     bf_val = (raw_val & mask) >> low
-
-                                    if width == 1:
-                                        bf["label"].configure(text=f"{bf_val}")
-                                    else:
-                                        bf["label"].configure(text=f"{bf_val} (0x{bf_val:X})")
+                                    bf["label"].configure(text=f"{bf_val}" if width == 1 else f"{bf_val} (0x{bf_val:X})")
                                 else:
                                     bf["label"].configure(text="SYNTAX ERR")
                             except Exception:
@@ -1478,7 +1653,6 @@ class ReadMonitor(BaseWidget):
             except ValueError:
                 pass
 
-        # Keep synced X-axis indices strictly locked even if a single JTAG response failed to parse
         if from_sync_tick and not skip_plot_append:
             self.x_data.append(self._sample_idx)
             self.y_data.append(float("nan"))
@@ -1492,36 +1666,39 @@ class ReadMonitor(BaseWidget):
         if len(xs) != len(ys):
             xs = list(range(len(ys)))
 
-        self.line.set_xdata(xs)
-        self.line.set_ydata(ys)
-
         buf_sz = self.y_data.maxlen if self.y_data.maxlen else 100
         if xs and xs[-1] >= buf_sz:
-            x_max = xs[-1]
-            self.ax.set_xlim(x_max - buf_sz + 1, x_max)
+            idx_min, idx_max = xs[-1] - buf_sz + 1, xs[-1]
         else:
-            self.ax.set_xlim(0, max(1, buf_sz - 1))
+            idx_min, idx_max = 0, max(1, buf_sz - 1)
 
+        val_bounds = (-1.0, 1.0)
         if self.auto_scale.get():
             finite_ys = [v for v in ys if not math.isnan(v)]
             if finite_ys:
-                ymin, ymax = min(finite_ys), max(finite_ys)
-                if ymin == ymax:
-                    pad = max(1.0, abs(ymin) * 0.1)
-                    self.ax.set_ylim(ymin - pad, ymax + pad)
-                else:
-                    pad = (ymax - ymin) * 0.08
-                    self.ax.set_ylim(ymin - pad, ymax + pad)
+                vmin, vmax = min(finite_ys), max(finite_ys)
+                pad = max(1.0, abs(vmin) * 0.1) if vmin == vmax else (vmax - vmin) * 0.08
+                val_bounds = (vmin - pad, vmax + pad)
         else:
             try:
-                ymin = float(self.y_min.get())
-                ymax = float(self.y_max.get())
-                if ymin < ymax:
-                    self.ax.set_ylim(ymin, ymax)
-                else:
-                    self.ax.set_ylim(ymax - 1, ymax + 1)
+                vmin = float(self.y_min.get())
+                vmax = float(self.y_max.get())
+                val_bounds = (vmin, vmax) if vmin < vmax else (vmax - 1, vmax + 1)
             except ValueError:
                 pass
+
+        if self._is_vertical:
+            # Vertical Strip-Chart: sample history along Y, signal amplitude along X
+            self.line.set_xdata(ys)
+            self.line.set_ydata(xs)
+            self.ax.set_ylim(idx_min, idx_max)
+            self.ax.set_xlim(*val_bounds)
+        else:
+            # Standard Oscilloscope: sample history along X, signal amplitude along Y
+            self.line.set_xdata(xs)
+            self.line.set_ydata(ys)
+            self.ax.set_xlim(idx_min, idx_max)
+            self.ax.set_ylim(*val_bounds)
 
         self.canvas.draw_idle()
 
