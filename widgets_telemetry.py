@@ -1767,6 +1767,8 @@ class ReadMonitor(BaseWidget):
             self._poll_start_time = time.monotonic()
             self._plot_synced = False
             self._sync_gen += 1
+            if hasattr(self.app, "notify_auto_poll_started"):
+                self.app.notify_auto_poll_started(self)
             self.execute_read()
         else:
             self._plot_synced = False
@@ -1804,13 +1806,72 @@ class ReadMonitor(BaseWidget):
                 self._last_logged_array_res = res_key
                 self.app.log_msg(f"ReadVar Array: '{name.strip()}' ({v_type}) -> {addr}")
 
-        interval = self.get_poll_interval_ms()
+        req_interval = self.get_poll_interval_ms()
         cmd_map = {"8": "mdb", "16": "mdh", "32": "mdw"}
         mem_cmd = cmd_map.get(v_type.replace("uint", "").replace("int", ""), "mdw")
 
         self._busy = True
         my_gen = self._sync_gen
         is_manual_while_synced = self._plot_synced and not halted_only
+
+        def _read_task():
+            t_start = time.perf_counter()
+            jtag_ms = 0.0
+            read_output = None
+            ok = False
+            try:
+                with self.app.jtag_lock:
+                    if getattr(self.app, "abort_transfers", False):
+                        return
+                    t_lock = time.perf_counter()
+                    try:
+                        with OpenOCDSession(timeout=2.0) as ocd:
+                            if halted_only or self.app.target_halted_at_bp:
+                                read_output = ocd.send(f"{mem_cmd} {addr}")
+                            else:
+                                state = ocd.send("[target current] curstate")
+                                if "halted" in state:
+                                    self.after(0, self.app.disable_all_auto_poll)
+                                    read_output = ocd.send(f"{mem_cmd} {addr}")
+                                else:
+                                    ocd.send("halt; wait_halt")
+                                    try:
+                                        read_output = ocd.send(f"{mem_cmd} {addr}")
+                                    finally:
+                                        ocd.send("resume")
+                            ok = bool(read_output and ":" in read_output)
+                    except Exception:
+                        ok = False
+                    jtag_ms = (time.perf_counter() - t_lock) * 1000.0
+            finally:
+                cycle_ms = (time.perf_counter() - t_start) * 1000.0
+
+                def _finish_ui():
+                    self._busy = False
+                    if not self.winfo_exists() or getattr(self.app, "abort_transfers", False):
+                        return
+                    if ok and read_output is not None:
+                        self.process_read_result(
+                            read_output,
+                            sync_gen=my_gen,
+                            skip_plot_append=is_manual_while_synced,
+                        )
+                    if not halted_only and hasattr(self.app, "record_refresh_metrics"):
+                        self.app.record_refresh_metrics(
+                            self, name.strip() or addr, req_interval, cycle_ms, jtag_ms, ok
+                        )
+                    if (
+                        self.auto_poll.get()
+                        and not self._plot_synced
+                        and not halted_only
+                        and my_gen == self._sync_gen
+                        and not getattr(self.app, "abort_transfers", False)
+                    ):
+                        self._poll_timer = self.after(self.get_poll_interval_ms(), self.execute_read)
+
+                self.after(0, _finish_ui)
+
+        threading.Thread(target=_read_task, daemon=True).start()
 
         def _read_task():
             try:
@@ -2080,9 +2141,22 @@ class MemBlockPlotter(BaseWidget):
         for spine in self.ax.spines.values():
             spine.set_color("#555555")
 
+    def cancel_poll_timer(self):
+        timer = getattr(self, "_poll_timer", None)
+        if timer is not None:
+            try:
+                self.after_cancel(timer)
+            except Exception:
+                pass
+            self._poll_timer = None
+
     def toggle_poll(self):
         if self.auto_poll.get():
+            if hasattr(self.app, "notify_auto_poll_started"):
+                self.app.notify_auto_poll_started(self)
             self.execute_dump()
+        else:
+            self.cancel_poll_timer()
 
     def force_redraw(self):
         if self.last_values:
@@ -2101,23 +2175,90 @@ class MemBlockPlotter(BaseWidget):
         addr = self.get_resolved_addr(name)
         if not addr:
             self.auto_poll.set(False)
+            self.cancel_poll_timer()
             self.app.log_msg("Plotter Error: Invalid address or map symbol.")
             return
 
         try:
-            count = int(self.word_count.get())
+            count = max(1, int(self.word_count.get()))
         except ValueError:
             count = 64
 
         try:
-            interval = max(100, int(self.poll_interval.get()))
+            req_interval = max(100, int(self.poll_interval.get()))
         except ValueError:
-            interval = 1000
+            req_interval = 1000
             self.poll_interval.set("1000")
 
         ws = self.word_size.get()
         cmd = "mdb" if ws == "8" else ("mdh" if ws == "16" else "mdw")
+        byte_step = 1 if ws == "8" else (2 if ws == "16" else 4)
         self._busy = True
+
+        def _dump_task():
+            t_start = time.perf_counter()
+            jtag_ms = 0.0
+            raw_data = None
+            ok = False
+            try:
+                with self.app.jtag_lock:
+                    if getattr(self.app, "abort_transfers", False):
+                        return
+                    t_lock = time.perf_counter()
+                    dyn_timeout = min(10.0, max(3.0, 1.5 + count * 0.015))
+                    try:
+                        with OpenOCDSession(timeout=dyn_timeout) as ocd:
+                            if halted_only or self.app.target_halted_at_bp:
+                                raw_data = ocd.send(f"{cmd} {addr} {count}")
+                            else:
+                                state = ocd.send("[target current] curstate")
+                                if "halted" in state:
+                                    self.after(0, self.app.disable_all_auto_poll)
+                                    raw_data = ocd.send(f"{cmd} {addr} {count}")
+                                else:
+                                    base_int = int(addr, 16)
+                                    chunks = []
+                                    offset = 0
+                                    slice_max = 128
+                                    while offset < count and not getattr(self.app, "abort_transfers", False):
+                                        if offset > 0:
+                                            time.sleep(0.003)
+                                        sub_cnt = min(slice_max, count - offset)
+                                        sub_addr = f"0x{(base_int + offset * byte_step):08X}"
+                                        ocd.send("halt; wait_halt")
+                                        try:
+                                            chunks.append(ocd.send(f"{cmd} {sub_addr} {sub_cnt}"))
+                                        finally:
+                                            ocd.send("resume")
+                                        offset += sub_cnt
+                                    raw_data = "\n".join(chunks)
+                            ok = bool(raw_data and ":" in raw_data)
+                    except Exception:
+                        ok = False
+                    jtag_ms = (time.perf_counter() - t_lock) * 1000.0
+            finally:
+                cycle_ms = (time.perf_counter() - t_start) * 1000.0
+
+                def _finish_dump():
+                    self._busy = False
+                    if not self.winfo_exists() or getattr(self.app, "abort_transfers", False):
+                        return
+                    if ok and raw_data is not None:
+                        self.process_dump(raw_data)
+                    if not halted_only and hasattr(self.app, "record_refresh_metrics"):
+                        self.app.record_refresh_metrics(
+                            self, name.strip() or addr, req_interval, cycle_ms, jtag_ms, ok
+                        )
+                    if self.auto_poll.get() and not halted_only and not getattr(self.app, "abort_transfers", False):
+                        try:
+                            next_ms = max(100, int(self.poll_interval.get()))
+                        except ValueError:
+                            next_ms = 1000
+                        self._poll_timer = self.after(next_ms, self.execute_dump)
+
+                self.after(0, _finish_dump)
+
+        threading.Thread(target=_dump_task, daemon=True).start()
 
         def _dump_task():
             try:
@@ -2366,10 +2507,22 @@ class AliveLightWidget(BaseWidget):
         ctk.CTkLabel(display_frame, text="ms").pack(side="right", padx=(0, 5))
         ctk.CTkEntry(display_frame, textvariable=self.poll_interval, width=50).pack(side="right")
 
+    def cancel_poll_timer(self):
+        timer = getattr(self, "_poll_timer", None)
+        if timer is not None:
+            try:
+                self.after_cancel(timer)
+            except Exception:
+                pass
+            self._poll_timer = None
+
     def toggle_poll(self):
         if self.auto_poll.get():
+            if hasattr(self.app, "notify_auto_poll_started"):
+                self.app.notify_auto_poll_started(self)
             self.execute_read()
         else:
+            self.cancel_poll_timer()
             self.light.configure(fg_color="#424242")
             self.status_lbl.configure(text="Stopped", text_color="gray")
 
@@ -2387,12 +2540,13 @@ class AliveLightWidget(BaseWidget):
         if not addr:
             self.set_error("Invalid Address")
             self.auto_poll.set(False)
+            self.cancel_poll_timer()
             return
 
         try:
-            interval = max(50, int(self.poll_interval.get()))
+            req_interval = max(50, int(self.poll_interval.get()))
         except ValueError:
-            interval = 500
+            req_interval = 500
             self.poll_interval.set("500")
 
         v_type = self.var_type.get()
@@ -2400,10 +2554,15 @@ class AliveLightWidget(BaseWidget):
         self._busy = True
 
         def _read_task():
+            t_start = time.perf_counter()
+            jtag_ms = 0.0
+            output = None
+            ok = False
             try:
                 with self.app.jtag_lock:
                     if getattr(self.app, "abort_transfers", False):
                         return
+                    t_lock = time.perf_counter()
                     try:
                         with OpenOCDSession(timeout=2.0) as ocd:
                             if halted_only or self.app.target_halted_at_bp:
@@ -2415,26 +2574,40 @@ class AliveLightWidget(BaseWidget):
                                     output = ocd.send(f"{cmd} {addr}")
                                 else:
                                     ocd.send("halt; wait_halt")
-                                    output = ocd.send(f"{cmd} {addr}")
-                                    ocd.send("resume")
-
-                            if not getattr(self.app, "abort_transfers", False):
-                                self.after(0, lambda: self.process_read(output))
+                                    try:
+                                        output = ocd.send(f"{cmd} {addr}")
+                                    finally:
+                                        ocd.send("resume")
+                            ok = bool(output and ":" in output)
                     except Exception:
-                        if not getattr(self.app, "abort_transfers", False):
-                            self.after(0, lambda: self.set_error("Comm Error"))
+                        ok = False
+                    jtag_ms = (time.perf_counter() - t_lock) * 1000.0
             finally:
-                self._busy = False
-                if (
-                    self.winfo_exists()
-                    and self.auto_poll.get()
-                    and not halted_only
-                    and not getattr(self.app, "abort_transfers", False)
-                ):
-                    self.after(interval, self.execute_read)
+                cycle_ms = (time.perf_counter() - t_start) * 1000.0
+
+                def _finish_alive():
+                    self._busy = False
+                    if not self.winfo_exists() or getattr(self.app, "abort_transfers", False):
+                        return
+                    if ok and output is not None:
+                        self.process_read(output)
+                    else:
+                        self.set_error("Comm Error")
+                    if not halted_only and hasattr(self.app, "record_refresh_metrics"):
+                        self.app.record_refresh_metrics(
+                            self, name.strip() or addr, req_interval, cycle_ms, jtag_ms, ok
+                        )
+                    if self.auto_poll.get() and not halted_only and not getattr(self.app, "abort_transfers", False):
+                        try:
+                            next_ms = max(50, int(self.poll_interval.get()))
+                        except ValueError:
+                            next_ms = 500
+                        self._poll_timer = self.after(next_ms, self.execute_read)
+
+                self.after(0, _finish_alive)
 
         threading.Thread(target=_read_task, daemon=True).start()
-
+        
     def process_read(self, output):
         if not self.winfo_exists():
             return
