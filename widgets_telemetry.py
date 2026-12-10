@@ -12,7 +12,8 @@ from tkinter import filedialog
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 
-from ocd_backend import OpenOCDSession, resolve_array_or_symbol
+from ocd_backend import OpenOCDSession, resolve_array_or_symbol, resolve_c_address_plan
+from elf_dwarf import execute_address_plan
 
 def decode_ocd_word(raw_u32: int, v_type: str):
     """Converts a raw unsigned hex integer from OpenOCD into a typed Python int or float."""
@@ -732,6 +733,18 @@ class BaseWidget(ctk.CTkFrame):
                 return 4
         return 4
 
+    def resolve_address_plan(self, addr_str: str, elem_bytes: int = None):
+        if elem_bytes is None:
+            elem_bytes = self._get_elem_bytes()
+        return resolve_c_address_plan(
+            addr_str,
+            symbol_table=self.app.symbol_table,
+            var_symbols=self.app.var_symbols,
+            func_symbols=self.app.func_symbols,
+            elem_bytes=elem_bytes,
+            lst_table=self.app.lst_table,
+        )
+
     def resolve_target_addr(self, addr_str: str, elem_bytes: int = None):
         if elem_bytes is None:
             elem_bytes = self._get_elem_bytes()
@@ -747,7 +760,6 @@ class BaseWidget(ctk.CTkFrame):
     def get_resolved_addr(self, addr_str):
         addr, _ = self.resolve_target_addr(addr_str)
         return addr
-
 
 class VarSlider(BaseWidget):
     # --- WRITE SLIDER WIDGET ---
@@ -1332,6 +1344,12 @@ class ReadMonitor(BaseWidget):
 
     def _on_name_submitted(self):
         self._last_raw_val = None
+        plan, _ = self.resolve_address_plan(self.var_name.get())
+        if plan and plan.get("suggested_type") in ("uint8", "uint16", "uint32", "int8", "int16", "int32"):
+            if self.var_type.get() != plan["suggested_type"]:
+                self.var_type.set(plan["suggested_type"])
+                self._on_type_changed()
+                return
         self.execute_read()
 
     def _on_type_changed(self, _choice=None):
@@ -1775,6 +1793,18 @@ class ReadMonitor(BaseWidget):
             self._sync_gen += 1
             self.cancel_poll_timer()
 
+    def show_special_status(self, label_txt: str, color: str = "#FFB74D", from_sync_tick: bool = False):
+        if not self.winfo_exists():
+            return
+        self.value_label.configure(text=label_txt, text_color=color)
+        self.progress.set(0)
+        if from_sync_tick:
+            self.x_data.append(self._sample_idx)
+            self.y_data.append(float("nan"))
+            self._sample_idx += 1
+            if self.show_plot.get():
+                self.update_plot_visuals()
+
     def execute_read(self, halted_only=False):
         if not self.winfo_exists():
             return
@@ -1786,29 +1816,34 @@ class ReadMonitor(BaseWidget):
 
         name = self.var_name.get()
         v_type = self.var_type.get()
-        if hasattr(self, "resolve_target_addr"):
-            addr, err_msg = self.resolve_target_addr(name)
-        else:
-            addr, err_msg = self.get_resolved_addr(name), None
+        elem_bytes = self._get_elem_bytes()
+        plan, err_msg = self.resolve_address_plan(name, elem_bytes=elem_bytes)
 
-        if not addr:
+        if not plan:
             self._last_raw_val = None
-            self.value_label.configure(text="ERR")
+            self.show_special_status("ERR", "#FF5252")
             self.auto_poll.set(False)
             self._plot_synced = False
             self.cancel_poll_timer()
-            self.app.log_msg(err_msg or f"Wait: '{name}' is not a valid map symbol or hex address!")
+            self.app.log_msg(err_msg or f"Wait: '{name}' is not a valid symbol or expression!")
             return
 
-        if "[" in name:
-            res_key = (name.strip(), v_type, addr)
-            if res_key != self._last_logged_array_res:
-                self._last_logged_array_res = res_key
-                self.app.log_msg(f"ReadVar Array: '{name.strip()}' ({v_type}) -> {addr}")
+        if plan["is_static"] and elem_bytes > 1 and (int(plan["static_addr"], 16) % elem_bytes) != 0:
+            sug = plan.get("suggested_type")
+            hint = f" Switch Type to '{sug}'." if sug else " Reduce Type width to 8/16-bit."
+            self.show_special_status("ALIGN", "#FFB74D")
+            self.auto_poll.set(False)
+            self._plot_synced = False
+            self.cancel_poll_timer()
+            self.app.log_msg(
+                f"Alignment Guard: '{name.strip()}' resolved to {plan['static_addr']}, "
+                f"which is not {elem_bytes}-byte aligned for {v_type}.{hint}"
+            )
+            return
 
         req_interval = self.get_poll_interval_ms()
-        cmd_map = {"8": "mdb", "16": "mdh", "32": "mdw"}
-        mem_cmd = cmd_map.get(v_type.replace("uint", "").replace("int", ""), "mdw")
+        cmd_map = {1: "mdb", 2: "mdh", 4: "mdw"}
+        mem_cmd = cmd_map.get(elem_bytes, "mdw")
 
         self._busy = True
         my_gen = self._sync_gen
@@ -1818,6 +1853,8 @@ class ReadMonitor(BaseWidget):
             t_start = time.perf_counter()
             jtag_ms = 0.0
             read_output = None
+            resolved_hex = plan["static_addr"]
+            special_tag = None
             ok = False
             try:
                 with self.app.jtag_lock:
@@ -1826,20 +1863,29 @@ class ReadMonitor(BaseWidget):
                     t_lock = time.perf_counter()
                     try:
                         with OpenOCDSession(timeout=2.0) as ocd:
+                            def _do_planned_read():
+                                nonlocal resolved_hex, special_tag
+                                addr_hex, p_err = execute_address_plan(plan, ocd, final_align=elem_bytes)
+                                if not addr_hex:
+                                    special_tag = p_err or "ERR"
+                                    return None
+                                resolved_hex = addr_hex
+                                return ocd.send(f"{mem_cmd} {addr_hex}")
+
                             if halted_only or self.app.target_halted_at_bp:
-                                read_output = ocd.send(f"{mem_cmd} {addr}")
+                                read_output = _do_planned_read()
                             else:
                                 state = ocd.send("[target current] curstate")
                                 if "halted" in state:
                                     self.after(0, self.app.disable_all_auto_poll)
-                                    read_output = ocd.send(f"{mem_cmd} {addr}")
+                                    read_output = _do_planned_read()
                                 else:
                                     ocd.send("halt; wait_halt")
                                     try:
-                                        read_output = ocd.send(f"{mem_cmd} {addr}")
+                                        read_output = _do_planned_read()
                                     finally:
                                         ocd.send("resume")
-                            ok = bool(read_output and ":" in read_output)
+                            ok = (special_tag in ("NULL", "UNALIGNED")) or bool(read_output and ":" in read_output)
                     except Exception:
                         ok = False
                     jtag_ms = (time.perf_counter() - t_lock) * 1000.0
@@ -1850,15 +1896,31 @@ class ReadMonitor(BaseWidget):
                     self._busy = False
                     if not self.winfo_exists() or getattr(self.app, "abort_transfers", False):
                         return
-                    if ok and read_output is not None:
+
+                    if special_tag == "NULL":
+                        self.show_special_status("NULL", "#FFB74D")
+                    elif special_tag == "UNALIGNED":
+                        self.show_special_status("ALIGN", "#FFB74D")
+                    elif ok and read_output is not None:
+                        self.value_label.configure(text_color="#DCE4EE")
+                        if any(tok in name for tok in ("[", ".", "->", "*")) and resolved_hex:
+                            res_key = (name.strip(), v_type, resolved_hex)
+                            if res_key != self._last_logged_array_res:
+                                self._last_logged_array_res = res_key
+                                kind_lbl = "Ptr" if not plan["is_static"] else "Expr"
+                                bit_note = f" [bitfield {plan['bit_size']}b]" if plan.get("bit_size") else ""
+                                self.app.log_msg(
+                                    f"ReadVar {kind_lbl}: '{name.strip()}' ({v_type}) -> {resolved_hex}{bit_note}"
+                                )
                         self.process_read_result(
                             read_output,
                             sync_gen=my_gen,
                             skip_plot_append=is_manual_while_synced,
                         )
+
                     if not halted_only and hasattr(self.app, "record_refresh_metrics"):
                         self.app.record_refresh_metrics(
-                            self, name.strip() or addr, req_interval, cycle_ms, jtag_ms, ok
+                            self, name.strip() or "expr", req_interval, cycle_ms, jtag_ms, ok
                         )
                     if (
                         self.auto_poll.get()
@@ -1870,50 +1932,6 @@ class ReadMonitor(BaseWidget):
                         self._poll_timer = self.after(self.get_poll_interval_ms(), self.execute_read)
 
                 self.after(0, _finish_ui)
-
-        threading.Thread(target=_read_task, daemon=True).start()
-
-        def _read_task():
-            try:
-                with self.app.jtag_lock:
-                    if getattr(self.app, "abort_transfers", False):
-                        return
-                    try:
-                        with OpenOCDSession(timeout=2.0) as ocd:
-                            if halted_only or self.app.target_halted_at_bp:
-                                read_output = ocd.send(f"{mem_cmd} {addr}")
-                            else:
-                                state = ocd.send("[target current] curstate")
-                                if "halted" in state:
-                                    self.after(0, self.app.disable_all_auto_poll)
-                                    read_output = ocd.send(f"{mem_cmd} {addr}")
-                                else:
-                                    ocd.send("halt; wait_halt")
-                                    read_output = ocd.send(f"{mem_cmd} {addr}")
-                                    ocd.send("resume")
-
-                            if not getattr(self.app, "abort_transfers", False):
-                                self.after(
-                                    0,
-                                    lambda: self.process_read_result(
-                                        read_output,
-                                        sync_gen=my_gen,
-                                        skip_plot_append=is_manual_while_synced,
-                                    ),
-                                )
-                    except Exception:
-                        pass
-            finally:
-                self._busy = False
-                if (
-                    self.winfo_exists()
-                    and self.auto_poll.get()
-                    and not self._plot_synced
-                    and not halted_only
-                    and my_gen == self._sync_gen
-                    and not getattr(self.app, "abort_transfers", False)
-                ):
-                    self._poll_timer = self.after(interval, self.execute_read)
 
         threading.Thread(target=_read_task, daemon=True).start()
 
@@ -2607,7 +2625,7 @@ class AliveLightWidget(BaseWidget):
                 self.after(0, _finish_alive)
 
         threading.Thread(target=_read_task, daemon=True).start()
-        
+
     def process_read(self, output):
         if not self.winfo_exists():
             return

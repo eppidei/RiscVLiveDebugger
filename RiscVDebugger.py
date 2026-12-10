@@ -21,9 +21,12 @@ from ocd_backend import (
     graceful_shutdown_openocd,
     wait_for_openocd_ready,
     set_session_detached,
+    set_active_elf_info,
+    set_active_lst_meta,
     parse_map_file,
-    parse_lst_file_with_addrs,
+    parse_lst_file_detailed,
 )
+from elf_dwarf import parse_elf_file, execute_address_plan
 
 from widgets_telemetry import (
     BaseWidget,
@@ -131,6 +134,8 @@ class ModernOpenOCD_GUI(ctk.CTk):
         self.func_symbols = {}
         self.lst_table = {}
         self.lst_addr_to_line = {}
+        self.elf_info = {}
+        self._symbol_sources = {}  # {'elf': {...}, 'map': {...}, 'lst': {...}}
 
         self.jtag_lock = threading.Lock()
         self.target_halted_at_bp = False
@@ -281,33 +286,64 @@ class ModernOpenOCD_GUI(ctk.CTk):
         mid_bar = ctk.CTkFrame(self, fg_color="transparent")
         mid_bar.pack(fill="x", padx=20, pady=3)
 
-        # Group 2A: Firmware Symbols (Left)
+        # Group 2A: Firmware Symbols (.elf All-in-One | .map | .lst | Clear)
         sym_cap = self._make_capsule(mid_bar, "SYMBOLS", tag_color="#90CAF9")
         sym_cap.pack(side="left")
 
-        btn_map = ctk.CTkButton(sym_cap, text="Load .map", width=78, height=btn_h, command=self.load_map_file)
-        btn_map.pack(side="left", padx=(0, 5), pady=4)
-        self._tip(btn_map, "Load GNU linker .map file to resolve global variable and function addresses")
+        btn_elf = ctk.CTkButton(
+            sym_cap,
+            text="Load .elf",
+            width=72,
+            height=btn_h,
+            fg_color="#00695C",
+            hover_color="#004D40",
+            command=self.load_elf_file,
+        )
+        btn_elf.pack(side="left", padx=(0, 4), pady=4)
+        self._tip(
+            btn_elf,
+            "All-in-One (Recommended): Loads RAM vars, functions, C lines, AND struct/pointer types from .elf (makes .map & .lst optional)",
+        )
+
+        self.elf_label = ctk.CTkLabel(sym_cap, text="Opt .elf", text_color="gray", font=("Consolas", 11))
+        self.elf_label.pack(side="left", padx=(0, 8), pady=4)
+        self._elf_tip = self._tip(self.elf_label, "Optional .elf not loaded")
+
+        btn_map = ctk.CTkButton(sym_cap, text="Load .map", width=72, height=btn_h, command=self.load_map_file)
+        btn_map.pack(side="left", padx=(0, 4), pady=4)
+        self._tip(btn_map, "Classic linker .map: Loads global variable & function addresses (works standalone without .elf)")
 
         self.map_label = ctk.CTkLabel(sym_cap, text="No .map", text_color="gray", font=("Consolas", 11))
-        self.map_label.pack(side="left", padx=(0, 10), pady=4)
+        self.map_label.pack(side="left", padx=(0, 8), pady=4)
         self._map_tip = self._tip(self.map_label, "No .map file loaded")
 
         btn_lst = ctk.CTkButton(
             sym_cap,
             text="Load .lst",
-            width=74,
+            width=70,
             height=btn_h,
             fg_color="#37474F",
             hover_color="#263238",
             command=self.load_lst_file,
         )
-        btn_lst.pack(side="left", padx=(0, 5), pady=4)
-        self._tip(btn_lst, "Optional: Load disassembly .lst file for C source-line breakpoints")
+        btn_lst.pack(side="left", padx=(0, 4), pady=4)
+        self._tip(btn_lst, "Optional objdump -S .lst: Adds interleaved assembly mnemonics & C line addresses")
 
         self.lst_label = ctk.CTkLabel(sym_cap, text="Opt .lst", text_color="gray", font=("Consolas", 11))
-        self.lst_label.pack(side="left", padx=(0, 8), pady=4)
+        self.lst_label.pack(side="left", padx=(0, 6), pady=4)
         self._lst_tip = self._tip(self.lst_label, "Optional .lst file not loaded")
+
+        btn_clr_sym = ctk.CTkButton(
+            sym_cap,
+            text="✕",
+            width=24,
+            height=btn_h,
+            fg_color="#424242",
+            hover_color="#616161",
+            command=self.clear_symbol_files,
+        )
+        btn_clr_sym.pack(side="left", padx=(0, 6), pady=4)
+        self._tip(btn_clr_sym, "Clear all loaded symbol files (.elf / .map / .lst)")
 
         # Group 2C: Workspace Layout Geometry & Persistence (Far Right)
         layout_cap = self._make_capsule(mid_bar, "LAYOUT", tag_color="#B0BEC5")
@@ -599,16 +635,16 @@ class ModernOpenOCD_GUI(ctk.CTk):
 
         candidates = []
         for w in raw_candidates:
-            name = w.var_name.get()
-            addr, err_msg = w.resolve_target_addr(name)
-            if addr:
-                candidates.append(w)
-            else:
-                w.value_label.configure(text="ERR")
-                w.auto_poll.set(False)
-                w._plot_synced = False
-                w.cancel_poll_timer()
-                self.log_msg(f"Align Plots Skip: {err_msg or f'{name!r} is not a valid map symbol or hex address.'}")
+         name = w.var_name.get()
+         plan, err_msg = w.resolve_address_plan(name)
+         if plan:
+             candidates.append(w)
+         else:
+             w.show_special_status("ERR", "#FF5252")
+             w.auto_poll.set(False)
+             w._plot_synced = False
+             w.cancel_poll_timer()
+             self.log_msg(f"Align Plots Skip: {err_msg or f'{name!r} is invalid.'}")
 
         if len(candidates) < 2:
             self.log_msg("Align Plots: Enable both 'Plot' and 'Auto' on at least two valid Read Var widgets first.")
@@ -804,24 +840,31 @@ class ModernOpenOCD_GUI(ctk.CTk):
 
         for w in read_widgets:
             if isinstance(w, ReadMonitor):
-                raw_name = w.var_name.get()
-                addr, err_msg = (
-                    w.resolve_target_addr(raw_name)
-                    if hasattr(w, "resolve_target_addr")
-                    else (w.get_resolved_addr(raw_name), None)
-                )
-                if not addr:
-                    w.value_label.configure(text="ERR")
-                    w.auto_poll.set(False)
-                    w._plot_synced = False
-                    w.cancel_poll_timer()
-                    if not silent:
-                        self.log_msg(err_msg or f"Read All Skip: '{raw_name}' is invalid.")
-                    continue
-                vt = w.var_type.get()
-                cmd = "mdb" if "8" in vt else ("mdh" if "16" in vt else "mdw")
-                key = (addr, cmd, 1)
-                widget_jobs.append((w, "read", key, w._sync_gen))
+             raw_name = w.var_name.get()
+             eb = w._get_elem_bytes()
+             plan, err_msg = w.resolve_address_plan(raw_name, elem_bytes=eb)
+             if not plan:
+                 w.show_special_status("ERR", "#FF5252")
+                 w.auto_poll.set(False)
+                 w._plot_synced = False
+                 w.cancel_poll_timer()
+                 if not silent:
+                     self.log_msg(err_msg or f"Read All Skip: '{raw_name}' is invalid.")
+                 continue
+             cmd = "mdb" if eb == 1 else ("mdh" if eb == 2 else "mdw")
+             if plan["is_static"]:
+                 key = (plan["static_addr"], cmd, 1)
+                 widget_jobs.append((w, "read", key, w._sync_gen))
+                 if key not in seen:
+                     seen.add(key)
+                     unique_keys.append(key)
+                     total_words += 1
+             else:
+                 key = ("dyn_ptr", id(w), cmd, eb, plan)
+                 widget_jobs.append((w, "read_ptr", key, w._sync_gen))
+                 unique_keys.append(key)
+                 total_words += 2
+             continue
 
             elif isinstance(w, AliveLightWidget):
                 raw_name = w.var_name.get()
@@ -1079,27 +1122,31 @@ class ModernOpenOCD_GUI(ctk.CTk):
             self._sync_plot_timer = self.after(interval, self._run_synced_plot_tick)
             return
 
-        widget_jobs = []
+        static_jobs = []
+        dynamic_jobs = []
         unique_reads = []
         seen = set()
-        cmd_map = {"8": "mdb", "16": "mdh", "32": "mdw"}
+        cmd_map = {1: "mdb", 2: "mdh", 4: "mdw"}
 
         for w in synced_widgets:
-            addr = w.get_resolved_addr(w.var_name.get())
-            if not addr:
-                w.value_label.configure(text="ERR")
+            eb = w._get_elem_bytes()
+            plan, _ = w.resolve_address_plan(w.var_name.get(), elem_bytes=eb)
+            if not plan:
+                w.show_special_status("ERR", "#FF5252")
                 w.auto_poll.set(False)
                 w._plot_synced = False
                 continue
-            v_type = w.var_type.get()
-            mem_cmd = cmd_map.get(v_type.replace("uint", "").replace("int", ""), "mdw")
-            key = (addr, mem_cmd)
-            if key not in seen:
-                seen.add(key)
-                unique_reads.append(key)
-            widget_jobs.append((w, key, w._sync_gen))
+            mem_cmd = cmd_map.get(eb, "mdw")
+            if plan["is_static"]:
+                key = (plan["static_addr"], mem_cmd)
+                if key not in seen:
+                    seen.add(key)
+                    unique_reads.append(key)
+                static_jobs.append((w, key, w._sync_gen))
+            else:
+                dynamic_jobs.append((w, plan, mem_cmd, eb, w._sync_gen))
 
-        if not widget_jobs:
+        if not static_jobs and not dynamic_jobs:
             return
 
         self._sync_plot_busy = True
@@ -1119,12 +1166,21 @@ class ModernOpenOCD_GUI(ctk.CTk):
                             if self.target_halted_at_bp:
                                 for addr, mem_cmd in unique_reads:
                                     outputs[(addr, mem_cmd)] = ocd.send(f"{mem_cmd} {addr}")
+                                # Evaluate any dynamic pointer ReadMonitors in the same halt window
+                                for idx_d, (w_d, plan_d, cmd_d, eb_d, _) in enumerate(dynamic_jobs):
+                                    a_hex, p_err = execute_address_plan(plan_d, ocd, final_align=eb_d)
+                                    outputs[("dyn", idx_d)] = (p_err, ocd.send(f"{cmd_d} {a_hex}") if a_hex else "")
+                                
                             else:
                                 state = (ocd.send("[target current] curstate") or "").strip().lower()
                                 if "halted" in state:
                                     self.after(0, self.disable_all_auto_poll)
                                     for addr, mem_cmd in unique_reads:
                                         outputs[(addr, mem_cmd)] = ocd.send(f"{mem_cmd} {addr}")
+                                    # Evaluate any dynamic pointer ReadMonitors in the same halt window
+                                    for idx_d, (w_d, plan_d, cmd_d, eb_d, _) in enumerate(dynamic_jobs):
+                                        a_hex, p_err = execute_address_plan(plan_d, ocd, final_align=eb_d)
+                                        outputs[("dyn", idx_d)] = (p_err, ocd.send(f"{cmd_d} {a_hex}") if a_hex else "")
                                 else:
                                     currently_halted = False
                                     slice_reads = 0
@@ -1161,6 +1217,21 @@ class ModernOpenOCD_GUI(ctk.CTk):
 
                 def _finish_synced_tick():
                     self._sync_plot_busy = False
+                    for w, key, gen in static_jobs:
+                         if w.winfo_exists() and w._plot_synced:
+                             w.value_label.configure(text_color="#DCE4EE")
+                             w.process_read_result(outputs.get(key, ""), sync_gen=gen, from_sync_tick=True)
+                    for idx_d, (w, _, _, _, gen) in enumerate(dynamic_jobs):
+                        if w.winfo_exists() and w._plot_synced:
+                            p_err, resp_d = outputs.get(("dyn", idx_d), ("ERR", ""))
+                            if p_err == "NULL":
+                                w.show_special_status("NULL", "#FFB74D", from_sync_tick=True)
+                            elif p_err == "UNALIGNED":
+                                w.show_special_status("ALIGN", "#FFB74D", from_sync_tick=True)
+                            else:
+                                w.value_label.configure(text_color="#DCE4EE")
+                                w.process_read_result(resp_d, sync_gen=gen, from_sync_tick=True)
+
                     if jtag_ms > 0:
                         self._record_jtag_busy_window(jtag_ms)
 
@@ -1671,52 +1742,252 @@ class ModernOpenOCD_GUI(ctk.CTk):
         self.ocd_process = None
         self.destroy()
 
+    def _register_and_merge_symbol_source(self, kind: str, src_data: dict):
+        """
+        Cross-checks modification timestamps and shared symbol addresses across loaded
+        .elf / .map / .lst files, warns on build mismatches, and merges with priority ELF > MAP/LST.
+        """
+        new_fp = src_data["filepath"]
+        new_fname = os.path.basename(new_fp)
+        new_mtime = src_data["mtime"]
+        new_syms = src_data.get("symbol_table") or {}
+
+        # 1. Detect address conflicts or stale timestamps against already-loaded files
+        conflicts = []
+        stale_files = []
+        for other_k, other in list(self._symbol_sources.items()):
+            if other_k == kind:
+                continue
+            other_fname = os.path.basename(other["filepath"])
+            dt_min = abs(new_mtime - other["mtime"]) / 60.0
+            if dt_min > 5.0:
+                stale_files.append((other_k, other_fname, dt_min))
+
+            other_syms = other.get("symbol_table") or {}
+            if new_syms and other_syms:
+                shared = set(new_syms.keys()) & set(other_syms.keys())
+                for s in sorted(shared):
+                    if new_syms[s] != other_syms[s]:
+                        conflicts.append((other_k, other_fname, s, other_syms[s], new_syms[s]))
+                        break
+
+        if conflicts:
+            _, ofname, sym_ex, old_a, new_a = conflicts[0]
+            drop_old = messagebox.askyesno(
+                "Firmware Build Mismatch Detected",
+                f"'{new_fname}' does not match previously loaded '{ofname}'!\n\n"
+                f"Example conflict on '{sym_ex}':\n"
+                f"  • {ofname}: {old_a}\n"
+                f"  • {new_fname}: {new_a}\n\n"
+                "Discard older symbol files and keep only the newly loaded file (Recommended)?",
+            )
+            if drop_old:
+                self._symbol_sources.clear()
+                self.log_msg(f"[Symbols] Cleared mismatched symbol files in favor of '{new_fname}'.")
+        elif stale_files:
+            for _, ofname, dt_min in stale_files:
+                self.log_msg(
+                    f"[Symbol Sync Warning] '{new_fname}' and '{ofname}' timestamps differ by "
+                    f"{dt_min:.0f} min — verify both belong to the same firmware build."
+                )
+
+        self._symbol_sources[kind] = src_data
+        self._rebuild_merged_symbol_tables()
+
+    def _rebuild_merged_symbol_tables(self):
+        elf_src = self._symbol_sources.get("elf")
+        map_src = self._symbol_sources.get("map")
+        lst_src = self._symbol_sources.get("lst")
+
+        sym_all, sym_vars, sym_funcs = {}, {}, {}
+        if map_src:
+            sym_all.update(map_src["symbol_table"])
+            sym_vars.update(map_src["var_symbols"])
+            sym_funcs.update(map_src["func_symbols"])
+        if elf_src:
+            # .elf .symtab takes priority over .map on shared names
+            sym_all.update(elf_src["symbol_table"])
+            sym_vars.update(elf_src["var_symbols"])
+            sym_funcs.update(elf_src["func_symbols"])
+
+        lst_tbl = {}
+        addr_to_line = {}
+        merged_meta = {
+            "addr_to_line": {},
+            "addr_to_asm": {},
+            "addr_to_func": {},
+            "func_entries": {},
+            "line_to_src": {},
+            "sorted_addrs": [],
+        }
+
+        if lst_src:
+            lst_tbl.update(lst_src["lst_table"])
+            addr_to_line.update(lst_src["addr_to_line"])
+            lmeta = lst_src["lst_meta"]
+            merged_meta["addr_to_asm"].update(lmeta.get("addr_to_asm", {}))
+            merged_meta["addr_to_func"].update(lmeta.get("addr_to_func", {}))
+            merged_meta["func_entries"].update(lmeta.get("func_entries", {}))
+            merged_meta["line_to_src"].update(lmeta.get("line_to_src", {}))
+
+        if elf_src and elf_src.get("has_dwarf_lines"):
+            # .elf DWARF .debug_line takes priority for accurate C line -> PC mapping
+            lst_tbl.update(elf_src["lst_table"])
+            addr_to_line.update(elf_src["addr_to_line"])
+            emeta = elf_src["lst_meta"]
+            merged_meta["addr_to_func"].update(emeta.get("addr_to_func", {}))
+            merged_meta["func_entries"].update(emeta.get("func_entries", {}))
+            for k, v in emeta.get("line_to_src", {}).items():
+                merged_meta["line_to_src"].setdefault(k, v)
+
+        all_addrs = set(addr_to_line.keys()) | set(merged_meta["addr_to_asm"].keys())
+        merged_meta["addr_to_line"] = addr_to_line
+        merged_meta["sorted_addrs"] = sorted(all_addrs)
+
+        self.symbol_table = sym_all
+        self.var_symbols = sym_vars
+        self.func_symbols = sym_funcs
+        self.lst_table = lst_tbl
+        self.lst_addr_to_line = addr_to_line
+        self.elf_info = elf_src or {}
+
+        set_active_elf_info(self.elf_info)
+        set_active_lst_meta(merged_meta)
+        self._refresh_symbol_bar_labels()
+        self.notify_symbol_files_updated()
+
+    def _refresh_symbol_bar_labels(self):
+        elf_src = self._symbol_sources.get("elf")
+        map_src = self._symbol_sources.get("map")
+        lst_src = self._symbol_sources.get("lst")
+
+        def _short(fp):
+            fn = os.path.basename(fp)
+            return (fn[:13] + "…") if len(fn) > 14 else fn
+
+        if elf_src:
+            fn = os.path.basename(elf_src["filepath"])
+            nv = len(elf_src["var_symbols"])
+            nf = len(elf_src["func_symbols"])
+            nl = len(elf_src["lst_table"])
+            ns = elf_src.get("struct_count", 0)
+            self.elf_label.configure(text=f"{_short(fn)} ({nv}v/{nl}L)", text_color="#00E676")
+            self._elf_tip.text = f"{fn} — {nv} vars, {nf} funcs, {nl} DWARF lines, {ns} struct/union types"
+        else:
+            self.elf_label.configure(text="Opt .elf", text_color="gray")
+            self._elf_tip.text = "Optional .elf not loaded"
+
+        if map_src:
+            fn = os.path.basename(map_src["filepath"])
+            nv = len(map_src["var_symbols"])
+            nf = len(map_src["func_symbols"])
+            self.map_label.configure(text=f"{_short(fn)} ({nv}v/{nf}f)", text_color="#4CAF50")
+            self._map_tip.text = f"{fn} — {nv} RAM vars, {nf} functions"
+        elif elf_src:
+            self.map_label.configure(text="(via .elf)", text_color="#4DD0E1")
+            self._map_tip.text = "Variables & functions are already provided by the loaded .elf file"
+        else:
+            self.map_label.configure(text="No .map", text_color="gray")
+            self._map_tip.text = "No .map file loaded"
+
+        if lst_src:
+            fn = os.path.basename(lst_src["filepath"])
+            nl = len(lst_src["lst_table"])
+            self.lst_label.configure(text=f"{_short(fn)} ({nl}L)", text_color="#4CAF50")
+            self._lst_tip.text = f"{fn} — {nl} source lines + objdump assembly text"
+        elif elf_src and elf_src.get("has_dwarf_lines"):
+            self.lst_label.configure(text="(lines via .elf)", text_color="#4DD0E1")
+            self._lst_tip.text = "Source lines are already provided by DWARF .debug_line in the loaded .elf"
+        else:
+            self.lst_label.configure(text="Opt .lst", text_color="gray")
+            self._lst_tip.text = "Optional .lst file not loaded"
+
+    def clear_symbol_files(self):
+        if not self._symbol_sources:
+            return
+        self._symbol_sources.clear()
+        self._rebuild_merged_symbol_tables()
+        self.log_msg("Cleared all loaded symbol files (.elf / .map / .lst).")
+
+    def load_elf_file(self):
+        filepath = filedialog.askopenfilename(
+            title="Select Firmware .elf File",
+            filetypes=[("ELF Binaries", "*.elf *.axf *.out"), ("All Files", "*.*")],
+        )
+        if not filepath:
+            return
+        try:
+            info = parse_elf_file(filepath)
+            info["mtime"] = os.path.getmtime(filepath)
+            self._register_and_merge_symbol_source("elf", info)
+
+            fname = os.path.basename(filepath)
+            nv = len(info["var_symbols"])
+            nf = len(info["func_symbols"])
+            nl = len(info["lst_table"])
+            ns = info.get("struct_count", 0)
+            if info["has_dwarf_types"] or info["has_dwarf_lines"]:
+                self.log_msg(
+                    f"Loaded .elf ({fname}): {nv} vars, {nf} functions, {nl} DWARF C lines, "
+                    f"and {ns} struct/union types (.map and .lst are now optional)."
+                )
+            else:
+                self.log_msg(
+                    f"Loaded .elf ({fname}): {nv} vars and {nf} functions from .symtab "
+                    "(no DWARF debug info found — compile with '-g' for source lines & struct/pointer fields)."
+                )
+        except Exception as e:
+            self.log_msg(f"ERROR reading .elf file: {e}")
+
     def load_map_file(self):
-        filepath = filedialog.askopenfilename(title="Select .map File", filetypes=[("Map Files", "*.map"), ("All Files", "*.*")])
+        filepath = filedialog.askopenfilename(
+            title="Select .map File", filetypes=[("Map Files", "*.map"), ("All Files", "*.*")]
+        )
         if not filepath:
             return
         try:
             sym_all, sym_vars, sym_funcs = parse_map_file(filepath)
-            self.symbol_table = sym_all
-            self.var_symbols = sym_vars
-            self.func_symbols = sym_funcs
-
+            src = {
+                "filepath": filepath,
+                "mtime": os.path.getmtime(filepath),
+                "symbol_table": sym_all,
+                "var_symbols": sym_vars,
+                "func_symbols": sym_funcs,
+            }
+            self._register_and_merge_symbol_source("map", src)
             fname = os.path.basename(filepath)
-            short_name = (fname[:15] + "…") if len(fname) > 16 else fname
-            self.map_label.configure(
-                text=f"{short_name} ({len(self.var_symbols)}v/{len(self.func_symbols)}f)",
-                text_color="#4CAF50",
-            )
-            self._map_tip.text = f"{fname} — {len(self.var_symbols)} RAM vars, {len(self.func_symbols)} functions"
             self.log_msg(
-                f"Loaded .map ({fname}): {len(self.var_symbols)} RAM variables and {len(self.func_symbols)} functions ready."
+                f"Loaded .map ({fname}): {len(sym_vars)} RAM variables and {len(sym_funcs)} functions ready."
             )
-            self.notify_symbol_files_updated()
         except Exception as e:
             self.log_msg(f"ERROR reading map file: {e}")
 
     def load_lst_file(self):
-     filepath = filedialog.askopenfilename(
-         title="Select .lst File",
-         filetypes=[("Disassembly Listing", "*.lst *.txt"), ("All Files", "*.*")],
-     )
-     if not filepath:
-         return
-     try:
-         self.lst_table, self.lst_addr_to_line = parse_lst_file_with_addrs(filepath)
-         fname = os.path.basename(filepath)
-         short_name = (fname[:15] + "…") if len(fname) > 16 else fname
-         self.lst_label.configure(text=f"{short_name} ({len(self.lst_table)}L)", text_color="#4CAF50")
-         self._lst_tip.text = (
-             f"{fname} — {len(self.lst_table)} source lines, {len(self.lst_addr_to_line)} mapped instructions"
-         )
-         self.log_msg(
-             f"Loaded optional .lst ({fname}): mapped {len(self.lst_table)} C lines "
-             f"({len(self.lst_addr_to_line)} instructions) for Break on Line & C-line Step Over."
-         )
-         self.notify_symbol_files_updated()
-     except Exception as e:
-         self.log_msg(f"ERROR reading .lst file: {e}")
+        filepath = filedialog.askopenfilename(
+            title="Select .lst File",
+            filetypes=[("Disassembly Listing", "*.lst *.txt"), ("All Files", "*.*")],
+        )
+        if not filepath:
+            return
+        try:
+            lst_tbl, addr_map, lmeta = parse_lst_file_detailed(filepath)
+            fn_syms = {fn: f"0x{addr:08X}" for fn, addr in lmeta.get("func_entries", {}).items()}
+            src = {
+                "filepath": filepath,
+                "mtime": os.path.getmtime(filepath),
+                "symbol_table": fn_syms,
+                "lst_table": lst_tbl,
+                "addr_to_line": addr_map,
+                "lst_meta": lmeta,
+            }
+            self._register_and_merge_symbol_source("lst", src)
+            fname = os.path.basename(filepath)
+            self.log_msg(
+                f"Loaded optional .lst ({fname}): {len(lst_tbl)} C lines and "
+                f"{len(lmeta.get('addr_to_asm', {}))} assembly instructions ready."
+            )
+        except Exception as e:
+            self.log_msg(f"ERROR reading .lst file: {e}")
 
     def sync_write_widgets(self, target_widgets=None):
         """Reads live target RAM values once and updates write widgets (excluding MemFileLoader)."""

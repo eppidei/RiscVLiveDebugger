@@ -8,6 +8,19 @@ import time
 
 _SESSION_DETACHED = False
 _LAST_LST_META = {}
+_LAST_ELF_INFO = {}
+
+
+def set_active_elf_info(elf_info: dict):
+    """Registers or clears the active parsed .elf metadata dict."""
+    global _LAST_ELF_INFO
+    _LAST_ELF_INFO = elf_info or {}
+
+
+def set_active_lst_meta(lst_meta: dict):
+    """Updates the active disassembly/line metadata dict (merged from .lst and/or .elf)."""
+    global _LAST_LST_META
+    _LAST_LST_META = lst_meta or {}
 
 
 def set_session_detached(detached: bool):
@@ -378,6 +391,28 @@ def _lookup_base_symbol_or_hex(name: str, symbol_table: dict, var_symbols: dict,
     return None
 
 
+def resolve_c_address_plan(
+    expr: str,
+    symbol_table: dict,
+    var_symbols: dict = None,
+    func_symbols: dict = None,
+    elem_bytes: int = 4,
+    lst_table: dict = None,
+):
+    """Compiles C scalar, array, struct.field, *ptr, and ptr->field expressions."""
+    from elf_dwarf import plan_c_expression
+
+    return plan_c_expression(
+        expr,
+        symbol_table=symbol_table,
+        var_symbols=var_symbols,
+        func_symbols=func_symbols,
+        elem_bytes=elem_bytes,
+        lst_table=lst_table,
+        elf_info=_LAST_ELF_INFO,
+    )
+
+
 def resolve_array_or_symbol(
     expr: str,
     symbol_table: dict,
@@ -386,73 +421,23 @@ def resolve_array_or_symbol(
     elem_bytes: int = 4,
     lst_table: dict = None,
 ):
-    """Resolves plain symbols, hex addresses, or 1D array expressions like 'myarray[3]'."""
-    raw = (expr or "").strip()
-    if not raw:
-        return None, "Wait: Enter a variable name, array element (e.g. myarray[3]), or 0x hex address."
-
-    direct = _lookup_base_symbol_or_hex(raw, symbol_table, var_symbols, func_symbols)
-    if direct:
-        return direct, None
-
-    if "." in raw or "->" in raw or raw.startswith("*"):
-        if not symbol_table and not lst_table:
-            return None, (
-                f"Tip: Cannot resolve '{raw}' (no .map/.lst loaded). Note: .lst only maps code lines; "
-                "struct fields & pointers require .elf DWARF info. Right now 1D arrays like myarray[3] work with .map."
-            )
+    """Resolves static expressions (globals, arrays, struct.field) to '0xXXXXXXXX'."""
+    plan, err = resolve_c_address_plan(
+        expr,
+        symbol_table=symbol_table,
+        var_symbols=var_symbols,
+        func_symbols=func_symbols,
+        elem_bytes=elem_bytes,
+        lst_table=lst_table,
+    )
+    if not plan:
+        return None, err
+    if not plan["is_static"]:
         return None, (
-            f"Tip: Struct/pointer syntax '{raw}' needs C type layouts from an .elf file "
-            "(.map and .lst don't store struct member offsets). Right now 1D arrays like myarray[3] are supported."
+            f"Tip: Pointer expression '{expr.strip()}' requires live RAM dereferencing "
+            "(supported in Read Var, Read All, and Align Plots)."
         )
-
-    if "[" in raw or "]" in raw:
-        if raw.count("[") > 1 or raw.count("]") > 1:
-            return None, (
-                f"Tip: Multi-dimensional indexing '{raw}' isn't supported yet — "
-                "use a flat 1D index (e.g. myarray[row * COLS + col])."
-            )
-
-        m_arr = re.fullmatch(r"([^\[\]]+?)\s*\[\s*([^\]]*)\s*\]", raw)
-        if not m_arr:
-            return None, f"Array Syntax Error in '{raw}': use 'myarray[index]', e.g. myarray[3]."
-
-        base_name = m_arr.group(1).strip()
-        idx_str = m_arr.group(2).strip()
-        if not idx_str:
-            return None, f"Array Syntax Error: Empty index in '{raw}'. Use e.g. {base_name}[0]."
-
-        try:
-            idx = int(idx_str, 0)
-        except ValueError:
-            return None, f"Array Index Error: '{idx_str}' in '{raw}' must be an integer (e.g. 3 or 0x3)."
-
-        if idx < 0:
-            return None, f"Array Index Error: Negative index ({idx}) is not valid in '{raw}'."
-
-        base_addr = _lookup_base_symbol_or_hex(base_name, symbol_table, var_symbols, func_symbols)
-        if not base_addr:
-            if not symbol_table:
-                lst_note = (
-                    " (.lst only maps code lines, not RAM arrays)"
-                    if lst_table
-                    else f" (no .lst needed for 1D arrays; element size uses Type = {elem_bytes} B)"
-                )
-                return None, (
-                    f"Tip: Cannot resolve '{raw}' because no .map file is loaded. "
-                    f"Click 'Load .map' first{lst_note}."
-                )
-            return None, (
-                f"Wait: Base array '{base_name}' (from '{raw}') was not found in the loaded .map file! "
-                "(Ensure it is a global non-static array.)"
-            )
-
-        addr_int = int(base_addr, 16) + idx * max(1, int(elem_bytes))
-        return f"0x{addr_int:08X}", None
-
-    if not symbol_table:
-        return None, f"Tip: Cannot resolve '{raw}' — click 'Load .map' first (or enter a 0x hex address)."
-    return None, f"Wait: '{raw}' is not a valid .map symbol or hex address!"
+    return plan["static_addr"], None
 
 
 # =========================================================================
@@ -832,8 +817,15 @@ def inspect_halted_execution_context(
                 insts_on_line += 1
                 if a == pc_int:
                     a_kind, a_tgt = kind, dec["target_pc"]
+                elif a in addr_to_asm:
+                    a_kind, a_tgt = _classify_lst_asm_line(addr_to_asm[a])
+                elif _LAST_ELF_INFO:
+                    from elf_dwarf import read_elf_insn_word
+                    ew, elen = read_elf_insn_word(_LAST_ELF_INFO, a)
+                    edec = decode_riscv_insn_details(ew, elen, a)
+                    a_kind, a_tgt = edec["kind"], edec["target_pc"]
                 else:
-                    a_kind, a_tgt = _classify_lst_asm_line(addr_to_asm.get(a, ""))
+                    a_kind, a_tgt = "other", None
 
                 if a_kind == "call" and first_call_pc is None and not first_call_indirect:
                     if a_tgt is not None:
