@@ -1076,3 +1076,176 @@ def perform_riscv_step(
         "calls_skipped": calls_skipped,
         "note": None,
     }
+
+def load_elf_to_target(elf_info: dict, load_mode: str = "soft_run") -> dict:
+    """
+    Downloads an ELF binary's PT_LOAD segments into target memory over OpenOCD TCL port 6666
+    and starts execution from e_entry:
+      - load_mode == 'soft_run':   halt -> clear triggers -> load_image -> reg pc <entry> -> resume
+      - load_mode == 'reset_run':  reset init (fallback halt) -> load_image -> reg pc <entry> -> resume
+      - load_mode == 'break_main': halt -> load_image -> reg pc <entry> -> hw bp @ main -> resume to main
+    """
+    if not elf_info or not elf_info.get("is_loadable"):
+        return {"ok": False, "error": "Loaded .elf has no executable PT_LOAD segments (is it an unlinked .o file?)."}
+
+    filepath = elf_info.get("filepath", "")
+    if not filepath or not os.path.isfile(filepath):
+        return {"ok": False, "error": f"ELF file not found on disk: {filepath!r}"}
+
+    entry_pc = int(elf_info.get("entry_pc", 0))
+    total_bytes = max(1, int(elf_info.get("total_load_bytes", 0)))
+    exp_hw0 = elf_info.get("entry_halfword")
+
+    # Scale socket timeout generously for non-SBA Program Buffer JTAG speeds (~3 KB/s worst-case floor)
+    dyn_timeout = max(15.0, min(180.0, 10.0 + (total_bytes / 3072.0)))
+    tcl_path = os.path.abspath(filepath).replace("\\", "/")
+    notes = []
+
+    with OpenOCDSession(timeout=dyn_timeout) as ocd:
+        state = (ocd.send("[target current] curstate") or "").strip().lower()
+        if "halted" not in state:
+            ocd.send("halt; wait_halt")
+        ocd.send("rbp all; rwp all")
+
+        if load_mode == "reset_run":
+            rst_out = ocd.send("reset init") or ""
+            state = (ocd.send("[target current] curstate") or "").strip().lower()
+            if "halted" not in state:
+                ocd.send("reset halt")
+                state = (ocd.send("[target current] curstate") or "").strip().lower()
+            if "halted" not in state:
+                ocd.send("halt; wait_halt")
+                state = (ocd.send("[target current] curstate") or "").strip().lower()
+                notes.append("reset-init did not halt core (ndmreset/SRST unwired?); fell back to Debug Module halt")
+            elif "error" in rst_out.lower():
+                notes.append(f"reset-init note: {rst_out.strip()}")
+        else:
+            state = (ocd.send("[target current] curstate") or "").strip().lower()
+
+        if "halted" not in state:
+            return {"ok": False, "error": f"Target could not be halted prior to ELF download (state: {state!r})."}
+
+        # Download ELF PT_LOAD segments into target memory
+        t0 = time.perf_counter()
+        load_out = ocd.send(f"load_image {{{tcl_path}}}") or ""
+        elapsed_s = time.perf_counter() - t0
+
+        low_out = load_out.lower()
+        if any(err in low_out for err in ("error:", "failed", "timed out", "abort", "can't ")):
+            return {"ok": False, "error": f"OpenOCD load_image failed: {load_out.strip()}"}
+
+        # Fast 2-byte readback check at entry_pc to catch uninitialized/unclocked DDR or bus faults immediately
+        if exp_hw0 is not None and entry_pc > 0:
+            chk_resp = ocd.send(f"mdh 0x{entry_pc:08X} 1") or ""
+            m_hw = re.search(r":\s*([0-9a-fA-F]{1,4})\b", chk_resp)
+            if m_hw:
+                got_hw0 = int(m_hw.group(1), 16) & 0xFFFF
+                if got_hw0 != (exp_hw0 & 0xFFFF):
+                    return {
+                        "ok": False,
+                        "error": (
+                            f"RAM verify mismatch at entry 0x{entry_pc:08X} "
+                            f"(expected 0x{exp_hw0:04X}, read 0x{got_hw0:04X}). "
+                            "Check that target RAM/DDR is clocked and initialized before loading."
+                        ),
+                    }
+
+        ocd.send(f"reg pc 0x{entry_pc:08X}")
+
+        # Mode A / B: Start running immediately from _start
+        if load_mode in ("soft_run", "reset_run"):
+            ocd.send("resume")
+            return {
+                "ok": True,
+                "mode": load_mode,
+                "entry_pc": entry_pc,
+                "total_bytes": total_bytes,
+                "elapsed_s": elapsed_s,
+                "load_output": load_out.strip(),
+                "halted": False,
+                "notes": notes,
+            }
+
+        # Mode C: Run _start startup routine (_bss/_data/sp init) and catch execution at main()
+        func_syms = elf_info.get("func_symbols") or {}
+        main_hex = func_syms.get("main")
+        if main_hex:
+            main_int = int(main_hex, 16)
+            bp_resp = (ocd.send(f"bp 0x{main_int:08X} 2 hw") or "").lower()
+            if any(err in bp_resp for err in ("error", "can't add", "failed", "resource")):
+                notes.append("Could not allocate hardware trigger for main(); left halted at _start entry.")
+                return {
+                    "ok": True,
+                    "mode": load_mode,
+                    "entry_pc": entry_pc,
+                    "total_bytes": total_bytes,
+                    "elapsed_s": elapsed_s,
+                    "load_output": load_out.strip(),
+                    "halted": True,
+                    "halt_sym": "_start",
+                    "halt_addr": f"0x{entry_pc:08X}",
+                    "bp_armed": False,
+                    "notes": notes,
+                }
+
+            if main_int == entry_pc:
+                return {
+                    "ok": True,
+                    "mode": load_mode,
+                    "entry_pc": entry_pc,
+                    "total_bytes": total_bytes,
+                    "elapsed_s": elapsed_s,
+                    "load_output": load_out.strip(),
+                    "halted": True,
+                    "halt_sym": "main",
+                    "halt_addr": f"0x{main_int:08X}",
+                    "bp_armed": True,
+                    "notes": notes,
+                }
+
+            ocd.send("resume")
+            deadline = time.monotonic() + 2.5
+            hit_main = False
+            while time.monotonic() < deadline:
+                st = (ocd.send("[target current] curstate") or "").strip().lower()
+                if "halted" in st:
+                    hit_main = True
+                    break
+                time.sleep(0.025)
+
+            if not hit_main:
+                ocd.send("halt; wait_halt")
+                cur_pc = read_riscv_pc(ocd)
+                notes.append(
+                    f"Startup did not reach main() within 2.5s (paused at 0x{cur_pc:08X}; bp @ main kept armed)."
+                )
+
+            return {
+                "ok": True,
+                "mode": load_mode,
+                "entry_pc": entry_pc,
+                "total_bytes": total_bytes,
+                "elapsed_s": elapsed_s,
+                "load_output": load_out.strip(),
+                "halted": True,
+                "halt_sym": "main",
+                "halt_addr": f"0x{main_int:08X}",
+                "bp_armed": True,
+                "notes": notes,
+            }
+
+        # Fallback when binary has no 'main' symbol (e.g. pure assembly test)
+        notes.append("No 'main' symbol found in .elf; left halted at entry point.")
+        return {
+            "ok": True,
+            "mode": load_mode,
+            "entry_pc": entry_pc,
+            "total_bytes": total_bytes,
+            "elapsed_s": elapsed_s,
+            "load_output": load_out.strip(),
+            "halted": True,
+            "halt_sym": f"0x{entry_pc:08X}",
+            "halt_addr": f"0x{entry_pc:08X}",
+            "bp_armed": False,
+            "notes": notes,
+        }

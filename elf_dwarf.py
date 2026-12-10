@@ -71,6 +71,9 @@ def _extract_elf_sections(data: bytes):
 
     ei_class = data[4]  # 1 = ELF32, 2 = ELF64
     ei_data = data[5]   # 1 = little-endian, 2 = big-endian
+    if ei_class == 2 and len(data) < 64:
+        raise ValueError("Truncated ELF64 header.")
+
     if ei_class not in (1, 2) or ei_data not in (1, 2):
         raise ValueError("Unsupported ELF class or endianness.")
 
@@ -1032,6 +1035,86 @@ def read_elf_insn_word(elf_info: dict, pc_int: int):
                     return hw0 | (hw1 << 16), 4
     return None, 4
 
+def _extract_elf_load_metadata(data: bytes, func_symbols: dict) -> dict:
+    """Extracts ELF header entry point (e_entry) and PT_LOAD program segments for OpenOCD load_image."""
+    ei_class = data[4]
+    endian = "<" if data[5] == 1 else ">"
+    byteorder = "little" if data[5] == 1 else "big"
+
+    if ei_class == 1:
+        e_type, e_machine, _, e_entry, e_phoff, _, _, _, e_phentsize, e_phnum = struct.unpack_from(
+            f"{endian}2H5I3H", data, 16
+        )
+    else:
+        e_type, e_machine, _, e_entry, e_phoff, _, _, _, e_phentsize, e_phnum = struct.unpack_from(
+            f"{endian}2HI3QI3H", data, 16
+        )
+
+    load_segments = []
+    noload_segments = []
+    if e_phoff > 0 and e_phnum > 0 and e_phentsize > 0:
+        for i in range(e_phnum):
+            off = e_phoff + i * e_phentsize
+            if off + e_phentsize > len(data):
+                break
+            if ei_class == 1:
+                p_type, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, _ = struct.unpack_from(
+                    f"{endian}8I", data, off
+                )
+            else:
+                p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, _ = struct.unpack_from(
+                    f"{endian}2I6Q", data, off
+                )
+            if p_type == 1:  # PT_LOAD
+                if p_filesz > 0:
+                    load_segments.append(
+                        {
+                            "paddr": p_paddr,
+                            "vaddr": p_vaddr,
+                            "filesz": p_filesz,
+                            "memsz": p_memsz,
+                            "flags": p_flags,
+                            "file_offset": p_offset,
+                        }
+                    )
+                elif p_memsz > 0:
+                    noload_segments.append({"paddr": p_paddr, "vaddr": p_vaddr, "memsz": p_memsz})
+
+    # Clear Thumb bit on EM_ARM (40); RISC-V (243) entry points are already 2-byte aligned
+    entry_pc = (e_entry & ~1) if e_machine == 40 else e_entry
+    if entry_pc == 0:
+        for cand_sym in ("_start", "Reset_Handler", "__start", "entry", "main"):
+            if func_symbols and cand_sym in func_symbols:
+                entry_pc = int(func_symbols[cand_sym], 16)
+                break
+        if entry_pc == 0 and load_segments:
+            entry_pc = load_segments[0]["paddr"]
+
+    total_load_bytes = sum(seg["filesz"] for seg in load_segments)
+    is_loadable = (e_type in (2, 3)) and (total_load_bytes > 0) and (entry_pc > 0)
+
+    entry_halfword = None
+    for seg in load_segments:
+        for base in (seg["paddr"], seg["vaddr"]):
+            if base <= entry_pc and (entry_pc + 2) <= (base + seg["filesz"]):
+                fpos = seg["file_offset"] + (entry_pc - base)
+                if fpos + 2 <= len(data):
+                    entry_halfword = int.from_bytes(data[fpos : fpos + 2], byteorder)
+                break
+        if entry_halfword is not None:
+            break
+
+    return {
+        "e_type": e_type,
+        "e_machine": e_machine,
+        "entry_pc": entry_pc,
+        "entry_pc_hex": f"0x{entry_pc:08X}" if entry_pc else "0x00000000",
+        "load_segments": load_segments,
+        "noload_segments": noload_segments,
+        "total_load_bytes": total_load_bytes,
+        "entry_halfword": entry_halfword,
+        "is_loadable": is_loadable,
+    }
 
 def parse_elf_file(filepath: str) -> dict:
     """
@@ -1093,7 +1176,9 @@ def parse_elf_file(filepath: str) -> dict:
         "sorted_addrs": sorted_addrs,
     }
 
-    return {
+    load_meta = _extract_elf_load_metadata(data, func_symbols)
+
+    res = {
         "filepath": filepath,
         "byteorder": byteorder,
         "addr_size": default_addr_size,
@@ -1110,6 +1195,8 @@ def parse_elf_file(filepath: str) -> dict:
         "has_dwarf_types": bool(types and var_types),
         "exec_sections": exec_sections,
     }
+    res.update(load_meta)
+    return res
 
 
 # =========================================================================

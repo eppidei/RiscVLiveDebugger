@@ -25,7 +25,9 @@ from ocd_backend import (
     set_active_lst_meta,
     parse_map_file,
     parse_lst_file_detailed,
+    load_elf_to_target,
 )
+
 from elf_dwarf import parse_elf_file, execute_address_plan
 
 from widgets_telemetry import (
@@ -136,6 +138,14 @@ class ModernOpenOCD_GUI(ctk.CTk):
         self.lst_addr_to_line = {}
         self.elf_info = {}
         self._symbol_sources = {}  # {'elf': {...}, 'map': {...}, 'lst': {...}}
+        self.TARGET_MODES = [
+            "Attach (Running)",
+            "Load .elf & Run (Soft)",
+            "Load .elf & Run (Reset)",
+            "Load .elf & Break @ main",
+        ]
+        self.target_mode_var = ctk.StringVar(value=self.TARGET_MODES[0])
+        self._elf_load_busy = False
 
         self.jtag_lock = threading.Lock()
         self.target_halted_at_bp = False
@@ -287,6 +297,55 @@ class ModernOpenOCD_GUI(ctk.CTk):
         )
         self.btn_rst.grid(row=0, column=10, padx=(0, 8), pady=5)
         self._tip(self.btn_rst, "Clear all hardware triggers and issue 'reset run'")
+
+        # Target Mode Dropdown + Load Button (gridded into ocd_frame's next free column)
+        next_col = ocd_frame.grid_size()[0]
+        mode_box = ctk.CTkFrame(ocd_frame, fg_color="transparent")
+        mode_box.grid(row=0, column=next_col, padx=(2, 8), pady=4)
+
+        sep_mode = ctk.CTkFrame(mode_box, width=1, height=18, fg_color="#333333")
+        sep_mode.pack(side="left", padx=(2, 6), pady=1)
+
+        self.target_mode_menu = ctk.CTkOptionMenu(
+            mode_box,
+            variable=self.target_mode_var,
+            values=self.TARGET_MODES,
+            width=162,
+            height=26,
+            fg_color="#263238",
+            button_color="#37474F",
+            button_hover_color="#455A64",
+            font=("Consolas", 11),
+            command=self._on_target_mode_changed,
+        )
+        self.target_mode_menu.pack(side="left", padx=(0, 4))
+        self._tip(
+            self.target_mode_menu,
+            "Target Connection Mode:\n"
+            "• Attach (Running): Default passive attach — never writes code or resets target.\n"
+            "• Load .elf & Run (Soft): Halts, downloads .elf to RAM, jumps to entry, and runs (no fabric reset).\n"
+            "• Load .elf & Run (Reset): Runs 'reset init', downloads .elf, and runs.\n"
+            "• Load .elf & Break @ main: Downloads .elf, runs _start init, and halts at main().\n"
+            "(Load options are greyed out until a valid .elf file is loaded in SYMBOLS.)",
+        )
+
+        self.btn_load_target = ctk.CTkButton(
+            mode_box,
+            text="Load",
+            width=50,
+            height=26,
+            fg_color="#3A3A3A",
+            hover_color="#BF360C",
+            state="disabled",
+            command=lambda: self.execute_elf_target_load(from_start_ocd=False),
+        )
+        self.btn_load_target.pack(side="left", padx=(0, 2))
+        self._tip(
+            self.btn_load_target,
+            "Download loaded .elf to target and start according to the selected mode (greyed out in Attach mode or without .elf)",
+        )
+
+        self._update_target_mode_ui()
 
         # =====================================================================
         # BAR 2: SYMBOLS  |  LIVE SYNC  |  LAYOUT
@@ -1824,6 +1883,9 @@ class ModernOpenOCD_GUI(ctk.CTk):
             self.stop_all_activity()
             stop_openocd_console(self.ocd_process)
             self.ocd_process = None
+            #TO DO: VERIFIFY THIS CONDITION
+            if self.target_mode_var.get() != "Attach (Running)" and not getattr(self, "session_detached", False):
+                        self.after(150, lambda: self.execute_elf_target_load(from_start_ocd=True))
             self.btn_start_ocd.configure(text="Start OpenOCD", fg_color="#00695C", hover_color="#004D40")
             self.log_msg("OpenOCD server stopped. All polling and queued reads flushed.")
 
@@ -2359,6 +2421,8 @@ class ModernOpenOCD_GUI(ctk.CTk):
             self.lst_label.configure(text="Opt .lst", text_color="gray")
             self._lst_tip.text = "Optional .lst file not loaded"
 
+        self._update_target_mode_ui()
+
     def clear_symbol_files(self):
         if not self._symbol_sources:
             return
@@ -2395,6 +2459,219 @@ class ModernOpenOCD_GUI(ctk.CTk):
                 )
         except Exception as e:
             self.log_msg(f"ERROR reading .elf file: {e}")
+
+    def _has_loadable_elf(self) -> bool:
+        elf_src = self._symbol_sources.get("elf")
+        return bool(elf_src and elf_src.get("is_loadable"))
+
+    def _update_target_mode_ui(self):
+        """Greys out 'Load .elf ...' dropdown rows and the Load button whenever no executable .elf is loaded."""
+        if not hasattr(self, "target_mode_menu"):
+            return
+
+        has_elf = self._has_loadable_elf()
+        is_detached = getattr(self, "session_detached", False)
+
+        # Snap back to safe 'Attach (Running)' immediately if .elf was cleared or is not an executable image
+        if not has_elf and self.target_mode_var.get() != self.TARGET_MODES[0]:
+            self.target_mode_var.set(self.TARGET_MODES[0])
+
+        # Grey out indices 1..3 directly inside CustomTkinter's underlying tk.Menu popup
+        dd_menu = getattr(self.target_mode_menu, "_dropdown_menu", None)
+        if dd_menu is not None:
+            item_state = "normal" if (has_elf and not is_detached and not self._elf_load_busy) else "disabled"
+            for idx in range(1, len(self.TARGET_MODES)):
+                try:
+                    dd_menu.entryconfigure(idx, state=item_state)
+                except Exception:
+                    pass
+
+        self.target_mode_menu.configure(
+            state="disabled" if (is_detached or self._elf_load_busy) else "normal"
+        )
+
+        is_load_mode = has_elf and (self.target_mode_var.get() != self.TARGET_MODES[0])
+        if is_load_mode and not is_detached and not self._elf_load_busy:
+            self.btn_load_target.configure(state="normal", text="Load", fg_color="#E65100")
+            self.target_mode_menu.configure(fg_color="#4E342E", button_color="#6D4C41")
+        else:
+            lbl = "Loading..." if self._elf_load_busy else "Load"
+            self.btn_load_target.configure(state="disabled", text=lbl, fg_color="#3A3A3A")
+            self.target_mode_menu.configure(fg_color="#263238", button_color="#37474F")
+
+    def _on_target_mode_changed(self, choice: str):
+        if choice != self.TARGET_MODES[0] and not self._has_loadable_elf():
+            self.target_mode_var.set(self.TARGET_MODES[0])
+            self._update_target_mode_ui()
+            self.log_msg("Tip: Load an executable .elf file in SYMBOLS first to enable target ELF loading.")
+            return
+
+        self._update_target_mode_ui()
+        if choice == self.TARGET_MODES[0]:
+            self.log_msg("Target Mode: Attach (Running) — passive live attach active (no code loading or resets).")
+        else:
+            elf_fn = os.path.basename(self._symbol_sources["elf"]["filepath"])
+            self.log_msg(
+                f"Target Mode: '{choice}' selected for {elf_fn}. "
+                "Click 'Load' (if OpenOCD is running) or 'Start OpenOCD' to download & start."
+            )
+
+    def execute_elf_target_load(self, from_start_ocd: bool = False):
+        """Downloads the loaded .elf image to target memory and starts from init according to the dropdown mode."""
+        mode_label = self.target_mode_var.get()
+        if mode_label == self.TARGET_MODES[0]:
+            return
+
+        if getattr(self, "session_detached", False):
+            self.log_msg("Target ELF Load blocked: Session is detached. Click 'Resume Session' first.")
+            return
+
+        if self._elf_load_busy:
+            return
+
+        elf_src = self._symbol_sources.get("elf")
+        if not elf_src or not elf_src.get("is_loadable"):
+            self._update_target_mode_ui()
+            self.log_msg("Target ELF Load blocked: Load a valid executable .elf file first.")
+            return
+
+        # Auto-refresh symbols, DWARF lines, and segments if the .elf on disk was recompiled
+        fp = elf_src["filepath"]
+        if os.path.isfile(fp):
+            cur_mtime = os.path.getmtime(fp)
+            if abs(cur_mtime - elf_src.get("mtime", 0.0)) > 0.01:
+                try:
+                    fresh = parse_elf_file(fp)
+                    fresh["mtime"] = cur_mtime
+                    self._symbol_sources["elf"] = fresh
+                    self._rebuild_merged_symbol_tables()
+                    elf_src = fresh
+                    self.log_msg(
+                        f"[ELF Reload] Detected newer build on disk for '{os.path.basename(fp)}' — "
+                        "refreshed symbols, DWARF lines, and segments."
+                    )
+                except Exception as e:
+                    self.log_msg(f"ERROR refreshing recompiled .elf: {e}")
+                    return
+
+        mode_map = {
+            "Load .elf & Run (Soft)": ("soft_run", "Soft Halt -> load_image -> jump to entry -> resume (no fabric reset)"),
+            "Load .elf & Run (Reset)": ("reset_run", "Cold Reset ('reset init') -> load_image -> jump to entry -> resume"),
+            "Load .elf & Break @ main": ("break_main", "Soft Halt -> load_image -> run _start init -> halt at main()"),
+        }
+        backend_mode, strategy_desc = mode_map.get(mode_label, ("soft_run", mode_label))
+
+        fname = os.path.basename(fp)
+        kb = elf_src.get("total_load_bytes", 0) / 1024.0
+        n_segs = len(elf_src.get("load_segments", []))
+        entry_hex = elf_src.get("entry_pc_hex", "0x00000000")
+
+        cancel_hint = (
+            "\n\n(Clicking Cancel keeps OpenOCD running safely in passive Attach mode.)"
+            if from_start_ocd
+            else ""
+        )
+        proceed = messagebox.askokcancel(
+            "Confirm Target ELF Download",
+            f"Write '{fname}' into target memory and restart execution?\n\n"
+            f"• Mode:        {mode_label}\n"
+            f"• Action:      {strategy_desc}\n"
+            f"• Image Size:  {kb:.1f} KB across {n_segs} PT_LOAD segment(s)\n"
+            f"• Entry PC:    {entry_hex}"
+            f"{cancel_hint}",
+        )
+        if not proceed:
+            if from_start_ocd:
+                self.target_mode_var.set(self.TARGET_MODES[0])
+                self._update_target_mode_ui()
+                self.log_msg("Target ELF load skipped — OpenOCD remains connected in passive Attach (Running) mode.")
+            return
+
+        # Quiesce polling loops and reset any previous breakpoint UI state before overwriting RAM
+        self.stop_all_activity()
+        for w in self.scrollable_frame.winfo_children():
+            if isinstance(w, BaseBreakpointWidget) and w.winfo_exists():
+                w.is_armed = False
+                w.is_halted_here = False
+                w.arm_btn.configure(state="normal", text="Arm Breakpoint", fg_color="#00838F", hover_color="#006064")
+                w._set_halt_action_buttons(False)
+                w.status_lbl.configure(text="Status: Disarmed", text_color="gray")
+                w._set_banner_idle(armed=False)
+
+        self._elf_load_busy = True
+        self._update_target_mode_ui()
+        self.log_msg(f"Downloading '{fname}' ({kb:.1f} KB) to target [{mode_label}]...")
+
+        def _worker():
+            with self.jtag_lock:
+                try:
+                    res = load_elf_to_target(elf_src, load_mode=backend_mode)
+                except Exception as e:
+                    res = {"ok": False, "error": str(e)}
+
+            def _finish():
+                self._elf_load_busy = False
+                self.abort_transfers = False
+                self._update_target_mode_ui()
+
+                if not res.get("ok"):
+                    self.log_msg(f"Target ELF Load ERROR: {res.get('error', 'Unknown error')}")
+                    return
+
+                for note in res.get("notes", []):
+                    self.log_msg(f"[ELF Load Note] {note}")
+
+                dt = res.get("elapsed_s", 0.0)
+                rate_kbs = (res.get("total_bytes", 0) / 1024.0) / max(0.05, dt)
+
+                if not res.get("halted"):
+                    self.target_halted_at_bp = False
+                    self.log_msg(
+                        f"Loaded '{fname}' ({kb:.1f} KB in {dt:.2f}s, {rate_kbs:.1f} KB/s) -> "
+                        f"running from entry {entry_hex}."
+                    )
+                else:
+                    halt_sym = res.get("halt_sym", "main")
+                    halt_addr = res.get("halt_addr", entry_hex)
+                    bp_armed = bool(res.get("bp_armed", False))
+
+                    # Find or create a BreakOnFuncWidget to own the initial halt at main()
+                    bp_w = next(
+                        (
+                            w for w in self.scrollable_frame.winfo_children()
+                            if isinstance(w, BreakOnFuncWidget) and w.winfo_exists()
+                        ),
+                        None,
+                    )
+                    if bp_w is None:
+                        bp_w = (
+                            self._spawn_widget(BreakOnFuncWidget)
+                            if hasattr(self, "_spawn_widget")
+                            else BreakOnFuncWidget(self.scrollable_frame, self)
+                        )
+
+                    bp_w.func_name.set(halt_sym)
+                    bp_w.addr_preview.configure(text=f"-> {halt_addr}")
+                    bp_w.active_bp_addr = halt_addr
+                    bp_w.set_cmd = f"bp {halt_addr} 2 hw"
+                    bp_w.clear_cmd = f"rbp {halt_addr}"
+                    bp_w.bp_desc = f"Func: {halt_sym} @ {halt_addr}"
+                    bp_w.is_armed = bp_armed
+                    bp_w.is_halted_here = True
+                    self.target_halted_at_bp = True
+                    if bp_armed:
+                        bp_w.arm_btn.configure(text="Disarm", fg_color="#C62828", hover_color="#b71c1c")
+                    bp_w._refresh_selector_highlights()
+                    bp_w.on_breakpoint_hit()
+
+                    self.log_msg(
+                        f"Loaded '{fname}' ({kb:.1f} KB in {dt:.2f}s) -> "
+                        f"halted at {halt_sym} ({halt_addr}), ready to Step or Resume."
+                    )
+
+            self.after(0, _finish)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def load_map_file(self):
         filepath = filedialog.askopenfilename(
