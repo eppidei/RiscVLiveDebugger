@@ -127,7 +127,7 @@ class ModernOpenOCD_GUI(ctk.CTk):
     def __init__(self):
         super().__init__()
         self.title("RISC-V Live Tuner & Telemetry Dashboard")
-        self.geometry("1180x880")
+        self.geometry("1280x880")
 
         self.symbol_table = {}
         self.var_symbols = {}
@@ -149,7 +149,15 @@ class ModernOpenOCD_GUI(ctk.CTk):
         self._sync_plot_interval = 500
         self._sync_overrun_streak = 0
         self._sync_fail_streak = 0
+        self.read_all_auto = ctk.BooleanVar(value=False)
+        self.read_all_interval = ctk.StringVar(value="1000")
+        self._read_all_timer = None
         self._read_all_busy = False
+        self._read_all_warned_once = False
+        self._read_all_allow_heavy_plotters = False
+        self._read_all_skipped_plotters_logged = set()
+        self._read_all_fail_streak = 0
+        self._read_all_overrun_streak = 0
         self._jtag_busy_history = deque()
         self._last_global_throttle_ts = 0.0
         self._tooltips = []
@@ -392,7 +400,7 @@ class ModernOpenOCD_GUI(ctk.CTk):
         self.btn_read_all = ctk.CTkButton(
             sync_cap,
             text="Read All",
-            width=76,
+            width=68,
             height=btn_h,
             fg_color="#1565C0",
             hover_color="#0D47A1",
@@ -401,13 +409,51 @@ class ModernOpenOCD_GUI(ctk.CTk):
         self.btn_read_all.pack(side="left", padx=(0, 5), pady=4)
         self._tip(
             self.btn_read_all,
-            "Read all Read Var, Alive Light, and Mem Plotter widgets together with micro-halt overload protection",
+            "One-shot batch read of all Read Var, Alive Light, and Mem Plotter widgets with micro-halt slicing",
         )
+
+        self.sw_read_all_auto = ctk.CTkSwitch(
+            sync_cap,
+            text="Auto",
+            variable=self.read_all_auto,
+            width=54,
+            switch_width=32,
+            switch_height=16,
+            progress_color="#00C853",
+            font=("Consolas", 11),
+            command=self.toggle_read_all_auto,
+        )
+        self.sw_read_all_auto.pack(side="left", padx=(2, 4), pady=4)
+        self._tip(
+            self.sw_read_all_auto,
+            "Periodic global Read All (min 250 ms, default 1000 ms).\n"
+            "Caution: Halts non-SBA cores briefly each cycle; avoid FIFO/clear-on-read registers and tight WDTs.",
+        )
+
+        self.ent_read_all_ms = ctk.CTkEntry(
+            sync_cap,
+            textvariable=self.read_all_interval,
+            width=48,
+            height=btn_h,
+            justify="center",
+            font=("Consolas", 11),
+        )
+        self.ent_read_all_ms.pack(side="left", padx=(0, 2), pady=4)
+        self.ent_read_all_ms.bind("<Return>", lambda e: self._sanitize_read_all_interval(log_clamp=True))
+        self.ent_read_all_ms.bind("<FocusOut>", lambda e: self._sanitize_read_all_interval(log_clamp=True))
+        self._tip(self.ent_read_all_ms, "Global Read All Auto-Poll period in ms (clamped to 250..60000 ms)")
+
+        ctk.CTkLabel(sync_cap, text="ms", font=("Consolas", 11), text_color="#B0BEC5").pack(
+            side="left", padx=(0, 6), pady=4
+        )
+
+        sep_sync = ctk.CTkFrame(sync_cap, width=1, height=18, fg_color="#333333")
+        sep_sync.pack(side="left", padx=(0, 6), pady=5)
 
         btn_sync = ctk.CTkButton(
             sync_cap,
-            text="Sync from Target",
-            width=114,
+            text="Sync Target",
+            width=88,
             height=btn_h,
             fg_color="#00838F",
             hover_color="#006064",
@@ -419,7 +465,7 @@ class ModernOpenOCD_GUI(ctk.CTk):
         btn_align = ctk.CTkButton(
             sync_cap,
             text="Align Plots",
-            width=82,
+            width=78,
             height=btn_h,
             fg_color="#0277BD",
             hover_color="#01579B",
@@ -545,9 +591,20 @@ class ModernOpenOCD_GUI(ctk.CTk):
                 pass
             self._sync_plot_timer = None
 
+    def _cancel_read_all_timer(self):
+        if self._read_all_timer is not None:
+            try:
+                self.after_cancel(self._read_all_timer)
+            except Exception:
+                pass
+            self._read_all_timer = None
+
     def disable_all_auto_poll(self):
-        """Disables Auto Poll and synchronized plot timers on all instantiated widgets immediately."""
+        """Disables global Read All Auto, aligned plot timers, and per-widget Auto Poll immediately."""
         self._cancel_sync_plot_timer()
+        self._cancel_read_all_timer()
+        if self.read_all_auto.get():
+            self.read_all_auto.set(False)
         for widget in self.scrollable_frame.winfo_children():
             if hasattr(widget, "_plot_synced"):
                 widget._plot_synced = False
@@ -622,6 +679,11 @@ class ModernOpenOCD_GUI(ctk.CTk):
 
     # --- PLOT X-AXIS ALIGNMENT & SINGLE-HALT LOCKSTEP POLLING ---
     def align_read_plots(self):
+        if self.read_all_auto.get():
+            self._cancel_read_all_timer()
+            self.read_all_auto.set(False)
+            self.log_msg("Align Plots: Paused global 'Read All Auto' so aligned plots own the polling loop.")
+
         """Aligns newer active ReadMonitor plots to the oldest running master plot and locks their polling tick."""
         self.abort_transfers = False
 
@@ -693,13 +755,164 @@ class ModernOpenOCD_GUI(ctk.CTk):
         )
         self._run_synced_plot_tick()
 
-    # --- REFRESH-TIME SAFETY GUARD & BATCH READ ENGINE ---
-    MAX_READS_PER_HALT = 16         # Max scalar commands before brief firmware resume breather
-    MAX_WORDS_PER_SLICE = 128       # Max 8/16/32-bit words read in a single halt window
-    MAX_HALT_SLICE_MS = 45.0        # Max wall-clock ms to hold a running CPU halted per slice
-    HALT_BREATHER_S = 0.003         # 3 ms CPU execution window between micro-halt slices
-    MAX_SAFE_BATCH_WORDS = 1024     # Confirmation threshold for huge manual 'Read All' dumps
-    MAX_JTAG_DUTY_MS_PER_SEC = 650  # Max cumulative JTAG busy ms per 1s rolling window (65%)
+    # --- REFRESH-TIME SAFETY GUARD & BATCH READ / AUTO-POLL ENGINE ---
+    MAX_READS_PER_HALT = 16          # Max scalar commands before brief firmware resume breather
+    MAX_WORDS_PER_SLICE = 128        # Max 8/16/32-bit words read in a single halt window
+    MAX_HALT_SLICE_MS = 45.0         # Max wall-clock ms to hold a running CPU halted per slice
+    HALT_BREATHER_S = 0.003          # 3 ms CPU execution window between micro-halt slices
+    MAX_SAFE_BATCH_WORDS = 1024      # Confirmation threshold for huge manual 'Read All' dumps
+    MAX_AUTO_PLOTTER_WORDS = 256     # Safe per-plotter word cap during continuous 'Read All Auto'
+    MIN_READ_ALL_AUTO_MS = 250       # Hard floor (4 Hz max) for workspace-wide 'Read All Auto'
+    MAX_JTAG_DUTY_MS_PER_SEC = 650   # Max cumulative JTAG busy ms per 1s rolling window (65%)
+
+    def _sanitize_read_all_interval(self, log_clamp: bool = False) -> int:
+        raw = self.read_all_interval.get().strip()
+        try:
+            val = int(raw)
+        except ValueError:
+            self.read_all_interval.set("1000")
+            if log_clamp:
+                self.log_msg("Read All Auto: Invalid period — reset to safe default 1000 ms.")
+            return 1000
+
+        if val < self.MIN_READ_ALL_AUTO_MS:
+            self.read_all_interval.set(str(self.MIN_READ_ALL_AUTO_MS))
+            if log_clamp:
+                self.log_msg(
+                    f"[Refresh Guard] Clamped Read All Auto period to {self.MIN_READ_ALL_AUTO_MS} ms minimum "
+                    "to prevent JTAG bus saturation and CPU starvation."
+                )
+            return self.MIN_READ_ALL_AUTO_MS
+
+        if val > 60000:
+            self.read_all_interval.set("60000")
+            return 60000
+        return val
+
+    def toggle_read_all_auto(self):
+        """Enables/disables periodic global Read All with explicit hardware usage warnings and safeguards."""
+        if not self.read_all_auto.get():
+            self._cancel_read_all_timer()
+            self._read_all_fail_streak = 0
+            self._read_all_overrun_streak = 0
+            self.log_msg("Read All Auto-Poll stopped.")
+            return
+
+        if getattr(self, "session_detached", False):
+            self.read_all_auto.set(False)
+            self.log_msg("Read All Auto blocked: OpenOCD session is detached. Click 'Resume Session' first.")
+            return
+
+        if self.target_halted_at_bp:
+            self.read_all_auto.set(False)
+            self.log_msg("Read All Auto blocked: Target is currently halted at a breakpoint (use one-shot 'Read All').")
+            return
+
+        monitors = [
+            w for w in self.scrollable_frame.winfo_children()
+            if w.winfo_exists() and isinstance(w, (ReadMonitor, AliveLightWidget, MemBlockPlotter))
+        ]
+        if not monitors:
+            self.read_all_auto.set(False)
+            self.log_msg("Read All Auto: Add at least one Read Var, Alive Light, or Mem Plotter widget first.")
+            return
+
+        interval_ms = self._sanitize_read_all_interval(log_clamp=True)
+
+        # 1. Explicit Usage Limitations Confirmation (first enable per session, or whenever < 500 ms)
+        if not self._read_all_warned_once or interval_ms < 500:
+            rate_warn = (
+                f"\n⚠ Fast global rate selected ({interval_ms} ms): 1000 ms+ is recommended for real-time loops.\n"
+                if interval_ms < 500
+                else ""
+            )
+            ok = messagebox.askokcancel(
+                "Read All Auto-Poll — Target Usage Limitations",
+                "Enabling global Read All Auto-Poll will periodically halt, read, and resume the target CPU.\n"
+                f"{rate_warn}\n"
+                "PLEASE VERIFY BEFORE CONTINUING:\n"
+                "1. CPU Micro-Stutters (Non-SBA Cores): On PolarFire Mi-V, memory reads execute via the "
+                "Debug Program Buffer and briefly pause PWM/PID/ISR loops each cycle.\n"
+                "2. Hardware Watchdogs (WDT): Ensure your WDT timeout has sufficient margin for periodic micro-halts.\n"
+                "3. Peripheral Side-Effects: Do NOT poll clear-on-read status registers or hardware FIFOs.\n"
+                "4. Multi-Slice Snapshots: Large batches slice across 3 ms breathers and are not single-cycle coherent "
+                "(use Breakpoints for cycle-exact freeze-frames).\n\n"
+                f"Start Read All Auto-Poll at {interval_ms} ms?",
+            )
+            if not ok:
+                self.read_all_auto.set(False)
+                return
+            self._read_all_warned_once = True
+
+        # 2. Heavy MemBlockPlotter Guard (> 256 words)
+        heavy_plotters = []
+        for w in monitors:
+            if isinstance(w, MemBlockPlotter):
+                try:
+                    cnt = max(1, int(w.word_count.get()))
+                except ValueError:
+                    cnt = 64
+                if cnt > self.MAX_AUTO_PLOTTER_WORDS:
+                    heavy_plotters.append((w.base_addr.get().strip() or "Plotter", cnt))
+
+        self._read_all_allow_heavy_plotters = False
+        self._read_all_skipped_plotters_logged.clear()
+
+        if heavy_plotters:
+            desc = ", ".join(f"{nm} ({c}w)" for nm, c in heavy_plotters[:3])
+            choice = messagebox.askyesnocancel(
+                "Heavy Mem Plotter Detected — Protect Real-Time Loop?",
+                f"Large Mem Plotter dump(s) detected: {desc}.\n\n"
+                "Polling large memory arrays continuously can saturate JTAG bandwidth and increase CPU halt jitter.\n\n"
+                f"• YES (Recommended): Skip Mem Plotters > {self.MAX_AUTO_PLOTTER_WORDS} words during automatic ticks "
+                "(poll scalar variables & small buffers only).\n"
+                "• NO: Include all Mem Plotters anyway (sliced into 128-word micro-halts).\n"
+                "• CANCEL: Abort Read All Auto-Poll.",
+            )
+            if choice is None:
+                self.read_all_auto.set(False)
+                return
+            self._read_all_allow_heavy_plotters = not bool(choice)
+
+        # 3. Consolidate any active individual widget Auto-Poll / Aligned-Plot timers to prevent double halts
+        self._cancel_sync_plot_timer()
+        paused_indep = 0
+        for w in monitors:
+            if hasattr(w, "_plot_synced") and w._plot_synced:
+                w._plot_synced = False
+                w._sync_gen += 1
+            if hasattr(w, "cancel_poll_timer"):
+                w.cancel_poll_timer()
+            if hasattr(w, "auto_poll") and w.auto_poll.get():
+                w.auto_poll.set(False)
+                paused_indep += 1
+
+        if paused_indep:
+            self.log_msg(
+                f"[Read All Auto] Consolidated {paused_indep} individual Auto-Poll widget(s) into the unified batch loop."
+            )
+
+        self.abort_transfers = False
+        self._read_all_fail_streak = 0
+        self._read_all_overrun_streak = 0
+        self.log_msg(
+            f"[Read All Auto] Active @ {interval_ms} ms (micro-halt guard: <={self.MAX_READS_PER_HALT} reads / "
+            f"<={self.MAX_WORDS_PER_SLICE} words / <={int(self.MAX_HALT_SLICE_MS)} ms per halt)."
+        )
+        self._run_read_all_auto_tick()
+
+    def _run_read_all_auto_tick(self):
+        self._read_all_timer = None
+        if not self.read_all_auto.get() or self.abort_transfers or getattr(self, "session_detached", False):
+            return
+        if self.target_halted_at_bp:
+            self.read_all_auto.set(False)
+            return
+        if self._read_all_busy:
+            # Natural backpressure: never stack overlapping batch threads
+            self._read_all_timer = self.after(self._sanitize_read_all_interval(), self._run_read_all_auto_tick)
+            return
+        self.read_all_widgets(from_auto_tick=True)
 
     def _record_jtag_busy_window(self, jtag_ms: float):
         """Tracks rolling 1-second cumulative JTAG lock/halt time on the GUI thread."""
@@ -724,10 +937,14 @@ class ModernOpenOCD_GUI(ctk.CTk):
             w for w in self.scrollable_frame.winfo_children()
             if w.winfo_exists() and hasattr(w, "auto_poll") and w.auto_poll.get()
         ]
-        if not active_pollers:
-            return
+        scaled_any = False
 
-        self._last_global_throttle_ts = now
+        if self.read_all_auto.get():
+            cur_ra = self._sanitize_read_all_interval()
+            new_ra = min(60000, max(cur_ra + 100, int(math.ceil((cur_ra * 1.5) / 50.0) * 50)))
+            self.read_all_interval.set(str(new_ra))
+            scaled_any = True
+
         for w in active_pollers:
             try:
                 cur_ms = max(50, int(w.poll_interval.get()))
@@ -735,7 +952,12 @@ class ModernOpenOCD_GUI(ctk.CTk):
                 cur_ms = 500
             new_ms = min(10000, max(cur_ms + 50, int(math.ceil((cur_ms * 1.5) / 50.0) * 50)))
             w.poll_interval.set(str(new_ms))
+            scaled_any = True
 
+        if not scaled_any:
+            return
+
+        self._last_global_throttle_ts = now
         if self._sync_plot_timer is not None or self._sync_plot_busy:
             self._sync_plot_interval = min(
                 10000,
@@ -743,14 +965,20 @@ class ModernOpenOCD_GUI(ctk.CTk):
             )
 
         self.log_msg(
-            f"[Refresh Guard] High aggregate JTAG load ({busy_ms_per_sec:.0f} ms/s > 65% bus time across "
-            f"{len(active_pollers)} widget(s)). Auto-scaled poll periods by 1.5x to protect target CPU."
+            f"[Refresh Guard] High aggregate JTAG load ({busy_ms_per_sec:.0f} ms/s > 65% bus time). "
+            "Auto-scaled active poll period(s) by 1.5x to protect target CPU."
         )
 
     def notify_auto_poll_started(self, widget):
-        """Warns if too many independent unaligned Auto-Poll timers are active simultaneously."""
+        """Warns if individual widget Auto-Poll is turned on alongside global Read All Auto or >6 widgets."""
         widget._fail_streak = 0
         widget._overrun_streak = 0
+        if self.read_all_auto.get():
+            self.log_msg(
+                "[Refresh Guard] Note: Global 'Read All Auto' is already active — running individual widget "
+                "Auto-Poll simultaneously adds extra CPU halts."
+            )
+            return
         indep_pollers = [
             w for w in self.scrollable_frame.winfo_children()
             if w.winfo_exists()
@@ -761,7 +989,7 @@ class ModernOpenOCD_GUI(ctk.CTk):
         if len(indep_pollers) > 6:
             self.log_msg(
                 f"[Refresh Guard] {len(indep_pollers)} independent Auto-Poll widgets active "
-                "(each halts CPU separately). Tip: Use 'Read All' or 'Align Plots' to batch reads."
+                "(each halts CPU separately). Tip: Use 'Read All + Auto' or 'Align Plots' to batch reads."
             )
 
     def record_refresh_metrics(
@@ -809,19 +1037,24 @@ class ModernOpenOCD_GUI(ctk.CTk):
         else:
             widget._overrun_streak = 0
 
-    def read_all_widgets(self, halted_only: bool = False, silent: bool = False):
+    def read_all_widgets(self, halted_only: bool = False, silent: bool = False, from_auto_tick: bool = False):
         """Reads all ReadMonitor, AliveLight, and MemBlockPlotter widgets with micro-halt slicing."""
+        quiet_ok = silent or from_auto_tick
+
         if getattr(self, "session_detached", False):
+            if from_auto_tick:
+                self.read_all_auto.set(False)
+                self._cancel_read_all_timer()
             if not silent:
                 self.log_msg("Read All blocked: OpenOCD session is detached. Click 'Resume Session' first.")
             return
 
         if self._read_all_busy:
-            if not silent:
+            if not quiet_ok:
                 self.log_msg("Read All: A batch read is already in progress.")
             return
 
-        if not halted_only and not silent:
+        if not halted_only and not quiet_ok:
             self.abort_transfers = False
 
         read_widgets = [
@@ -829,7 +1062,11 @@ class ModernOpenOCD_GUI(ctk.CTk):
             if w.winfo_exists() and isinstance(w, (ReadMonitor, AliveLightWidget, MemBlockPlotter))
         ]
         if not read_widgets:
-            if not silent:
+            if from_auto_tick:
+                self.read_all_auto.set(False)
+                self._cancel_read_all_timer()
+                self.log_msg("Read All Auto stopped: No monitor widgets remaining on the workspace.")
+            elif not silent:
                 self.log_msg("Read All: No Read Var, Alive Light, or Mem Plotter widgets on the workspace.")
             return
 
@@ -840,31 +1077,33 @@ class ModernOpenOCD_GUI(ctk.CTk):
 
         for w in read_widgets:
             if isinstance(w, ReadMonitor):
-             raw_name = w.var_name.get()
-             eb = w._get_elem_bytes()
-             plan, err_msg = w.resolve_address_plan(raw_name, elem_bytes=eb)
-             if not plan:
-                 w.show_special_status("ERR", "#FF5252")
-                 w.auto_poll.set(False)
-                 w._plot_synced = False
-                 w.cancel_poll_timer()
-                 if not silent:
-                     self.log_msg(err_msg or f"Read All Skip: '{raw_name}' is invalid.")
-                 continue
-             cmd = "mdb" if eb == 1 else ("mdh" if eb == 2 else "mdw")
-             if plan["is_static"]:
-                 key = (plan["static_addr"], cmd, 1)
-                 widget_jobs.append((w, "read", key, w._sync_gen))
-                 if key not in seen:
-                     seen.add(key)
-                     unique_keys.append(key)
-                     total_words += 1
-             else:
-                 key = ("dyn_ptr", id(w), cmd, eb, plan)
-                 widget_jobs.append((w, "read_ptr", key, w._sync_gen))
-                 unique_keys.append(key)
-                 total_words += 2
-             continue
+                raw_name = w.var_name.get()
+                eb = w._get_elem_bytes()
+                plan, err_msg = w.resolve_address_plan(raw_name, elem_bytes=eb)
+                if not plan:
+                    w.show_special_status("ERR", "#FF5252")
+                    w.auto_poll.set(False)
+                    w._plot_synced = False
+                    w.cancel_poll_timer()
+                    if not quiet_ok:
+                        self.log_msg(err_msg or f"Read All Skip: '{raw_name}' is invalid.")
+                    continue
+                cmd = "mdb" if eb == 1 else ("mdh" if eb == 2 else "mdw")
+                if plan["is_static"]:
+                    if eb > 1 and (int(plan["static_addr"], 16) % eb) != 0:
+                        w.show_special_status("ALIGN", "#FFB74D")
+                        continue
+                    key = ("scalar", plan["static_addr"], cmd, 1)
+                    widget_jobs.append((w, "read", key, w._sync_gen))
+                    if key not in seen:
+                        seen.add(key)
+                        unique_keys.append(key)
+                        total_words += 1
+                else:
+                    key = ("dyn_ptr", id(w), cmd, eb, plan)
+                    widget_jobs.append((w, "read_ptr", key, w._sync_gen))
+                    unique_keys.append(key)
+                    total_words += 2
 
             elif isinstance(w, AliveLightWidget):
                 raw_name = w.var_name.get()
@@ -878,13 +1117,17 @@ class ModernOpenOCD_GUI(ctk.CTk):
                     w.auto_poll.set(False)
                     if hasattr(w, "cancel_poll_timer"):
                         w.cancel_poll_timer()
-                    if not silent:
+                    if not quiet_ok:
                         self.log_msg(err_msg or f"Read All Skip: '{raw_name}' is invalid.")
                     continue
                 vt = w.var_type.get()
                 cmd = "mdb" if "8" in vt else ("mdh" if "16" in vt else "mdw")
-                key = (addr, cmd, 1)
+                key = ("scalar", addr, cmd, 1)
                 widget_jobs.append((w, "alive", key, 0))
+                if key not in seen:
+                    seen.add(key)
+                    unique_keys.append(key)
+                    total_words += 1
 
             elif isinstance(w, MemBlockPlotter):
                 raw_name = w.base_addr.get()
@@ -897,29 +1140,44 @@ class ModernOpenOCD_GUI(ctk.CTk):
                     w.auto_poll.set(False)
                     if hasattr(w, "cancel_poll_timer"):
                         w.cancel_poll_timer()
-                    if not silent:
+                    if not quiet_ok:
                         self.log_msg(err_msg or f"Read All Skip: Plotter '{raw_name}' is invalid.")
                     continue
                 try:
                     cnt = max(1, int(w.word_count.get()))
                 except ValueError:
                     cnt = 64
+
+                # Protect continuous Read All Auto from newly added or oversized block dumps
+                if from_auto_tick and not self._read_all_allow_heavy_plotters and cnt > self.MAX_AUTO_PLOTTER_WORDS:
+                    if id(w) not in self._read_all_skipped_plotters_logged:
+                        self._read_all_skipped_plotters_logged.add(id(w))
+                        self.log_msg(
+                            f"[Refresh Guard] Skipping heavy Mem Plotter '{raw_name.strip()}' ({cnt} words > "
+                            f"{self.MAX_AUTO_PLOTTER_WORDS}w auto cap) during Read All Auto. "
+                            "Use manual 'Read All' or 'Dump & Plot' for large buffers."
+                        )
+                    continue
+
                 ws = w.word_size.get()
                 cmd = "mdb" if ws == "8" else ("mdh" if ws == "16" else "mdw")
-                key = (addr, cmd, cnt)
+                key = ("block", addr, cmd, cnt)
                 widget_jobs.append((w, "plotter", key, 0))
-
-            if key not in seen:
-                seen.add(key)
-                unique_keys.append(key)
-                total_words += key[2]
+                if key not in seen:
+                    seen.add(key)
+                    unique_keys.append(key)
+                    total_words += cnt
 
         if not widget_jobs:
+            if from_auto_tick:
+                self.read_all_auto.set(False)
+                self._cancel_read_all_timer()
+                self.log_msg("Read All Auto stopped: No valid/eligible widgets to poll.")
             return
 
         if (
             not halted_only
-            and not silent
+            and not quiet_ok
             and not self.target_halted_at_bp
             and total_words > self.MAX_SAFE_BATCH_WORDS
         ):
@@ -935,7 +1193,7 @@ class ModernOpenOCD_GUI(ctk.CTk):
                 return
 
         self._read_all_busy = True
-        if hasattr(self, "btn_read_all"):
+        if not from_auto_tick and hasattr(self, "btn_read_all"):
             self.btn_read_all.configure(text="Reading...", state="disabled")
 
         def _batch_worker():
@@ -966,11 +1224,19 @@ class ModernOpenOCD_GUI(ctk.CTk):
                                     externally_halted = False
 
                             if externally_halted:
-                                for addr, cmd, cnt in unique_keys:
+                                for item in unique_keys:
                                     if self.abort_transfers:
                                         break
-                                    q = f"{cmd} {addr}" if cnt == 1 else f"{cmd} {addr} {cnt}"
-                                    outputs[(addr, cmd, cnt)] = ocd.send(q)
+                                    if item[0] == "dyn_ptr":
+                                        _, _, cmd_p, eb_p, plan_p = item
+                                        a_hex, p_err = execute_address_plan(plan_p, ocd, final_align=eb_p)
+                                        outputs[item] = (p_err, ocd.send(f"{cmd_p} {a_hex}") if a_hex else "")
+                                    elif item[0] == "scalar":
+                                        _, addr, cmd, _ = item
+                                        outputs[item] = ocd.send(f"{cmd} {addr}")
+                                    else:
+                                        _, addr, cmd, cnt = item
+                                        outputs[item] = ocd.send(f"{cmd} {addr} {cnt}")
                             else:
                                 currently_halted = False
                                 slice_reads = 0
@@ -1007,15 +1273,24 @@ class ModernOpenOCD_GUI(ctk.CTk):
                                         slice_t0 = time.perf_counter()
 
                                 try:
-                                    for addr, cmd, cnt in unique_keys:
+                                    for item in unique_keys:
                                         if self.abort_transfers:
                                             break
-                                        if cnt == 1:
+                                        if item[0] == "dyn_ptr":
+                                            _, _, cmd_p, eb_p, plan_p = item
+                                            _open_slice_for(2)
+                                            a_hex, p_err = execute_address_plan(plan_p, ocd, final_align=eb_p)
+                                            outputs[item] = (p_err, ocd.send(f"{cmd_p} {a_hex}") if a_hex else "")
+                                            slice_reads += 2
+                                            slice_words += 2
+                                        elif item[0] == "scalar":
+                                            _, addr, cmd, _ = item
                                             _open_slice_for(1)
-                                            outputs[(addr, cmd, 1)] = ocd.send(f"{cmd} {addr}")
+                                            outputs[item] = ocd.send(f"{cmd} {addr}")
                                             slice_reads += 1
                                             slice_words += 1
                                         else:
+                                            _, addr, cmd, cnt = item
                                             byte_step = 1 if cmd == "mdb" else (2 if cmd == "mdh" else 4)
                                             base_int = int(addr, 16)
                                             chunks = []
@@ -1030,7 +1305,7 @@ class ModernOpenOCD_GUI(ctk.CTk):
                                                 offset += sub_cnt
                                                 if offset < cnt:
                                                     _close_slice()
-                                            outputs[(addr, cmd, cnt)] = "\n".join(chunks)
+                                            outputs[item] = "\n".join(chunks)
                                 finally:
                                     if currently_halted and not self.target_halted_at_bp:
                                         try:
@@ -1046,7 +1321,7 @@ class ModernOpenOCD_GUI(ctk.CTk):
 
                 def _deliver_all():
                     self._read_all_busy = False
-                    if hasattr(self, "btn_read_all") and not getattr(self, "session_detached", False):
+                    if not from_auto_tick and hasattr(self, "btn_read_all") and not getattr(self, "session_detached", False):
                         self.btn_read_all.configure(text="Read All", state="normal")
 
                     if jtag_ms > 0:
@@ -1055,45 +1330,97 @@ class ModernOpenOCD_GUI(ctk.CTk):
                     if self.abort_transfers:
                         return
 
-                    if err_msg:
-                        if not silent:
-                            self.log_msg(f"Read All ERROR (Is OpenOCD connected?): {err_msg}")
-                        return
+                    if err_msg or not outputs:
+                        if from_auto_tick:
+                            self._read_all_fail_streak += 1
+                            if self._read_all_fail_streak >= 3:
+                                self._read_all_fail_streak = 0
+                                self.read_all_auto.set(False)
+                                self._cancel_read_all_timer()
+                                self.log_msg(
+                                    f"[Refresh Guard] Disabled Read All Auto-Poll after 3 consecutive JTAG failures "
+                                    f"({err_msg or 'empty response'})."
+                                )
+                                return
+                        elif not silent:
+                            self.log_msg(f"Read All ERROR (Is OpenOCD connected?): {err_msg or 'No response'}")
+                    else:
+                        self._read_all_fail_streak = 0
+                        updated = 0
+                        for w, kind, key, gen in widget_jobs:
+                            if not w.winfo_exists() or key not in outputs:
+                                continue
+                            resp = outputs[key]
+                            if kind == "read":
+                                w.value_label.configure(text_color="#DCE4EE")
+                                w.process_read_result(
+                                    resp,
+                                    sync_gen=gen,
+                                    skip_plot_append=bool(w._plot_synced and not halted_only),
+                                )
+                            elif kind == "read_ptr":
+                                p_err, ptr_resp = resp
+                                if p_err == "NULL":
+                                    w.show_special_status("NULL", "#FFB74D")
+                                elif p_err == "UNALIGNED":
+                                    w.show_special_status("ALIGN", "#FFB74D")
+                                else:
+                                    w.value_label.configure(text_color="#DCE4EE")
+                                    w.process_read_result(
+                                        ptr_resp,
+                                        sync_gen=gen,
+                                        skip_plot_append=bool(w._plot_synced and not halted_only),
+                                    )
+                            elif kind == "alive":
+                                w.process_read(resp)
+                            elif kind == "plotter":
+                                w.process_dump(resp)
+                            updated += 1
 
-                    updated = 0
-                    for w, kind, key, gen in widget_jobs:
-                        if not w.winfo_exists() or key not in outputs:
-                            continue
-                        resp = outputs[key]
-                        if kind == "read":
-                            w.process_read_result(
-                                resp,
-                                sync_gen=gen,
-                                skip_plot_append=bool(w._plot_synced and not halted_only),
-                            )
-                        elif kind == "alive":
-                            w.process_read(resp)
-                        elif kind == "plotter":
-                            w.process_dump(resp)
-                        updated += 1
+                        if from_auto_tick and self.read_all_auto.get():
+                            cur_iv = self._sanitize_read_all_interval()
+                            if total_ms > 0.65 * cur_iv:
+                                self._read_all_overrun_streak += 1
+                                if self._read_all_overrun_streak >= 3:
+                                    self._read_all_overrun_streak = 0
+                                    new_iv = min(
+                                        60000,
+                                        max(cur_iv + 100, int(math.ceil((total_ms / 0.40) / 50.0) * 50)),
+                                    )
+                                    self.read_all_interval.set(str(new_iv))
+                                    self.log_msg(
+                                        f"[Refresh Guard] Read All Auto batch took {total_ms:.0f} ms "
+                                        f"(>{cur_iv} ms budget). Auto-throttled period to {new_iv} ms."
+                                    )
+                            else:
+                                self._read_all_overrun_streak = 0
+                        elif not silent:
+                            if halt_slices > 1:
+                                self.log_msg(
+                                    f"Read All: Updated {updated} widget(s) ({len(unique_keys)} cmd(s), "
+                                    f"{total_words} words sliced into {halt_slices} micro-halts, "
+                                    f"max halt {max_slice_ms:.0f} ms) in {total_ms:.0f} ms."
+                                )
+                            else:
+                                self.log_msg(
+                                    f"Read All: Updated {updated} widget(s) ({len(unique_keys)} unique read(s), "
+                                    f"{total_words} words) in {total_ms:.0f} ms."
+                                )
+                            if max_slice_ms > 80.0:
+                                self.log_msg(
+                                    f"[Refresh Guard] Notice: Single JTAG halt lasted {max_slice_ms:.0f} ms "
+                                    "(check JTAG TCK speed or reduce block dump sizes if watchdogs trip)."
+                                )
 
-                    if not silent:
-                        if halt_slices > 1:
-                            self.log_msg(
-                                f"Read All: Updated {updated} widget(s) ({len(unique_keys)} cmd(s), "
-                                f"{total_words} words sliced into {halt_slices} micro-halts, "
-                                f"max halt {max_slice_ms:.0f} ms) in {total_ms:.0f} ms."
-                            )
-                        else:
-                            self.log_msg(
-                                f"Read All: Updated {updated} widget(s) ({len(unique_keys)} unique read(s), "
-                                f"{total_words} words) in {total_ms:.0f} ms."
-                            )
-                        if max_slice_ms > 80.0:
-                            self.log_msg(
-                                f"[Refresh Guard] Notice: Single JTAG halt lasted {max_slice_ms:.0f} ms "
-                                "(check JTAG TCK speed or reduce block dump sizes if watchdogs trip)."
-                            )
+                    if (
+                        from_auto_tick
+                        and self.read_all_auto.get()
+                        and not self.abort_transfers
+                        and not getattr(self, "session_detached", False)
+                        and not self.target_halted_at_bp
+                    ):
+                        next_iv = self._sanitize_read_all_interval()
+                        self._read_all_timer = self.after(next_iv, self._run_read_all_auto_tick)
 
                 self.after(0, _deliver_all)
 
@@ -1161,51 +1488,65 @@ class ModernOpenOCD_GUI(ctk.CTk):
                     if self.abort_transfers or getattr(self, "session_detached", False):
                         return
                     t_lock = time.perf_counter()
+                    total_ops = len(unique_reads) + 2 * len(dynamic_jobs)
                     try:
-                        with OpenOCDSession(timeout=max(2.5, 1.5 + len(unique_reads) * 0.04)) as ocd:
+                        with OpenOCDSession(timeout=max(2.5, 1.5 + total_ops * 0.04)) as ocd:
+                            def _eval_dyn_halted():
+                                for idx_d, (_, plan_d, cmd_d, eb_d, _) in enumerate(dynamic_jobs):
+                                    a_hex, p_err = execute_address_plan(plan_d, ocd, final_align=eb_d)
+                                    outputs[("dyn", idx_d)] = (p_err, ocd.send(f"{cmd_d} {a_hex}") if a_hex else "")
+
                             if self.target_halted_at_bp:
                                 for addr, mem_cmd in unique_reads:
                                     outputs[(addr, mem_cmd)] = ocd.send(f"{mem_cmd} {addr}")
-                                # Evaluate any dynamic pointer ReadMonitors in the same halt window
-                                for idx_d, (w_d, plan_d, cmd_d, eb_d, _) in enumerate(dynamic_jobs):
-                                    a_hex, p_err = execute_address_plan(plan_d, ocd, final_align=eb_d)
-                                    outputs[("dyn", idx_d)] = (p_err, ocd.send(f"{cmd_d} {a_hex}") if a_hex else "")
-                                
+                                _eval_dyn_halted()
                             else:
                                 state = (ocd.send("[target current] curstate") or "").strip().lower()
                                 if "halted" in state:
                                     self.after(0, self.disable_all_auto_poll)
                                     for addr, mem_cmd in unique_reads:
                                         outputs[(addr, mem_cmd)] = ocd.send(f"{mem_cmd} {addr}")
-                                    # Evaluate any dynamic pointer ReadMonitors in the same halt window
-                                    for idx_d, (w_d, plan_d, cmd_d, eb_d, _) in enumerate(dynamic_jobs):
-                                        a_hex, p_err = execute_address_plan(plan_d, ocd, final_align=eb_d)
-                                        outputs[("dyn", idx_d)] = (p_err, ocd.send(f"{cmd_d} {a_hex}") if a_hex else "")
+                                    _eval_dyn_halted()
                                 else:
                                     currently_halted = False
                                     slice_reads = 0
                                     slice_t0 = 0.0
                                     halt_slices = 0
+
+                                    def _ensure_halt():
+                                        nonlocal currently_halted, slice_reads, slice_t0, halt_slices
+                                        if currently_halted and (
+                                            slice_reads >= self.MAX_READS_PER_HALT
+                                            or (time.perf_counter() - slice_t0) * 1000.0 >= self.MAX_HALT_SLICE_MS
+                                        ):
+                                            ocd.send("resume")
+                                            currently_halted = False
+                                        if not currently_halted:
+                                            if halt_slices > 0:
+                                                time.sleep(self.HALT_BREATHER_S)
+                                            ocd.send("halt; wait_halt")
+                                            currently_halted = True
+                                            halt_slices += 1
+                                            slice_reads = 0
+                                            slice_t0 = time.perf_counter()
+
                                     try:
                                         for addr, mem_cmd in unique_reads:
                                             if self.abort_transfers:
                                                 break
-                                            if currently_halted and (
-                                                slice_reads >= self.MAX_READS_PER_HALT
-                                                or (time.perf_counter() - slice_t0) * 1000.0 >= self.MAX_HALT_SLICE_MS
-                                            ):
-                                                ocd.send("resume")
-                                                currently_halted = False
-                                            if not currently_halted:
-                                                if halt_slices > 0:
-                                                    time.sleep(self.HALT_BREATHER_S)
-                                                ocd.send("halt; wait_halt")
-                                                currently_halted = True
-                                                halt_slices += 1
-                                                slice_reads = 0
-                                                slice_t0 = time.perf_counter()
+                                            _ensure_halt()
                                             outputs[(addr, mem_cmd)] = ocd.send(f"{mem_cmd} {addr}")
                                             slice_reads += 1
+                                        for idx_d, (_, plan_d, cmd_d, eb_d, _) in enumerate(dynamic_jobs):
+                                            if self.abort_transfers:
+                                                break
+                                            _ensure_halt()
+                                            a_hex, p_err = execute_address_plan(plan_d, ocd, final_align=eb_d)
+                                            outputs[("dyn", idx_d)] = (
+                                                p_err,
+                                                ocd.send(f"{cmd_d} {a_hex}") if a_hex else "",
+                                            )
+                                            slice_reads += 2
                                     finally:
                                         if currently_halted and not self.target_halted_at_bp:
                                             ocd.send("resume")
@@ -1217,21 +1558,6 @@ class ModernOpenOCD_GUI(ctk.CTk):
 
                 def _finish_synced_tick():
                     self._sync_plot_busy = False
-                    for w, key, gen in static_jobs:
-                         if w.winfo_exists() and w._plot_synced:
-                             w.value_label.configure(text_color="#DCE4EE")
-                             w.process_read_result(outputs.get(key, ""), sync_gen=gen, from_sync_tick=True)
-                    for idx_d, (w, _, _, _, gen) in enumerate(dynamic_jobs):
-                        if w.winfo_exists() and w._plot_synced:
-                            p_err, resp_d = outputs.get(("dyn", idx_d), ("ERR", ""))
-                            if p_err == "NULL":
-                                w.show_special_status("NULL", "#FFB74D", from_sync_tick=True)
-                            elif p_err == "UNALIGNED":
-                                w.show_special_status("ALIGN", "#FFB74D", from_sync_tick=True)
-                            else:
-                                w.value_label.configure(text_color="#DCE4EE")
-                                w.process_read_result(resp_d, sync_gen=gen, from_sync_tick=True)
-
                     if jtag_ms > 0:
                         self._record_jtag_busy_window(jtag_ms)
 
@@ -1249,13 +1575,20 @@ class ModernOpenOCD_GUI(ctk.CTk):
                             return
                     else:
                         self._sync_fail_streak = 0
-                        for w, key, gen in widget_jobs:
+                        for w, key, gen in static_jobs:
                             if w.winfo_exists() and w._plot_synced:
-                                w.process_read_result(
-                                    outputs.get(key, ""),
-                                    sync_gen=gen,
-                                    from_sync_tick=True,
-                                )
+                                w.value_label.configure(text_color="#DCE4EE")
+                                w.process_read_result(outputs.get(key, ""), sync_gen=gen, from_sync_tick=True)
+                        for idx_d, (w, _, _, _, gen) in enumerate(dynamic_jobs):
+                            if w.winfo_exists() and w._plot_synced:
+                                p_err, resp_d = outputs.get(("dyn", idx_d), ("ERR", ""))
+                                if p_err == "NULL":
+                                    w.show_special_status("NULL", "#FFB74D", from_sync_tick=True)
+                                elif p_err == "UNALIGNED":
+                                    w.show_special_status("ALIGN", "#FFB74D", from_sync_tick=True)
+                                else:
+                                    w.value_label.configure(text_color="#DCE4EE")
+                                    w.process_read_result(resp_d, sync_gen=gen, from_sync_tick=True)
 
                         if cycle_ms > 0.70 * self._sync_plot_interval:
                             self._sync_overrun_streak += 1
@@ -1267,12 +1600,15 @@ class ModernOpenOCD_GUI(ctk.CTk):
                                     max(old_ms + 50, int(math.ceil((cycle_ms / 0.45) / 50.0) * 50)),
                                 )
                                 self._sync_plot_interval = new_ms
-                                for w, _, _ in widget_jobs:
+                                for w, _, _ in static_jobs:
+                                    if w.winfo_exists() and w._plot_synced:
+                                        w.poll_interval.set(str(new_ms))
+                                for w, _, _, _, _ in dynamic_jobs:
                                     if w.winfo_exists() and w._plot_synced:
                                         w.poll_interval.set(str(new_ms))
                                 self.log_msg(
-                                    f"[Refresh Guard] Aligned batch of {len(unique_reads)} reads took "
-                                    f"{cycle_ms:.0f} ms (>{old_ms} ms budget). Auto-throttled aligned period to {new_ms} ms."
+                                    f"[Refresh Guard] Aligned batch took {cycle_ms:.0f} ms (>{old_ms} ms budget). "
+                                    f"Auto-throttled aligned period to {new_ms} ms."
                                 )
                         else:
                             self._sync_overrun_streak = 0
@@ -1300,7 +1636,7 @@ class ModernOpenOCD_GUI(ctk.CTk):
     def refresh_other_widgets_halted(self):
         """Updates all read/monitor widgets in one deduplicated socket transaction while halted."""
         self.read_all_widgets(halted_only=True, silent=True)
-
+        
     def notify_symbol_files_updated(self):
         for widget in self.scrollable_frame.winfo_children():
             if hasattr(widget, "on_symbol_files_updated"):
