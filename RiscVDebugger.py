@@ -360,38 +360,53 @@ class ModernOpenOCD_GUI(ctk.CTk):
         btn_arrange = ctk.CTkButton(
             layout_cap,
             text="Arrange",
-            width=66,
+            width=62,
             height=btn_h,
             fg_color="#455A64",
             hover_color="#37474F",
             command=self.arrange_layout,
         )
-        btn_arrange.pack(side="left", padx=(0, 5), pady=4)
+        btn_arrange.pack(side="left", padx=(0, 4), pady=4)
         self._tip(btn_arrange, "Pack scattered or overlapping widgets neatly into the 2D grid")
 
         btn_load = ctk.CTkButton(
             layout_cap,
             text="Load",
-            width=52,
+            width=48,
             height=btn_h,
             fg_color="#555555",
             hover_color="#424242",
             command=self.load_layout,
         )
-        btn_load.pack(side="left", padx=(0, 5), pady=4)
+        btn_load.pack(side="left", padx=(0, 4), pady=4)
         self._tip(btn_load, "Restore dashboard widgets and 2D tile positions from JSON")
 
         btn_save = ctk.CTkButton(
             layout_cap,
             text="Save",
-            width=52,
+            width=48,
             height=btn_h,
             fg_color="#555555",
             hover_color="#424242",
             command=self.save_layout,
         )
-        btn_save.pack(side="left", padx=(0, 8), pady=4)
+        btn_save.pack(side="left", padx=(0, 5), pady=4)
         self._tip(btn_save, "Save current widgets, parameters, and 2D tile sizes/positions to JSON")
+
+        sep_lay = ctk.CTkFrame(layout_cap, width=1, height=18, fg_color="#333333")
+        sep_lay.pack(side="left", padx=(0, 5), pady=5)
+
+        btn_del_all = ctk.CTkButton(
+            layout_cap,
+            text="Delete All",
+            width=74,
+            height=btn_h,
+            fg_color="#C62828",
+            hover_color="#B71C1C",
+            command=self.delete_all_widgets,
+        )
+        btn_del_all.pack(side="left", padx=(0, 8), pady=4)
+        self._tip(btn_del_all, "Remove all widgets from the workspace and disarm active triggers")
 
         # Group 2B: Live Target & Plot Synchronization (Middle-Right)
         sync_cap = self._make_capsule(mid_bar, "LIVE SYNC", tag_color="#4DD0E1")
@@ -676,6 +691,112 @@ class ModernOpenOCD_GUI(ctk.CTk):
             p_canvas.yview_moveto(0.0)
 
         self.log_msg(f"Arranged {len(placed)} widget(s) neatly onto the 2D grid.")
+
+    def delete_all_widgets(self):
+        """Removes all widgets from the workspace after confirmation and cleans up timers/triggers."""
+        tiles = [
+            w for w in self.scrollable_frame.winfo_children()
+            if isinstance(w, BaseWidget) and w.winfo_exists()
+        ]
+        if not tiles:
+            self.log_msg("Delete All: Workspace is already empty.")
+            return
+
+        armed_bps = [w for w in tiles if getattr(w, "is_armed", False)]
+        any_halted = self.target_halted_at_bp or any(getattr(w, "is_halted_here", False) for w in tiles)
+        is_detached = getattr(self, "session_detached", False)
+
+        resume_cpu_after = False
+        clear_hw_triggers = False
+
+        if any_halted and not is_detached:
+            ans = messagebox.askyesnocancel(
+                "Delete All Widgets — Target Currently Halted",
+                f"Remove all {len(tiles)} widget(s) from the workspace?\n\n"
+                "The target CPU is currently HALTED at a breakpoint:\n"
+                "• YES: Delete all widgets, disarm hardware triggers, and RESUME CPU.\n"
+                "• NO: Delete all widgets and disarm triggers, leaving CPU HALTED.\n"
+                "• CANCEL: Keep current workspace.",
+            )
+            if ans is None:
+                return
+            resume_cpu_after = bool(ans)
+            clear_hw_triggers = True
+        else:
+            bp_note = (
+                f"\n\n({len(armed_bps)} armed hardware trigger(s) will also be disarmed on the target.)"
+                if (armed_bps and not is_detached)
+                else ""
+            )
+            ok = messagebox.askyesno(
+                "Delete All Widgets",
+                f"Remove all {len(tiles)} widget(s) from the workspace?\n\n"
+                f"Unsaved widget configurations and positions will be lost.{bp_note}",
+            )
+            if not ok:
+                return
+            clear_hw_triggers = bool(armed_bps) and not is_detached
+
+        # 1. Stop polling loops and widget-local timers before destroying tiles
+        self.stop_all_activity()
+        if is_detached and getattr(self, "detached_context", None):
+            self.detached_context["armed_bps"] = []
+
+        for w in tiles:
+            for t_attr in ("slider_timer", "_debounce_timer", "_bf_count_timer", "_poll_timer", "_flash_timer"):
+                tid = getattr(w, t_attr, None)
+                if tid is not None:
+                    try:
+                        w.after_cancel(tid)
+                    except Exception:
+                        pass
+                    setattr(w, t_attr, None)
+            if hasattr(w, "fig"):
+                try:
+                    w.fig.clear()
+                except Exception:
+                    pass
+
+        # 2. Destroy all workspace widgets and reset canvas scroll region to top
+        for widget in list(self.scrollable_frame.winfo_children()):
+            widget.destroy()
+
+        if hasattr(self.scrollable_frame, "_tile_spacer"):
+            self.scrollable_frame._tile_spacer = None
+            self.scrollable_frame._tile_spacer_h = 0
+
+        p_canvas = getattr(self.scrollable_frame, "_parent_canvas", None)
+        if p_canvas is not None and p_canvas.winfo_exists():
+            vp_h = max(100, p_canvas.winfo_height())
+            vp_w = max(100, p_canvas.winfo_width())
+            win_id = getattr(self.scrollable_frame, "_create_window_id", None)
+            if win_id is not None:
+                p_canvas.itemconfigure(win_id, height=vp_h)
+            p_canvas.configure(scrollregion=(0, 0, vp_w, vp_h))
+            p_canvas.yview_moveto(0.0)
+
+        self.abort_transfers = False
+        self.log_msg(f"Cleared workspace: deleted {len(tiles)} widget(s).")
+
+        # 3. Cleanly disarm any active hardware triggers in OpenOCD so target never halts on orphaned triggers
+        if clear_hw_triggers or resume_cpu_after:
+            def _cleanup_hw_triggers():
+                with self.jtag_lock:
+                    try:
+                        with OpenOCDSession(timeout=2.0) as ocd:
+                            state = (ocd.send("[target current] curstate") or "").strip().lower()
+                            was_running = "running" in state
+                            if was_running:
+                                ocd.send("halt; wait_halt")
+                            ocd.send("rbp all; rwp all")
+                            if was_running or resume_cpu_after:
+                                ocd.send("resume")
+                        tail = "and resumed CPU." if resume_cpu_after else "on target."
+                        self.after(0, lambda: self.log_msg(f"Disarmed active hardware triggers {tail}"))
+                    except Exception as e:
+                        self.after(0, lambda err=str(e): self.log_msg(f"Trigger cleanup note: {err}"))
+
+            threading.Thread(target=_cleanup_hw_triggers, daemon=True).start()
 
     # --- PLOT X-AXIS ALIGNMENT & SINGLE-HALT LOCKSTEP POLLING ---
     def align_read_plots(self):
@@ -1636,7 +1757,7 @@ class ModernOpenOCD_GUI(ctk.CTk):
     def refresh_other_widgets_halted(self):
         """Updates all read/monitor widgets in one deduplicated socket transaction while halted."""
         self.read_all_widgets(halted_only=True, silent=True)
-        
+
     def notify_symbol_files_updated(self):
         for widget in self.scrollable_frame.winfo_children():
             if hasattr(widget, "on_symbol_files_updated"):
