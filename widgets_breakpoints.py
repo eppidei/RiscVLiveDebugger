@@ -7,6 +7,8 @@ import customtkinter as ctk
 from ocd_backend import (
     OpenOCDSession,
     get_active_ocd_bp_addrs,
+    get_last_lst_meta,
+    inspect_halted_execution_context,
     perform_riscv_step,
     read_riscv_pc,
 )
@@ -18,7 +20,15 @@ class BaseBreakpointWidget(BaseWidget):
     FORMATS = ["Hex", "uint32", "int32", "uint16", "int16", "uint8", "int8", "float", "bin"]
 
     def __init__(self, parent, app, border_color="#00ACC1", selector_title="Select Target"):
-        super().__init__(parent, corner_radius=10, border_width=2, border_color=border_color)
+        self._base_border_color = border_color
+        super().__init__(
+            parent,
+            width=920,
+            height=410,
+            corner_radius=10,
+            border_width=2,
+            border_color=border_color,
+        )
         self.app = app
         self.selector_title = selector_title
         self.pack(fill="x", pady=10, padx=10)
@@ -27,6 +37,11 @@ class BaseBreakpointWidget(BaseWidget):
         self.is_halted_here = False
         self._stepping = False
         self._no_lst_tip_shown = False
+        self._step_seq = 0
+        self._exec_ctx = None
+        self._active_stop_sel_key = ""
+        self._flash_timer = None
+
         self.active_bp_addr = None
         self.keep_armed = ctk.BooleanVar(value=True)
         self.global_fmt = ctk.StringVar(value="Hex")
@@ -38,12 +53,12 @@ class BaseBreakpointWidget(BaseWidget):
 
         # 1. Top Control Row
         self.top_frame = ctk.CTkFrame(self, fg_color="transparent")
-        self.top_frame.pack(fill="x", padx=10, pady=(10, 4))
+        self.top_frame.pack(fill="x", padx=10, pady=(6, 3))
         self.build_specific_controls(self.top_frame)
 
         # 2. Status & Action Bar
         ctrl_frame = ctk.CTkFrame(self, fg_color="transparent")
-        ctrl_frame.pack(fill="x", padx=12, pady=(2, 6))
+        ctrl_frame.pack(fill="x", padx=12, pady=(2, 4))
 
         self.arm_btn = ctk.CTkButton(
             ctrl_frame,
@@ -97,11 +112,65 @@ class BaseBreakpointWidget(BaseWidget):
         )
         self.status_lbl.pack(side="left", padx=10)
 
-        # 3. Side-by-Side Split Container
+        # 3. Visual Execution & Next-Step Feedback Card
+        self.exec_card = ctk.CTkFrame(
+            self,
+            fg_color="#13181D",
+            border_width=1,
+            border_color="#2B3640",
+            corner_radius=6,
+        )
+        self.exec_card.pack(fill="x", padx=12, pady=(0, 6))
+
+        exec_hdr = ctk.CTkFrame(self.exec_card, fg_color="transparent")
+        exec_hdr.pack(fill="x", padx=8, pady=(4, 1))
+
+        self.exec_badge = ctk.CTkLabel(
+            exec_hdr,
+            text=" DISARMED ",
+            font=("Consolas", 10, "bold"),
+            fg_color="#2E343B",
+            text_color="#B0BEC5",
+            corner_radius=4,
+            height=18,
+        )
+        self.exec_badge.pack(side="left", padx=(0, 8))
+
+        self.exec_confirm_lbl = ctk.CTkLabel(
+            exec_hdr,
+            text="Arm trigger to catch execution and inspect stopped / next instructions.",
+            font=("Consolas", 10),
+            text_color="#78909C",
+            anchor="w",
+        )
+        self.exec_confirm_lbl.pack(side="left", fill="x", expand=True)
+
+        stop_row = ctk.CTkFrame(self.exec_card, fg_color="transparent")
+        stop_row.pack(fill="x", padx=8, pady=1)
+        ctk.CTkLabel(
+            stop_row, text="STOPPED ▶", font=("Consolas", 11, "bold"), text_color="#FF8A80", width=78, anchor="w"
+        ).pack(side="left")
+        self.stopped_at_lbl = ctk.CTkLabel(
+            stop_row, text="---", font=("Consolas", 11, "bold"), text_color="#757575", anchor="w"
+        )
+        self.stopped_at_lbl.pack(side="left", fill="x", expand=True, padx=(4, 0))
+
+        next_row = ctk.CTkFrame(self.exec_card, fg_color="transparent")
+        next_row.pack(fill="x", padx=8, pady=(1, 4))
+        ctk.CTkLabel(
+            next_row, text="NEXT    ⏭", font=("Consolas", 11, "bold"), text_color="#4DD0E1", width=78, anchor="w"
+        ).pack(side="left")
+        self.next_step_lbl = ctk.CTkLabel(
+            next_row, text="---", font=("Consolas", 11), text_color="#757575", anchor="w"
+        )
+        self.next_step_lbl.pack(side="left", fill="x", expand=True, padx=(4, 0))
+
+        # 4. Side-by-Side Split Container
         split_frame = ctk.CTkFrame(self, fg_color="transparent")
-        split_frame.pack(fill="x", padx=12, pady=(2, 12))
+        split_frame.pack(fill="both", expand=True, padx=12, pady=(0, 10))
         split_frame.grid_columnconfigure(0, weight=2)
         split_frame.grid_columnconfigure(1, weight=3)
+        split_frame.grid_rowconfigure(0, weight=1)
 
         # --- LEFT PANE: SCROLLABLE TARGET SELECTOR ---
         left_pane = ctk.CTkFrame(split_frame, fg_color="#181818", corner_radius=6)
@@ -120,7 +189,7 @@ class BaseBreakpointWidget(BaseWidget):
         sel_filter_entry.pack(side="right", padx=4)
         sel_filter_entry.bind("<KeyRelease>", lambda e: self.apply_selector_filter())
 
-        self.selector_scroll = ctk.CTkScrollableFrame(left_pane, height=175, corner_radius=5, fg_color="#1E1E1E")
+        self.selector_scroll = ctk.CTkScrollableFrame(left_pane, height=165, corner_radius=5, fg_color="#1E1E1E")
         self.selector_scroll.pack(fill="both", expand=True, padx=6, pady=(0, 6))
 
         # --- RIGHT PANE: SCROLLABLE ALL-VARIABLES SNAPSHOT ---
@@ -142,11 +211,14 @@ class BaseBreakpointWidget(BaseWidget):
         ).pack(side="right", padx=4)
         ctk.CTkLabel(right_hdr, text="Format All:").pack(side="right", padx=2)
 
-        self.var_scroll = ctk.CTkScrollableFrame(right_pane, height=175, corner_radius=5, fg_color="#1E1E1E")
+        self.var_scroll = ctk.CTkScrollableFrame(right_pane, height=165, corner_radius=5, fg_color="#1E1E1E")
         self.var_scroll.pack(fill="both", expand=True, padx=6, pady=(0, 6))
 
         self.populate_selector_rows()
         self.populate_var_rows()
+
+    def _get_min_content_size(self):
+        return (830, 365)
 
     def build_specific_controls(self, parent):
         pass
@@ -160,14 +232,178 @@ class BaseBreakpointWidget(BaseWidget):
     def get_current_target_key(self):
         return ""
 
+    def get_stop_highlight_key(self, ctx: dict) -> str:
+        return ""
+
     def resolve_trigger_command(self):
         return None
+
+    # --- VISUAL FEEDBACK, BANNER & SELECTOR HIGHLIGHT HELPERS ---
+    def _cancel_flash_timer(self):
+        if self._flash_timer is not None:
+            try:
+                self.after_cancel(self._flash_timer)
+            except Exception:
+                pass
+            self._flash_timer = None
+
+    def _pulse_visual_confirmation(self, settle_badge_bg: str, settle_card_border: str, settle_tile_border: str):
+        """Flashes the confirmation badge, inspector card, and tile border briefly on hit/step."""
+        self._cancel_flash_timer()
+
+        def _settle():
+            self._flash_timer = None
+            if not self.winfo_exists() or not self.is_halted_here:
+                return
+            self.exec_badge.configure(fg_color=settle_badge_bg, text_color="#FFFFFF")
+            self.exec_card.configure(border_color=settle_card_border)
+            self.configure(border_color=settle_tile_border)
+
+        self._flash_timer = self.after(850, _settle)
+
+    def _set_banner_idle(self, armed: bool, note: str = None):
+        self._cancel_flash_timer()
+        self._exec_ctx = None
+        self._step_seq = 0
+        self._active_stop_sel_key = ""
+        self.configure(border_color=self._base_border_color)
+        self.exec_card.configure(border_color="#2B3640")
+
+        if armed:
+            desc = getattr(self, "bp_desc", "Trigger")
+            self.exec_badge.configure(text=" ● ARMED — WAITING ", fg_color="#6D4C00", text_color="#FFD740")
+            self.exec_confirm_lbl.configure(
+                text=note or f"Monitoring hardware trigger ({desc})...", text_color="#FFD740"
+            )
+        else:
+            self.exec_badge.configure(text=" DISARMED ", fg_color="#2E343B", text_color="#B0BEC5")
+            self.exec_confirm_lbl.configure(
+                text=note or "Arm trigger to catch execution and inspect stopped / next instructions.",
+                text_color="#78909C",
+            )
+
+        self.stopped_at_lbl.configure(text="---", text_color="#757575")
+        self.next_step_lbl.configure(text="---", text_color="#757575")
+        self._refresh_selector_highlights()
+
+    @staticmethod
+    def _clip(text: str, max_len: int) -> str:
+        if not text:
+            return ""
+        return (text[: max_len - 3] + "...") if len(text) > max_len else text
+
+    def _render_execution_context(
+        self,
+        ctx: dict,
+        badge_text: str,
+        confirm_text: str,
+        is_step: bool = False,
+        warn_step: bool = False,
+    ):
+        """Populates STOPPED AT, NEXT STEP preview, confirmation badge, and left-list stop highlight."""
+        if not self.winfo_exists() or not ctx:
+            return
+        self._exec_ctx = ctx
+
+        parts = [ctx["pc_hex"]]
+        if ctx.get("func_label"):
+            parts.append(f"[{ctx['func_label']}]")
+        if ctx.get("line_key"):
+            parts.append(ctx["line_key"])
+        if ctx.get("src_text"):
+            parts.append(f"| {self._clip(ctx['src_text'], 44)}")
+        if ctx.get("asm_text"):
+            parts.append(f"{{{self._clip(ctx['asm_text'], 34)}}}")
+
+        self.stopped_at_lbl.configure(text="  ".join(parts), text_color="#FFFFFF")
+        self.next_step_lbl.configure(
+            text=self._clip(ctx.get("next_preview_text", "---"), 108),
+            text_color="#80DEEA",
+        )
+
+        if is_step:
+            if warn_step:
+                self.exec_badge.configure(text=f" {badge_text} ", fg_color="#FF8F00", text_color="#000000")
+                self.exec_confirm_lbl.configure(text=confirm_text, text_color="#FFD740")
+                self.exec_card.configure(border_color="#FFB300")
+                self.configure(border_color="#FFB300")
+                self._pulse_visual_confirmation("#E65100", "#5D4037", "#FF5252")
+            else:
+                self.exec_badge.configure(text=f" {badge_text} ", fg_color="#00E676", text_color="#00251A")
+                self.exec_confirm_lbl.configure(text=confirm_text, text_color="#69F0AE")
+                self.exec_card.configure(border_color="#00E676")
+                self.configure(border_color="#00E676")
+                self._pulse_visual_confirmation("#2E7D32", "#2E5741", "#FF5252")
+        else:
+            self.exec_badge.configure(text=f" {badge_text} ", fg_color="#FF5252", text_color="#FFFFFF")
+            self.exec_confirm_lbl.configure(text=confirm_text, text_color="#FFAB91")
+            self.exec_card.configure(border_color="#FF5252")
+            self.configure(border_color="#FF5252")
+            self._pulse_visual_confirmation("#C62828", "#6A2323", "#FF5252")
+
+        stop_key = self.get_stop_highlight_key(ctx)
+        self._active_stop_sel_key = stop_key
+        self._refresh_selector_highlights()
+        if stop_key:
+            self._scroll_selector_to_key(stop_key)
+
+    def _refresh_selector_highlights(self):
+        current_sel = self.get_current_target_key()
+        stop_key = self._active_stop_sel_key if self.is_halted_here else ""
+
+        for k, info in self.selector_buttons.items():
+            btn = info["btn"]
+            if not btn.winfo_exists():
+                continue
+            addr = info["addr"]
+            if stop_key and k == stop_key:
+                prefix = "▶ "
+                fg = "#B71C1C"
+                tc = "#FFFFFF"
+            elif k == current_sel:
+                prefix = "● " if self.is_armed else "  "
+                fg = "#0277BD"
+                tc = "#FFFFFF"
+            else:
+                prefix = "  "
+                fg = "transparent"
+                tc = "#E0E0E0"
+            btn.configure(text=f"{prefix}{k:<26} {addr}", fg_color=fg, text_color=tc)
+
+    def _scroll_selector_to_key(self, key: str):
+        info = self.selector_buttons.get(key)
+        if not info:
+            return
+        btn = info["btn"]
+        if not btn.winfo_exists() or not btn.winfo_manager():
+            return
+        try:
+            canvas = getattr(self.selector_scroll, "_parent_canvas", None)
+            if canvas is None or not canvas.winfo_exists():
+                return
+            self.selector_scroll.update_idletasks()
+            inner_h = self.selector_scroll.winfo_height()
+            vp_h = canvas.winfo_height()
+            if inner_h <= vp_h or vp_h <= 20:
+                return
+            y = btn.winfo_y()
+            bh = max(24, btn.winfo_height())
+            top_frac, bot_frac = canvas.yview()
+            vis_top = top_frac * inner_h
+            vis_bot = bot_frac * inner_h
+            if y < vis_top or (y + bh) > vis_bot:
+                target_top = max(0.0, min(float(inner_h - vp_h), y - vp_h * 0.35))
+                canvas.yview_moveto(target_top / float(inner_h))
+        except Exception:
+            pass
 
     def _set_halt_action_buttons(self, enabled: bool):
         st = "normal" if enabled else "disabled"
         self.step_over_btn.configure(state=st)
         self.step_into_btn.configure(state=st)
         self.resume_btn.configure(state=st)
+        if not enabled and not self.is_halted_here and not self._stepping and not getattr(self.app, "session_detached", False):
+            self._set_banner_idle(armed=self.is_armed)
 
     def _format_pc_loc(self, pc_int: int = None, pc_str: str = None) -> str:
         if pc_int is None and pc_str:
@@ -177,7 +413,7 @@ class BaseBreakpointWidget(BaseWidget):
                 pass
         if pc_int is not None:
             base = f"0x{pc_int:08X}"
-            line_map = getattr(self.app, "lst_addr_to_line", None) or {}
+            line_map = getattr(self.app, "lst_addr_to_line", None) or get_last_lst_meta().get("addr_to_line") or {}
             src_line = line_map.get(pc_int)
             return f"{base} ({src_line})" if src_line else base
         return pc_str or "unknown"
@@ -209,6 +445,32 @@ class BaseBreakpointWidget(BaseWidget):
     def on_symbol_files_updated(self):
         self.populate_selector_rows()
         self.populate_var_rows()
+        # Re-annotate active stop banner immediately if .lst or .map was loaded while already halted
+        if self.is_halted_here and not getattr(self.app, "session_detached", False):
+            def _reannotate():
+                ctx = None
+                with self.app.jtag_lock:
+                    try:
+                        with OpenOCDSession(timeout=2.0) as ocd:
+                            ctx = inspect_halted_execution_context(
+                                ocd,
+                                func_symbols=self.app.func_symbols,
+                                addr_to_line=getattr(self.app, "lst_addr_to_line", None),
+                            )
+                    except Exception:
+                        pass
+                if ctx:
+                    self.after(
+                        0,
+                        lambda: self._render_execution_context(
+                            ctx,
+                            badge_text="● STOPPED AT BREAKPOINT",
+                            confirm_text="Updated stopped location & next-step preview with loaded symbol files.",
+                            is_step=False,
+                        ),
+                    )
+
+            threading.Thread(target=_reannotate, daemon=True).start()
 
     def populate_selector_rows(self):
         for child in self.selector_scroll.winfo_children():
@@ -224,33 +486,28 @@ class BaseBreakpointWidget(BaseWidget):
             ).pack(pady=20)
             return
 
-        current_sel = self.get_current_target_key()
         for key in sorted(items_dict.keys()):
             addr = items_dict[key]
-            is_sel = key == current_sel
             btn = ctk.CTkButton(
                 self.selector_scroll,
-                text=f"{key:<28} {addr}",
+                text=f"  {key:<26} {addr}",
                 font=("Consolas", 11),
                 anchor="w",
                 height=24,
-                fg_color="#0277BD" if is_sel else "transparent",
+                fg_color="transparent",
                 hover_color="#263238",
-                text_color="white" if is_sel else "#E0E0E0",
+                text_color="#E0E0E0",
                 command=lambda k=key, a=addr: self._handle_selector_click(k, a),
             )
             btn.pack(fill="x", pady=1, padx=2)
             self.selector_buttons[key] = {"btn": btn, "addr": addr}
 
+        self._refresh_selector_highlights()
         self.apply_selector_filter()
 
     def _handle_selector_click(self, key, addr):
         self.on_selector_item_clicked(key, addr)
-        for k, info in self.selector_buttons.items():
-            if k == key:
-                info["btn"].configure(fg_color="#0277BD", text_color="white")
-            else:
-                info["btn"].configure(fg_color="transparent", text_color="#E0E0E0")
+        self._refresh_selector_highlights()
 
     def apply_selector_filter(self):
         query = self.selector_filter_var.get().strip().lower()
@@ -362,6 +619,7 @@ class BaseBreakpointWidget(BaseWidget):
         formatted = self.format_raw_value(info["raw"], info["fmt_var"].get())
         info["val_lbl"].configure(text=formatted)
 
+    # --- BREAKPOINT ARM / HALT / STEP / RESUME LIFECYCLE ---
     def toggle_arm(self):
         if not self.is_armed:
             trig = self.resolve_trigger_command()
@@ -387,12 +645,19 @@ class BaseBreakpointWidget(BaseWidget):
                                 ocd.send("resume")
 
                         self.is_armed = True
-                        self.after(0, lambda: self.arm_btn.configure(text="Disarm", fg_color="#C62828", hover_color="#b71c1c"))
-                        self.after(0, lambda: self.status_lbl.configure(text=f"Armed ({self.bp_desc})", text_color="#FFD740"))
-                        self.after(0, lambda: self.app.log_msg(f"Armed {self.bp_desc} at {self.active_bp_addr}"))
-                        self.after(200, self.poll_for_halt)
+
+                        def _armed_ui():
+                            if not self.winfo_exists():
+                                return
+                            self.arm_btn.configure(text="Disarm", fg_color="#C62828", hover_color="#b71c1c")
+                            self.status_lbl.configure(text=f"Armed ({self.bp_desc})", text_color="#FFD740")
+                            self._set_banner_idle(armed=True)
+                            self.app.log_msg(f"Armed {self.bp_desc} at {self.active_bp_addr}")
+                            self.after(200, self.poll_for_halt)
+
+                        self.after(0, _armed_ui)
                     except Exception as e:
-                        self.after(0, lambda: self.app.log_msg(f"Breakpoint Arm ERROR: {e}"))
+                        self.after(0, lambda err=str(e): self.app.log_msg(f"Breakpoint Arm ERROR: {err}"))
 
             threading.Thread(target=_arm_task, daemon=True).start()
         else:
@@ -423,10 +688,14 @@ class BaseBreakpointWidget(BaseWidget):
                     pass
 
             if self.winfo_exists():
-                self.after(0, lambda: self.arm_btn.configure(text="Arm Breakpoint", fg_color="#00838F", hover_color="#006064"))
-                self.after(0, lambda: self._set_halt_action_buttons(False))
-                self.after(0, lambda: self.status_lbl.configure(text="Status: Disarmed", text_color="gray"))
-                self.after(0, lambda: self.app.log_msg("Breakpoint disarmed."))
+                def _disarmed_ui():
+                    self.arm_btn.configure(text="Arm Breakpoint", fg_color="#00838F", hover_color="#006064")
+                    self._set_halt_action_buttons(False)
+                    self.status_lbl.configure(text="Status: Disarmed", text_color="gray")
+                    self._set_banner_idle(armed=False)
+                    self.app.log_msg("Breakpoint disarmed.")
+
+                self.after(0, _disarmed_ui)
 
         threading.Thread(target=_disarm_task, daemon=True).start()
 
@@ -442,9 +711,7 @@ class BaseBreakpointWidget(BaseWidget):
         def _check_task():
             hit_detected = False
             with self.app.jtag_lock:
-                if getattr(self.app, "session_detached", False) or getattr(self.app, "target_halted_at_bp", False):
-                    pass
-                else:
+                if not getattr(self.app, "session_detached", False) and not getattr(self.app, "target_halted_at_bp", False):
                     try:
                         with OpenOCDSession(timeout=1.5) as ocd:
                             state = ocd.send("[target current] curstate")
@@ -465,16 +732,22 @@ class BaseBreakpointWidget(BaseWidget):
     def on_breakpoint_hit(self):
         if not self.winfo_exists():
             return
+        self._step_seq = 0
         self.app.disable_all_auto_poll()
-        self.status_lbl.configure(text="HALTED! Reading variables...", text_color="#FF5252")
+        self.status_lbl.configure(text="HALTED! Inspecting context...", text_color="#FF5252")
+        self.exec_badge.configure(text=" ● READING HALT CONTEXT... ", fg_color="#C62828", text_color="#FFFFFF")
 
         def _snapshot_task():
-            pc_int = None
+            ctx = None
             results = {}
             with self.app.jtag_lock:
                 try:
                     with OpenOCDSession(timeout=4.0) as ocd:
-                        pc_int = read_riscv_pc(ocd)
+                        ctx = inspect_halted_execution_context(
+                            ocd,
+                            func_symbols=self.app.func_symbols,
+                            addr_to_line=getattr(self.app, "lst_addr_to_line", None),
+                        )
                         results = self._read_all_vars_locked(ocd)
                 except Exception as e:
                     self.after(0, lambda err=str(e): self.app.log_msg(f"Snapshot Read ERROR: {err}"))
@@ -483,9 +756,20 @@ class BaseBreakpointWidget(BaseWidget):
                 if not self.winfo_exists():
                     return
                 self._apply_var_snapshot_ui(results, highlight_changes=True)
+                pc_int = ctx["pc"] if ctx else None
                 loc_str = self._format_pc_loc(pc_int=pc_int)
                 self._set_halt_action_buttons(True)
                 self.status_lbl.configure(text=f"HALTED @ PC={loc_str}", text_color="#FF5252")
+
+                if ctx:
+                    trig_desc = getattr(self, "bp_desc", "Trigger")
+                    self._render_execution_context(
+                        ctx,
+                        badge_text="● STOPPED AT BREAKPOINT",
+                        confirm_text=f"Caught {trig_desc}  |  Snapshotted {len(results)} RAM variables (auto-poll paused)",
+                        is_step=False,
+                    )
+
                 self.app.log_msg(
                     f"Breakpoint hit at PC={loc_str}. Auto-poll disabled; updated {len(results)} variables."
                 )
@@ -496,22 +780,36 @@ class BaseBreakpointWidget(BaseWidget):
         threading.Thread(target=_snapshot_task, daemon=True).start()
 
     def step_target(self, mode: str = "over"):
-        """Executes Step Over or Step Into while halted, then refreshes variables and PC/line."""
+        """Executes Step Over or Step Into with visual confirmation and next-step preview."""
         if not self.is_halted_here or self._stepping or getattr(self.app, "session_detached", False):
             return
 
+        prev_ctx = self._exec_ctx
         self._stepping = True
+        self._cancel_flash_timer()
         self._set_halt_action_buttons(False)
         self.arm_btn.configure(state="disabled")
+
         action_lbl = "Step Over" if mode == "over" else "Step Into"
         self.status_lbl.configure(text=f"{action_lbl}...", text_color="#4DD0E1")
+        self.exec_badge.configure(
+            text=f" ⏳ {action_lbl.upper()}... ",
+            fg_color="#0277BD",
+            text_color="#FFFFFF",
+        )
+        if prev_ctx:
+            self.exec_confirm_lbl.configure(
+                text=f"Stepping from {prev_ctx['pc_hex']}...",
+                text_color="#80DEEA",
+            )
 
-        addr_to_line = getattr(self.app, "lst_addr_to_line", None)
+        addr_to_line = getattr(self.app, "lst_addr_to_line", None) or get_last_lst_meta().get("addr_to_line")
         clear_cmd = getattr(self, "clear_cmd", None)
         set_cmd = getattr(self, "set_cmd", None)
 
         def _step_task():
             step_info = None
+            new_ctx = None
             results = {}
             err_str = None
             with self.app.jtag_lock:
@@ -535,6 +833,11 @@ class BaseBreakpointWidget(BaseWidget):
                                         ocd.send(set_cmd)
                                     except Exception:
                                         pass
+                            new_ctx = inspect_halted_execution_context(
+                                ocd,
+                                func_symbols=self.app.func_symbols,
+                                addr_to_line=addr_to_line,
+                            )
                             results = self._read_all_vars_locked(ocd)
                 except Exception as e:
                     err_str = str(e)
@@ -550,37 +853,115 @@ class BaseBreakpointWidget(BaseWidget):
 
                 if err_str:
                     self.status_lbl.configure(text="HALTED (Step Error)", text_color="#FF5252")
+                    self.exec_badge.configure(text=" ✖ STEP ERROR ", fg_color="#C62828", text_color="#FFFFFF")
+                    self.exec_confirm_lbl.configure(text=err_str, text_color="#FF8A80")
                     self.app.log_msg(f"{action_lbl} ERROR: {err_str}")
                     return
 
                 changed = self._apply_var_snapshot_ui(results, highlight_changes=True)
-                pc_int = step_info.get("pc")
+                pc_int = new_ctx["pc"] if new_ctx else step_info.get("pc")
                 loc_str = self._format_pc_loc(pc_int=pc_int)
                 self.status_lbl.configure(text=f"HALTED @ PC={loc_str}", text_color="#FF5252")
                 self.app.refresh_other_widgets_halted()
 
                 if step_info.get("error"):
+                    if new_ctx:
+                        self._render_execution_context(
+                            new_ctx,
+                            badge_text="⚠ STEP BLOCKED",
+                            confirm_text=step_info["error"],
+                            is_step=True,
+                            warn_step=True,
+                        )
                     self.app.log_msg(f"{action_lbl} Stopped: {step_info['error']}")
                     return
+
+                self._step_seq += 1
+                steps_n = step_info.get("steps", 1)
+                calls_n = step_info.get("calls_skipped", 0)
+                timed_out = step_info.get("note") == "timeout"
+
+                prev_loc = (
+                    self._format_pc_loc(pc_int=prev_ctx["pc"])
+                    if prev_ctx
+                    else "previous PC"
+                )
+                delta_str = ""
+                if prev_ctx and pc_int is not None:
+                    diff = pc_int - prev_ctx["pc"]
+                    if abs(diff) <= 4096:
+                        delta_str = f"{diff:+d}B, "
+
+                calls_str = f", {calls_n} call(s) skipped" if calls_n else ""
+                stats_str = f"[{delta_str}{steps_n} inst(s){calls_str}, {changed} var(s) changed]"
+
+                # Classify step outcome for unambiguous visual confirmation
+                warn_flag = False
+                if timed_out:
+                    badge = f"⚠ STEP #{self._step_seq} TIMEOUT HALT"
+                    confirm_msg = f"Callee did not return in 3.0s — safely halted at {loc_str}"
+                    warn_flag = True
+                elif (
+                    prev_ctx
+                    and new_ctx
+                    and prev_ctx.get("line_key")
+                    and prev_ctx.get("line_key") == new_ctx.get("line_key")
+                ):
+                    badge = f"↻ STEP #{self._step_seq} (SAME C LINE)"
+                    confirm_msg = f"{prev_ctx['pc_hex']} ➔ {new_ctx['pc_hex']} (still on {new_ctx['line_key']})  {stats_str}"
+                    warn_flag = True
+                elif (
+                    mode == "into"
+                    and prev_ctx
+                    and new_ctx
+                    and new_ctx.get("func_base")
+                    and new_ctx.get("func_base") != prev_ctx.get("func_base")
+                ):
+                    badge = f"✔ STEP #{self._step_seq} ENTERED {new_ctx['func_base']}"
+                    confirm_msg = f"{prev_loc} ➔ {loc_str}  {stats_str}"
+                elif (
+                    prev_ctx
+                    and prev_ctx.get("insn_kind") == "return"
+                    and new_ctx
+                ):
+                    badge = f"✔ STEP #{self._step_seq} RETURNED"
+                    confirm_msg = f"{prev_loc} ➔ {loc_str}  {stats_str}"
+                else:
+                    expected_pc = (
+                        prev_ctx.get("next_over_pc" if mode == "over" else "next_into_pc")
+                        if prev_ctx
+                        else None
+                    )
+                    if expected_pc is not None and pc_int is not None and pc_int != expected_pc and calls_n > 0:
+                        badge = f"⚡ STEP #{self._step_seq} HIT TRIGGER IN CALLEE"
+                        confirm_msg = f"Stopped inside callee at {loc_str}  {stats_str}"
+                        warn_flag = True
+                    else:
+                        badge = f"✔ STEP #{self._step_seq} CONFIRMED"
+                        confirm_msg = f"{prev_loc} ➔ {loc_str}  {stats_str}"
+
+                if new_ctx:
+                    self._render_execution_context(
+                        new_ctx,
+                        badge_text=badge,
+                        confirm_text=confirm_msg,
+                        is_step=True,
+                        warn_step=warn_flag,
+                    )
 
                 if not addr_to_line and not self._no_lst_tip_shown:
                     self._no_lst_tip_shown = True
                     self.app.log_msg(
-                        "Tip: No .lst file loaded — stepping 1 instruction (or over jal/jalr calls). "
-                        "Click 'Load .lst' to step whole C source lines."
+                        "Tip: No .lst file loaded — stepping 1 instruction (with live RV32IMC decode). "
+                        "Click 'Load .lst' for C source-line previews and C-line stepping."
                     )
 
-                steps_n = step_info.get("steps", 1)
-                calls_n = step_info.get("calls_skipped", 0)
-                if step_info.get("note") == "timeout":
+                if timed_out:
                     self.app.log_msg(
                         f"{action_lbl} Timeout (3.0s): Callee did not return — halted CPU safely at PC={loc_str}."
                     )
                 else:
-                    extra = f", {calls_n} call(s) skipped" if calls_n else ""
-                    self.app.log_msg(
-                        f"{action_lbl} -> PC={loc_str} [{steps_n} inst(s){extra}, {changed} var(s) changed]"
-                    )
+                    self.app.log_msg(f"{badge}: {confirm_msg}")
 
             self.after(0, _apply_step_ui)
 
@@ -619,12 +1000,14 @@ class BaseBreakpointWidget(BaseWidget):
                         self._set_halt_action_buttons(False)
                         if keep:
                             self.status_lbl.configure(text=f"Armed ({self.bp_desc})", text_color="#FFD740")
+                            self._set_banner_idle(armed=True, note=f"Target resumed — trigger re-armed ({self.bp_desc}).")
                             self.app.log_msg("Target resumed (breakpoint re-armed).")
                             self.after(200, self.poll_for_halt)
                         else:
                             self.is_armed = False
                             self.arm_btn.configure(text="Arm Breakpoint", fg_color="#00838F", hover_color="#006064")
                             self.status_lbl.configure(text="Status: Disarmed", text_color="gray")
+                            self._set_banner_idle(armed=False, note="Target resumed — trigger disarmed.")
                             self.app.log_msg("Target resumed (breakpoint disarmed).")
 
                     self.after(0, _update_ui)
@@ -637,23 +1020,42 @@ class BaseBreakpointWidget(BaseWidget):
         """Freezes/restores breakpoint and step controls across a JTAG Detach -> Resume Session handoff."""
         if not self.winfo_exists():
             return
+        self._cancel_flash_timer()
         if detached:
             self.arm_btn.configure(state="disabled")
-            self._set_halt_action_buttons(False)
+            self.step_over_btn.configure(state="disabled")
+            self.step_into_btn.configure(state="disabled")
+            self.resume_btn.configure(state="disabled")
+            self.configure(border_color="#CE93D8")
+            self.exec_card.configure(border_color="#8E24AA")
+            self.exec_badge.configure(text=" 🔌 JTAG DETACHED ", fg_color="#6A1B9A", text_color="#FFFFFF")
             if self.is_halted_here:
                 loc = self._format_pc_loc(pc_str=pc_str)
                 self.status_lbl.configure(text=f"DETACHED @ PC={loc} (JTAG Free)", text_color="#CE93D8")
+                self.exec_confirm_lbl.configure(
+                    text="CPU frozen in Debug Mode — close external JTAG tool before clicking 'Resume Session'.",
+                    text_color="#E1BEE7",
+                )
             elif self.is_armed:
                 self.status_lbl.configure(text="Paused (JTAG Detached)", text_color="#CE93D8")
+                self.exec_confirm_lbl.configure(text="Trigger paused while JTAG pins are released.", text_color="#E1BEE7")
         else:
             self.arm_btn.configure(state="normal")
             if self.is_halted_here:
                 self._set_halt_action_buttons(True)
                 loc = self._format_pc_loc(pc_str=pc_str)
                 self.status_lbl.configure(text=f"HALTED @ PC={loc} (Verified)", text_color="#FF5252")
+                self.configure(border_color="#FF5252")
+                self.exec_card.configure(border_color="#6A2323")
+                self.exec_badge.configure(text=" ● HALTED (SESSION VERIFIED) ", fg_color="#C62828", text_color="#FFFFFF")
+                self.exec_confirm_lbl.configure(
+                    text=f"Reconnected & verified PC={loc} intact — ready to Step Over / Step Into / Resume.",
+                    text_color="#69F0AE",
+                )
             elif self.is_armed:
                 self._set_halt_action_buttons(False)
                 self.status_lbl.configure(text=f"Armed ({self.bp_desc})", text_color="#FFD740")
+                self._set_banner_idle(armed=True)
                 self.after(200, self.poll_for_halt)
 
     def mark_state_altered(self, detail: str):
@@ -665,8 +1067,10 @@ class BaseBreakpointWidget(BaseWidget):
         self.arm_btn.configure(state="normal", text="Arm Breakpoint", fg_color="#00838F", hover_color="#006064")
         self._set_halt_action_buttons(False)
         self.status_lbl.configure(text=f"Disarmed ({detail})", text_color="#FFB74D")
+        self._set_banner_idle(armed=False, note=f"Disarmed: {detail}")
 
     def destroy(self):
+        self._cancel_flash_timer()
         if self.is_armed:
             self.disarm_breakpoint()
         super().destroy()
@@ -692,6 +1096,9 @@ class BreakOnFuncWidget(BaseBreakpointWidget):
 
     def get_current_target_key(self):
         return self.func_name.get().strip()
+
+    def get_stop_highlight_key(self, ctx: dict) -> str:
+        return (ctx.get("func_base") or "") if ctx else ""
 
     def on_selector_item_clicked(self, key, addr):
         self.func_name.set(key)
@@ -739,6 +1146,9 @@ class BreakOnLineWidget(BaseBreakpointWidget):
 
     def get_current_target_key(self):
         return self.line_spec.get().strip()
+
+    def get_stop_highlight_key(self, ctx: dict) -> str:
+        return (ctx.get("line_key") or "") if ctx else ""
 
     def on_selector_item_clicked(self, key, addr):
         self.line_spec.set(key)

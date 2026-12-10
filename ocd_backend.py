@@ -1,13 +1,13 @@
 # ocd_backend.py
+import bisect
 import os
 import re
 import socket
 import subprocess
-
-# Add `import time` at the top of ocd_backend.py
 import time
 
 _SESSION_DETACHED = False
+_LAST_LST_META = {}
 
 
 def set_session_detached(detached: bool):
@@ -15,8 +15,15 @@ def set_session_detached(detached: bool):
     global _SESSION_DETACHED
     _SESSION_DETACHED = bool(detached)
 
+
+def get_last_lst_meta() -> dict:
+    """Returns the rich metadata dict from the most recently loaded .lst file."""
+    return _LAST_LST_META
+
+
 class OpenOCDSession:
     """Context manager for atomic OpenOCD TCL socket transactions (port 6666)."""
+
     def __init__(self, host="127.0.0.1", port=6666, timeout=2.0, connect_timeout=0.3, ignore_detach=False):
         self.host = host
         self.port = port
@@ -29,13 +36,11 @@ class OpenOCDSession:
         if _SESSION_DETACHED and not self.ignore_detach:
             raise RuntimeError("OpenOCD session is detached. Click 'Resume Session' first.")
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        # Fast timeout for TCP handshake so a stopped OpenOCD fails in 0.3s instead of 2.0s
         self.sock.settimeout(self.connect_timeout)
         self.sock.connect((self.host, self.port))
-        # Restore normal timeout for JTAG commands once connected
         self.sock.settimeout(self.timeout)
         return self
-    
+
     def __exit__(self, exc_type, exc_val, exc_tb):
         if self.sock:
             try:
@@ -94,6 +99,7 @@ def stop_openocd_console(proc):
         proc.terminate()
         proc.wait()
 
+
 def graceful_shutdown_openocd(proc, host="127.0.0.1", port=6666, wait_s=1.5):
     """Waits for OpenOCD to close port 6666 and release USB JTAG drivers after 'shutdown', then closes console."""
     deadline = time.monotonic() + wait_s
@@ -104,7 +110,6 @@ def graceful_shutdown_openocd(proc, host="127.0.0.1", port=6666, wait_s=1.5):
             time.sleep(0.1)
         except OSError:
             break
-    # Brief USB handle settle time before terminating the -NoExit PowerShell wrapper
     time.sleep(0.2)
     stop_openocd_console(proc)
 
@@ -131,6 +136,7 @@ def wait_for_openocd_ready(proc=None, timeout=8.0):
 
     return False, last_err
 
+
 def parse_map_file(filepath: str):
     """
     Parses a GNU ld .map file and returns:
@@ -147,7 +153,7 @@ def parse_map_file(filepath: str):
 
     ignored_prefixes = (
         "__", "_start", "_end", "_edata", "_fbss", "_sdata", "_etext",
-        "_heap", "_stack", "_impure", "_global_impure", "_ctype_"
+        "_heap", "_stack", "_impure", "_global_impure", "_ctype_",
     )
     ignored_subsections = {"unlikely", "exit", "startup", "hot", "stub"}
 
@@ -168,7 +174,6 @@ def parse_map_file(filepath: str):
             if not stripped:
                 continue
 
-            # 1. Top-level output section (column 0)
             if not line[0].isspace():
                 m_top = re.match(r"^(\.[a-zA-Z0-9_.*]+|COMMON)\b", stripped)
                 if m_top:
@@ -177,7 +182,6 @@ def parse_map_file(filepath: str):
                     pending_sub_sym = None
                     pending_sub_kind = None
 
-            # 2. Input subsection (e.g. " .text.my_func" or " .bss.myarray")
             m_sub = re.match(
                 r"^\s+(\.[a-zA-Z0-9_.$*]+|COMMON)(?:\s+(0x[0-9a-fA-F]+)\s+(0x[0-9a-fA-F]+))?",
                 line,
@@ -211,7 +215,6 @@ def parse_map_file(filepath: str):
                     pending_sub_kind = kind
                 continue
 
-            # 3. Wrapped subsection continuation line
             if pending_sub_sym:
                 m_wrap = re.match(r"^\s+(0x[0-9a-fA-F]+)\s+(0x[0-9a-fA-F]+)\s+\S+", line)
                 if m_wrap:
@@ -230,7 +233,6 @@ def parse_map_file(filepath: str):
                 pending_sub_sym = None
                 pending_sub_kind = None
 
-            # 4. Standard Global Symbol Line
             m_sym = re.match(r"^\s+(0x[0-9a-fA-F]+)\s+([a-zA-Z_]\w*)$", line)
             if m_sym:
                 addr_str, sym_name = m_sym.group(1), m_sym.group(2)
@@ -256,29 +258,47 @@ def parse_map_file(filepath: str):
     return symbol_table, var_symbols, func_symbols
 
 
-def parse_lst_file_with_addrs(filepath: str):
+def parse_lst_file_detailed(filepath: str):
     """
-    Parses a GNU objdump -S disassembly .lst file and returns:
-      (lst_table, addr_to_line)
-    where:
-      lst_table:    {"filename.c:line": "0x80001234"} (first instruction of each source line)
-      addr_to_line: {0x80001234: "filename.c:line"}  (every instruction address mapped to its source line)
+    Parses a GNU objdump -S disassembly .lst file and extracts:
+      - lst_table:    {"file.c:line": "0x80001234"}
+      - addr_to_line: {0x80001234: "file.c:line"}
+      - lst_meta:     rich lookup tables (assembly text, C source snippets, function names, sorted addrs)
     """
+    global _LAST_LST_META
+
     lst_table = {}
     addr_to_line = {}
+    addr_to_asm = {}
+    addr_to_func = {}
+    func_entries = {}
+    line_to_src = {}
+    inst_addrs = set()
+
     current_line_key = None
+    current_func = None
+    pending_src_lines = []
 
     with open(filepath, "r", errors="ignore") as f:
-        for line in f:
+        for raw_line in f:
+            line = raw_line.rstrip("\r\n")
             stripped = line.strip()
             if not stripped:
                 continue
 
-            # Reset line association on section boundaries or new function labels
-            if stripped.startswith("Disassembly of section") or re.match(
-                r"^[0-9a-fA-F]{4,16}\s+<[^>]+>:$", stripped
-            ):
+            if stripped.startswith("Disassembly of section"):
                 current_line_key = None
+                current_func = None
+                pending_src_lines.clear()
+                continue
+
+            m_fn = re.match(r"^([0-9a-fA-F]{4,16})\s+<([^>]+)>:$", stripped)
+            if m_fn:
+                fn_addr = int(m_fn.group(1), 16)
+                current_func = m_fn.group(2)
+                func_entries[current_func] = fn_addr
+                current_line_key = None
+                pending_src_lines.clear()
                 continue
 
             m_src = re.match(r"^(.+?\.[cChHsS](?:pp)?):(\d+)\b", stripped)
@@ -286,25 +306,61 @@ def parse_lst_file_with_addrs(filepath: str):
                 base_file = os.path.basename(m_src.group(1).replace("\\", "/"))
                 line_num = m_src.group(2)
                 current_line_key = f"{base_file}:{line_num}"
+                pending_src_lines.clear()
                 continue
 
-            if current_line_key:
-                m_inst = re.match(
-                    r"^\s*([0-9a-fA-F]{4,16}):\s+[0-9a-fA-F]{4,8}(?:\s+|$)",
-                    line,
-                )
-                if m_inst:
-                    addr_int = int(m_inst.group(1), 16)
+            m_inst = re.match(
+                r"^\s*([0-9a-fA-F]{4,16}):\s+([0-9a-fA-F]{4,8})(?:\s+(.*))?$",
+                line,
+            )
+            if m_inst:
+                addr_int = int(m_inst.group(1), 16)
+                inst_addrs.add(addr_int)
+
+                asm_raw = (m_inst.group(3) or "").strip()
+                if asm_raw:
+                    # Strip trailing objdump inline hex comments if overly verbose, normalize whitespace
+                    asm_clean = re.sub(r"\s+", " ", asm_raw)
+                    addr_to_asm[addr_int] = asm_clean
+
+                if current_func:
+                    addr_to_func[addr_int] = current_func
+
+                if current_line_key:
                     if current_line_key not in lst_table:
                         lst_table[current_line_key] = f"0x{addr_int:08X}"
                     addr_to_line[addr_int] = current_line_key
+                    if pending_src_lines and current_line_key not in line_to_src:
+                        meaningful = [s for s in pending_src_lines if s not in ("{", "}")]
+                        chosen = meaningful[-1] if meaningful else pending_src_lines[-1]
+                        line_to_src[current_line_key] = re.sub(r"\s+", " ", chosen)
+                continue
 
+            if current_line_key and stripped != "..." and not stripped.startswith("file format "):
+                pending_src_lines.append(stripped)
+
+    sorted_addrs = sorted(inst_addrs)
+    lst_meta = {
+        "addr_to_line": addr_to_line,
+        "addr_to_asm": addr_to_asm,
+        "addr_to_func": addr_to_func,
+        "func_entries": func_entries,
+        "line_to_src": line_to_src,
+        "sorted_addrs": sorted_addrs,
+    }
+    _LAST_LST_META = lst_meta
+    return lst_table, addr_to_line, lst_meta
+
+
+def parse_lst_file_with_addrs(filepath: str):
+    """Returns (lst_table, addr_to_line) and caches detailed .lst metadata for execution previews."""
+    lst_table, addr_to_line, _ = parse_lst_file_detailed(filepath)
     return lst_table, addr_to_line
 
 
 def parse_lst_file(filepath: str):
     """Backwards-compatible wrapper returning lst_table: {'filename.c:line': '0x80001234'}."""
-    lst_table, _ = parse_lst_file_with_addrs(filepath)
+    lst_table, _, _ = parse_lst_file_detailed(filepath)
     return lst_table
 
 
@@ -317,8 +373,6 @@ def _lookup_base_symbol_or_hex(name: str, symbol_table: dict, var_symbols: dict,
     if func_symbols and name in func_symbols:
         return func_symbols[name]
 
-    # Accept 0x-prefixed hex, digit-leading hex, or full 8+ digit hex addresses
-    # (prevents short variable names like 'adc0' from being misread as 0x0000ADC0 when .map isn't loaded)
     if re.fullmatch(r"0[xX][0-9a-fA-F]+|\d[0-9a-fA-F]*|[0-9a-fA-F]{8,}", name):
         return f"0x{int(name, 16):08X}"
     return None
@@ -332,23 +386,15 @@ def resolve_array_or_symbol(
     elem_bytes: int = 4,
     lst_table: dict = None,
 ):
-    """
-    Resolves:
-      - Plain symbol or hex address: 'status_flags', '0x60000000'
-      - 1D array element: 'myarray[3]', 'myarray [3]', 'myarray[0x03]', '0x60000000[3]'
-    Returns:
-      (resolved_addr_hex_or_None, tip_or_error_msg_or_None)
-    """
+    """Resolves plain symbols, hex addresses, or 1D array expressions like 'myarray[3]'."""
     raw = (expr or "").strip()
     if not raw:
         return None, "Wait: Enter a variable name, array element (e.g. myarray[3]), or 0x hex address."
 
-    # 1. Direct scalar symbol or plain hex address
     direct = _lookup_base_symbol_or_hex(raw, symbol_table, var_symbols, func_symbols)
     if direct:
         return direct, None
 
-    # 2. Tip if user types struct field or pointer dereference syntax
     if "." in raw or "->" in raw or raw.startswith("*"):
         if not symbol_table and not lst_table:
             return None, (
@@ -360,7 +406,6 @@ def resolve_array_or_symbol(
             "(.map and .lst don't store struct member offsets). Right now 1D arrays like myarray[3] are supported."
         )
 
-    # 3. 1D array indexing: 'myarray[3]' or 'myarray [3]'
     if "[" in raw or "]" in raw:
         if raw.count("[") > 1 or raw.count("]") > 1:
             return None, (
@@ -405,10 +450,14 @@ def resolve_array_or_symbol(
         addr_int = int(base_addr, 16) + idx * max(1, int(elem_bytes))
         return f"0x{addr_int:08X}", None
 
-    # 4. Unresolved plain symbol
     if not symbol_table:
         return None, f"Tip: Cannot resolve '{raw}' — click 'Load .map' first (or enter a 0x hex address)."
     return None, f"Wait: '{raw}' is not a valid .map symbol or hex address!"
+
+
+# =========================================================================
+# RISC-V INSTRUCTION DECODING, EXECUTION CONTEXT PREVIEW & STEP ENGINE
+# =========================================================================
 
 def read_riscv_pc(ocd) -> int:
     """Reads 'reg pc' from an active OpenOCDSession and returns the integer address."""
@@ -419,12 +468,150 @@ def read_riscv_pc(ocd) -> int:
     return int(m.group(1), 16)
 
 
+def read_riscv_reg(ocd, reg_name: str):
+    """Reads an arbitrary RISC-V register (e.g. 'ra', 'sp') and returns int or None."""
+    try:
+        out = ocd.send(f"reg {reg_name}")
+        m = re.search(r"0x([0-9a-fA-F]+)", out or "")
+        if m:
+            return int(m.group(1), 16)
+    except Exception:
+        pass
+    return None
+
+
+def decode_riscv_insn_details(insn: int, insn_len: int, pc_int: int) -> dict:
+    """
+    Decodes an RV32IMC 16-bit or 32-bit instruction word into control-flow metadata:
+      {'kind': 'call'|'return'|'branch'|'jump'|'other', 'mnemonic': str, 'target_pc': int|None}
+    """
+    if insn is None:
+        return {"kind": "other", "mnemonic": "unknown", "target_pc": None}
+
+    if insn_len == 2:
+        hw0 = insn & 0xFFFF
+        op = hw0 & 0x3
+        funct3 = (hw0 >> 13) & 0x7
+
+        # Quadrant 01: C.JAL (001 on RV32), C.J (101), C.BEQZ (110), C.BNEZ (111)
+        if op == 0x1 and funct3 in (0x1, 0x5):
+            cj_imm = (
+                (((hw0 >> 12) & 0x1) << 11)
+                | (((hw0 >> 8) & 0x1) << 10)
+                | (((hw0 >> 9) & 0x3) << 8)
+                | (((hw0 >> 6) & 0x1) << 7)
+                | (((hw0 >> 7) & 0x1) << 6)
+                | (((hw0 >> 2) & 0x1) << 5)
+                | (((hw0 >> 11) & 0x1) << 4)
+                | (((hw0 >> 3) & 0x7) << 1)
+            )
+            if (hw0 >> 12) & 0x1:
+                cj_imm -= 1 << 12
+            target = (pc_int + cj_imm) & 0xFFFFFFFF
+            if funct3 == 0x1 and pc_int <= 0xFFFFFFFF:
+                return {"kind": "call", "mnemonic": f"c.jal 0x{target:08X}", "target_pc": target}
+            if funct3 == 0x5:
+                return {"kind": "jump", "mnemonic": f"c.j 0x{target:08X}", "target_pc": target}
+
+        if op == 0x1 and funct3 in (0x6, 0x7):
+            cb_imm = (
+                (((hw0 >> 12) & 0x1) << 8)
+                | (((hw0 >> 5) & 0x3) << 6)
+                | (((hw0 >> 2) & 0x1) << 5)
+                | (((hw0 >> 10) & 0x3) << 3)
+                | (((hw0 >> 3) & 0x3) << 1)
+            )
+            if (hw0 >> 12) & 0x1:
+                cb_imm -= 1 << 9
+            target = (pc_int + cb_imm) & 0xFFFFFFFF
+            rs1_p = 8 + ((hw0 >> 7) & 0x7)
+            b_mn = "c.beqz" if funct3 == 0x6 else "c.bnez"
+            return {"kind": "branch", "mnemonic": f"{b_mn} x{rs1_p}, 0x{target:08X}", "target_pc": target}
+
+        # Quadrant 10: C.JR / C.JALR
+        if (hw0 & 0xF07F) == 0x9002:
+            rs1 = (hw0 >> 7) & 0x1F
+            if rs1 != 0:
+                return {"kind": "call", "mnemonic": f"c.jalr x{rs1}", "target_pc": None}
+            return {"kind": "other", "mnemonic": "c.ebreak", "target_pc": None}
+
+        if (hw0 & 0xF07F) == 0x8002:
+            rs1 = (hw0 >> 7) & 0x1F
+            if rs1 in (1, 5):
+                return {"kind": "return", "mnemonic": "ret (c.jr ra)", "target_pc": None}
+            if rs1 != 0:
+                return {"kind": "jump", "mnemonic": f"c.jr x{rs1}", "target_pc": None}
+
+        return {"kind": "other", "mnemonic": f"c.inst 0x{hw0:04X}", "target_pc": None}
+
+    # 32-bit RV32I instruction
+    opcode = insn & 0x7F
+    rd = (insn >> 7) & 0x1F
+    funct3 = (insn >> 12) & 0x7
+    rs1 = (insn >> 15) & 0x1F
+    rs2 = (insn >> 20) & 0x1F
+
+    if opcode == 0x6F:  # JAL
+        imm20 = (insn >> 31) & 0x1
+        imm10_1 = (insn >> 21) & 0x3FF
+        imm11 = (insn >> 20) & 0x1
+        imm19_12 = (insn >> 12) & 0xFF
+        j_imm = (imm20 << 20) | (imm19_12 << 12) | (imm11 << 11) | (imm10_1 << 1)
+        if imm20:
+            j_imm -= 1 << 21
+        target = (pc_int + j_imm) & 0xFFFFFFFF
+        if rd in (1, 5):
+            return {"kind": "call", "mnemonic": f"jal ra, 0x{target:08X}", "target_pc": target}
+        if rd == 0:
+            return {"kind": "jump", "mnemonic": f"j 0x{target:08X}", "target_pc": target}
+        return {"kind": "jump", "mnemonic": f"jal x{rd}, 0x{target:08X}", "target_pc": target}
+
+    if opcode == 0x67 and funct3 == 0:  # JALR
+        i_imm = (insn >> 20) & 0xFFF
+        if i_imm & 0x800:
+            i_imm -= 1 << 12
+        if rd in (1, 5):
+            return {"kind": "call", "mnemonic": f"jalr ra, {i_imm}(x{rs1})", "target_pc": None}
+        if rd == 0 and rs1 in (1, 5) and i_imm == 0:
+            return {"kind": "return", "mnemonic": "ret", "target_pc": None}
+        if rd == 0 and rs1 in (1, 5):
+            return {"kind": "return", "mnemonic": f"jr {i_imm}(ra)", "target_pc": None}
+        return {"kind": "jump", "mnemonic": f"jalr x{rd}, {i_imm}(x{rs1})", "target_pc": None}
+
+    if opcode == 0x63:  # Conditional BRANCH
+        imm12 = (insn >> 31) & 0x1
+        imm10_5 = (insn >> 25) & 0x3F
+        imm4_1 = (insn >> 8) & 0xF
+        imm11 = (insn >> 7) & 0x1
+        b_imm = (imm12 << 12) | (imm11 << 11) | (imm10_5 << 5) | (imm4_1 << 1)
+        if imm12:
+            b_imm -= 1 << 13
+        target = (pc_int + b_imm) & 0xFFFFFFFF
+        b_names = {0: "beq", 1: "bne", 4: "blt", 5: "bge", 6: "bltu", 7: "bgeu"}
+        b_mn = b_names.get(funct3, "branch")
+        return {"kind": "branch", "mnemonic": f"{b_mn} x{rs1}, x{rs2}, 0x{target:08X}", "target_pc": target}
+
+    if insn in (0x30200073, 0x10200073, 0x00200073):
+        ret_mn = {0x30200073: "mret", 0x10200073: "sret", 0x00200073: "uret"}[insn]
+        return {"kind": "return", "mnemonic": ret_mn, "target_pc": None}
+
+    op_names = {
+        0x03: {0: "lb", 1: "lh", 2: "lw", 4: "lbu", 5: "lhu"}.get(funct3, "load"),
+        0x23: {0: "sb", 1: "sh", 2: "sw"}.get(funct3, "store"),
+        0x13: "addi" if funct3 == 0 else "alu-imm",
+        0x33: "alu-reg",
+        0x37: "lui",
+        0x17: "auipc",
+        0x73: "csr/sys",
+    }
+    mn = op_names.get(opcode, f"inst 0x{insn:08X}")
+    return {"kind": "other", "mnemonic": mn, "target_pc": None}
+
+
 def fetch_riscv_insn_at_pc(ocd, pc_int: int):
     """
-    Fetches the 16-bit or 32-bit RISC-V instruction at 2-byte-aligned pc_int via 'mdh'
-    (safe on RV32IMC cores without unaligned 32-bit load hardware).
-    Returns:
-      (insn_word, insn_len_bytes, kind)  where kind in ('call', 'return', 'other')
+    Fetches the 16-bit or 32-bit RISC-V instruction at 2-byte-aligned pc_int via 'mdh'.
+    Returns (insn_word, insn_len_bytes, kind).
     """
     resp = ocd.send(f"mdh 0x{pc_int:08X} 2")
     halfwords = []
@@ -439,21 +626,10 @@ def fetch_riscv_insn_at_pc(ocd, pc_int: int):
         return None, 4, "other"
 
     hw0 = halfwords[0] & 0xFFFF
-
-    # 16-bit Compressed Instruction (RV32C)
     if (hw0 & 0x3) != 0x3:
-        # C.JAL (RV32C: funct3=001, op=01 -> links PC+2 into ra)
-        if pc_int <= 0xFFFFFFFF and (hw0 & 0xE003) == 0x2001:
-            return hw0, 2, "call"
-        # C.JALR rs1 (funct4=1001, rs1!=0, rs2=0, op=10; excludes C.EBREAK where rs1=0)
-        if (hw0 & 0xF07F) == 0x9002 and ((hw0 >> 7) & 0x1F) != 0:
-            return hw0, 2, "call"
-        # C.JR ra / t0 (funct4=1000, rs1 in (1,5), rs2=0, op=10)
-        if (hw0 & 0xF07F) == 0x8002 and ((hw0 >> 7) & 0x1F) in (1, 5):
-            return hw0, 2, "return"
-        return hw0, 2, "other"
+        dec = decode_riscv_insn_details(hw0, 2, pc_int)
+        return hw0, 2, dec["kind"]
 
-    # 32-bit Standard Instruction (RV32I)
     if len(halfwords) < 2:
         resp2 = ocd.send(f"mdh 0x{(pc_int + 2):08X} 1")
         m2 = re.search(r":\s*([0-9a-fA-F]{1,4})", resp2 or "")
@@ -462,25 +638,277 @@ def fetch_riscv_insn_at_pc(ocd, pc_int: int):
         hw1 = halfwords[1] & 0xFFFF
 
     insn = hw0 | (hw1 << 16)
-    opcode = insn & 0x7F
-    rd = (insn >> 7) & 0x1F
-    funct3 = (insn >> 12) & 0x7
-    rs1 = (insn >> 15) & 0x1F
+    dec = decode_riscv_insn_details(insn, 4, pc_int)
+    return insn, 4, dec["kind"]
 
-    # JAL rd, offset -> subroutine call when linking into ra (x1) or t0 (x5)
-    if opcode == 0x6F and rd in (1, 5):
-        return insn, 4, "call"
-    # JALR rd, rs1, offset
-    if opcode == 0x67 and funct3 == 0:
-        if rd in (1, 5):
-            return insn, 4, "call"
-        if rd == 0 and rs1 in (1, 5):
-            return insn, 4, "return"
-    # MRET / SRET / URET
-    if insn in (0x30200073, 0x10200073, 0x00200073):
-        return insn, 4, "return"
 
-    return insn, 4, "other"
+def resolve_enclosing_function(pc_int: int, func_symbols: dict = None, lst_meta: dict = None):
+    """
+    Finds (func_name, byte_offset) containing pc_int using .lst function labels and .map func_symbols.
+    """
+    if pc_int is None:
+        return None, 0
+
+    entries = {}
+    if func_symbols:
+        for fn, hex_a in func_symbols.items():
+            try:
+                entries[int(hex_a, 16)] = fn
+            except ValueError:
+                pass
+    if lst_meta and lst_meta.get("func_entries"):
+        for fn, int_a in lst_meta["func_entries"].items():
+            entries[int_a] = fn
+
+    if lst_meta and lst_meta.get("addr_to_func") and pc_int in lst_meta["addr_to_func"]:
+        fn = lst_meta["addr_to_func"][pc_int]
+        base = lst_meta.get("func_entries", {}).get(fn)
+        if base is None and func_symbols and fn in func_symbols:
+            try:
+                base = int(func_symbols[fn], 16)
+            except ValueError:
+                base = pc_int
+        offset = max(0, pc_int - base) if base is not None else 0
+        return fn, offset
+
+    if not entries:
+        return None, 0
+
+    sorted_starts = sorted(entries.keys())
+    idx = bisect.bisect_right(sorted_starts, pc_int) - 1
+    if idx >= 0:
+        base_addr = sorted_starts[idx]
+        offset = pc_int - base_addr
+        if 0 <= offset <= 0x10000:
+            return entries[base_addr], offset
+    return None, 0
+
+
+def _classify_lst_asm_line(asm_text: str):
+    """Fast pure-Python control-flow classifier for upcoming objdump RISC-V assembly lines."""
+    if not asm_text:
+        return "other", None
+    clean = asm_text.split("#", 1)[0].strip()
+    parts = clean.split(None, 1)
+    mn = parts[0].lower() if parts else ""
+    ops = parts[1].strip() if len(parts) > 1 else ""
+
+    def _extract_target_addr(operands: str):
+        m_sym = re.search(r"\b([0-9a-fA-F]{4,16})\s*<([^>]+)>", operands)
+        if m_sym:
+            return int(m_sym.group(1), 16)
+        m_hex = re.search(r"\b0x([0-9a-fA-F]+)\b", operands)
+        if m_hex:
+            return int(m_hex.group(1), 16)
+        toks = [t.strip() for t in operands.split(",")]
+        if toks and re.fullmatch(r"[0-9a-fA-F]{4,16}", toks[-1]):
+            return int(toks[-1], 16)
+        return None
+
+    if mn in ("ret", "mret", "sret", "uret") or (mn in ("jr", "c.jr") and ops in ("ra", "x1", "t0", "x5")):
+        return "return", None
+    if mn in ("call", "c.jal", "c.jalr", "jal", "jalr"):
+        if mn == "jal" and ops.startswith(("zero,", "x0,")):
+            return "jump", _extract_target_addr(ops)
+        if mn == "jalr" and ops.startswith(("zero,", "x0,")):
+            return "jump", None
+        return "call", _extract_target_addr(ops)
+    if mn in ("beq", "bne", "blt", "bge", "bltu", "bgeu", "ble", "bgt", "bleu", "bgtu", "beqz", "bnez", "blez", "bgez", "bltz", "bgtz", "c.beqz", "c.bnez"):
+        return "branch", _extract_target_addr(ops)
+    if mn in ("j", "c.j", "jr", "c.jr", "tail"):
+        return "jump", _extract_target_addr(ops)
+    return "other", None
+
+
+def inspect_halted_execution_context(
+    ocd,
+    func_symbols: dict = None,
+    addr_to_line: dict = None,
+    lst_meta: dict = None,
+) -> dict:
+    """
+    Captures complete halted execution context (PC, function+offset, C line/snippet, assembly)
+    and computes a static/live preview of the NEXT step (Step Over & Step Into).
+    """
+    if lst_meta is None:
+        lst_meta = _LAST_LST_META or {}
+    if not addr_to_line and lst_meta.get("addr_to_line"):
+        addr_to_line = lst_meta["addr_to_line"]
+
+    pc_int = read_riscv_pc(ocd)
+    ra_int = read_riscv_reg(ocd, "ra")
+    insn_word, insn_len, _ = fetch_riscv_insn_at_pc(ocd, pc_int)
+    dec = decode_riscv_insn_details(insn_word, insn_len, pc_int)
+    kind = dec["kind"]
+
+    func_base, func_offset = resolve_enclosing_function(pc_int, func_symbols, lst_meta)
+    if func_base:
+        func_label = f"{func_base}+0x{func_offset:X}" if func_offset > 0 else func_base
+    else:
+        func_label = ""
+
+    line_to_src = lst_meta.get("line_to_src", {})
+    addr_to_asm = lst_meta.get("addr_to_asm", {})
+    sorted_addrs = lst_meta.get("sorted_addrs", [])
+
+    line_key = addr_to_line.get(pc_int) if addr_to_line else None
+    src_text = line_to_src.get(line_key) if line_key else None
+    asm_text = addr_to_asm.get(pc_int) or dec["mnemonic"]
+
+    def _short(txt: str, limit: int = 38) -> str:
+        if not txt:
+            return ""
+        return (txt[: limit - 3] + "...") if len(txt) > limit else txt
+
+    def _describe_target(addr: int, prefer_func: bool = False) -> str:
+        if addr is None:
+            return "indirect target"
+        fn_b, fn_off = resolve_enclosing_function(addr, func_symbols, lst_meta)
+        lk = addr_to_line.get(addr) if addr_to_line else None
+        st = _short(line_to_src.get(lk, ""), 30) if lk else ""
+        if prefer_func and fn_b and fn_off == 0:
+            return f"{fn_b} (0x{addr:08X}{f', {lk}' if lk else ''})"
+        if lk:
+            code_part = f": {st}" if st else ""
+            return f"0x{addr:08X} ({lk}{code_part})"
+        if fn_b:
+            fn_tag = fn_b if fn_off == 0 else f"{fn_b}+0x{fn_off:X}"
+            return f"0x{addr:08X} ({fn_tag})"
+        return f"0x{addr:08X}"
+
+    next_over_pc = None
+    next_into_pc = None
+
+    # 1. Instruction-level preview (no .lst line mapped at current PC)
+    if not line_key or not sorted_addrs:
+        if kind == "call":
+            ret_pc = (pc_int + insn_len) & 0xFFFFFFFF
+            callee_pc = dec["target_pc"]
+            next_over_pc = ret_pc
+            next_into_pc = callee_pc
+            callee_desc = _describe_target(callee_pc, prefer_func=True) if callee_pc else "indirect call (jalr)"
+            preview = f"Step Over -> {_describe_target(ret_pc)}  |  Step Into -> {callee_desc}"
+        elif kind == "return":
+            next_over_pc = ra_int
+            next_into_pc = ra_int
+            preview = f"Return -> {_describe_target(ra_int)} [via RA]" if ra_int else "Return -> caller [via RA]"
+        elif kind == "branch":
+            ft_pc = (pc_int + insn_len) & 0xFFFFFFFF
+            bt_pc = dec["target_pc"]
+            preview = f"Branch -> fall-through {_describe_target(ft_pc)} or jump {_describe_target(bt_pc)}"
+        elif kind == "jump":
+            jt_pc = dec["target_pc"]
+            next_over_pc = jt_pc
+            next_into_pc = jt_pc
+            preview = f"Jump -> {_describe_target(jt_pc)}" if jt_pc else "Indirect Jump -> register target"
+        else:
+            ft_pc = (pc_int + insn_len) & 0xFFFFFFFF
+            next_over_pc = ft_pc
+            next_into_pc = ft_pc
+            preview = f"Next Inst -> {_describe_target(ft_pc)} [+{insn_len}B]"
+    else:
+        # 2. Source-line-aware preview using .lst instruction sequence
+        if kind == "return":
+            next_over_pc = ra_int
+            next_into_pc = ra_int
+            preview = f"Return -> {_describe_target(ra_int)} [via RA]" if ra_int else "Return -> caller [via RA]"
+        else:
+            pos = bisect.bisect_left(sorted_addrs, pc_int)
+            first_call_pc = None
+            first_call_indirect = False
+            branch_info = None
+            epilogue_return = False
+            jump_out_pc = None
+            landed_next_pc = None
+            insts_on_line = 0
+
+            idx = pos
+            while idx < len(sorted_addrs) and insts_on_line < 24:
+                a = sorted_addrs[idx]
+                if idx > pos and addr_to_line.get(a) != line_key:
+                    landed_next_pc = a
+                    break
+
+                insts_on_line += 1
+                if a == pc_int:
+                    a_kind, a_tgt = kind, dec["target_pc"]
+                else:
+                    a_kind, a_tgt = _classify_lst_asm_line(addr_to_asm.get(a, ""))
+
+                if a_kind == "call" and first_call_pc is None and not first_call_indirect:
+                    if a_tgt is not None:
+                        first_call_pc = a_tgt
+                    else:
+                        first_call_indirect = True
+                elif a_kind == "branch":
+                    ft_a = sorted_addrs[idx + 1] if (idx + 1) < len(sorted_addrs) else (a + 4)
+                    branch_info = (ft_a, a_tgt)
+                    break
+                elif a_kind == "return":
+                    epilogue_return = True
+                    break
+                elif a_kind == "jump":
+                    if a_tgt is not None and addr_to_line.get(a_tgt) != line_key:
+                        jump_out_pc = a_tgt
+                    break
+                idx += 1
+
+            has_call = (first_call_pc is not None) or first_call_indirect
+            callee_desc = (
+                _describe_target(first_call_pc, prefer_func=True)
+                if first_call_pc is not None
+                else "indirect call (jalr)"
+            )
+
+            if branch_info is not None:
+                ft_a, bt_a = branch_info
+                next_over_pc = None
+                next_into_pc = first_call_pc if first_call_pc is not None else None
+                call_prefix = f"Calls {callee_desc}, then " if has_call else ""
+                preview = (
+                    f"{call_prefix}Branch -> {_describe_target(ft_a)} or {_describe_target(bt_a)}"
+                )
+            elif epilogue_return:
+                next_over_pc = None
+                next_into_pc = first_call_pc
+                preview = "Function Epilogue -> restores stack frame & returns to caller"
+            elif jump_out_pc is not None:
+                next_over_pc = jump_out_pc
+                next_into_pc = first_call_pc if has_call else jump_out_pc
+                if has_call:
+                    preview = f"Step Over -> {_describe_target(jump_out_pc)}  |  Step Into -> {callee_desc}"
+                else:
+                    preview = f"Loop / Jump -> {_describe_target(jump_out_pc)}"
+            elif landed_next_pc is not None:
+                next_over_pc = landed_next_pc
+                next_into_pc = first_call_pc if has_call else landed_next_pc
+                if has_call:
+                    preview = f"Step Over -> {_describe_target(landed_next_pc)}  |  Step Into -> {callee_desc}"
+                else:
+                    cnt_note = f" [{insts_on_line} insts]" if insts_on_line > 1 else ""
+                    preview = f"Next Line -> {_describe_target(landed_next_pc)}{cnt_note}"
+            else:
+                ft_pc = (pc_int + insn_len) & 0xFFFFFFFF
+                next_over_pc = None
+                next_into_pc = first_call_pc if has_call else ft_pc
+                preview = f"Advances within {line_key} -> 0x{ft_pc:08X}"
+
+    return {
+        "pc": pc_int,
+        "pc_hex": f"0x{pc_int:08X}",
+        "ra": ra_int,
+        "func_base": func_base,
+        "func_offset": func_offset,
+        "func_label": func_label,
+        "line_key": line_key,
+        "src_text": src_text,
+        "asm_text": asm_text,
+        "insn_kind": kind,
+        "insn_len": insn_len,
+        "next_over_pc": next_over_pc,
+        "next_into_pc": next_into_pc,
+        "next_preview_text": preview,
+    }
 
 
 def get_active_ocd_bp_addrs(ocd) -> set:
@@ -509,11 +937,7 @@ def _single_step_past_pc(ocd, cur_pc: int, active_bp_addrs: set):
 
 
 def _run_call_to_return_bp(ocd, cur_pc: int, ret_addr: int, active_bp_addrs: set, timeout_s: float = 3.0):
-    """
-    Runs a call instruction at full speed until ret_addr using a temporary hardware breakpoint.
-    If the callee does not return within timeout_s, halts the CPU safely and cleans up the trigger.
-    Returns (new_pc_int_or_None, note_or_error).
-    """
+    """Runs a call instruction at full speed until ret_addr using a temporary hardware breakpoint."""
     had_bp_at_cur = cur_pc in active_bp_addrs
     cur_hex = f"0x{cur_pc:08X}"
     ret_hex = f"0x{ret_addr:08X}"
@@ -564,19 +988,15 @@ def perform_riscv_step(
     max_line_steps: int = 24,
     call_timeout_s: float = 3.0,
 ) -> dict:
-    """
-    Executes 'Step Over' (mode='over') or 'Step Into' (mode='into') on a halted RISC-V target:
-      - If addr_to_line maps the current PC to a C source line (.lst loaded), steps until
-        execution reaches a different C source line (stepping over calls when mode='over',
-        or stopping at the entry of called functions when mode='into').
-      - Otherwise steps one machine instruction (or over a single call when mode='over').
-    """
+    """Executes 'Step Over' (mode='over') or 'Step Into' (mode='into') on a halted RISC-V target."""
+    if not addr_to_line and _LAST_LST_META.get("addr_to_line"):
+        addr_to_line = _LAST_LST_META["addr_to_line"]
+
     start_pc = read_riscv_pc(ocd)
     has_lst = bool(addr_to_line)
     start_line = addr_to_line.get(start_pc) if has_lst else None
     active_bp_addrs = get_active_ocd_bp_addrs(ocd)
 
-    # 1. Instruction-level step (no .lst loaded or current PC has no source line mapping)
     if start_line is None:
         if mode == "over":
             _, insn_len, kind = fetch_riscv_insn_at_pc(ocd, start_pc)
@@ -605,7 +1025,6 @@ def perform_riscv_step(
             "note": None,
         }
 
-    # 2. C source-line step (.lst maps start_pc -> 'file.c:line')
     cur_pc = start_pc
     visited_pcs = {cur_pc}
     steps_taken = 0
@@ -652,7 +1071,6 @@ def perform_riscv_step(
         cur_line = addr_to_line.get(cur_pc)
         if cur_line != start_line:
             break
-        # Stop immediately if a single-line C loop (e.g. 'while (busy);') branches back onto itself
         if cur_pc in visited_pcs:
             break
         visited_pcs.add(cur_pc)
