@@ -40,6 +40,7 @@ from widgets_telemetry import (
     AliveLightWidget,
 )
 from widgets_breakpoints import (
+    BaseBreakpointWidget,
     BreakOnFuncWidget,
     BreakOnLineWidget,
     BreakOnVarWidget,
@@ -680,15 +681,18 @@ class ModernOpenOCD_GUI(ctk.CTk):
         if self.read_all_auto.get():
             self.read_all_auto.set(False)
         for widget in self.scrollable_frame.winfo_children():
-            if hasattr(widget, "_plot_synced"):
-                widget._plot_synced = False
-                widget._sync_gen += 1
-            if hasattr(widget, "cancel_poll_timer"):
-                widget.cancel_poll_timer()
-            if hasattr(widget, "auto_poll") and widget.auto_poll.get():
-                widget.auto_poll.set(False)
-                if isinstance(widget, AliveLightWidget):
-                    widget.toggle_poll()
+            try:
+                if hasattr(widget, "_plot_synced"):
+                    widget._plot_synced = False
+                    widget._sync_gen = getattr(widget, "_sync_gen", 0) + 1
+                if hasattr(widget, "cancel_poll_timer"):
+                    widget.cancel_poll_timer()
+                if hasattr(widget, "auto_poll") and widget.auto_poll.get():
+                    widget.auto_poll.set(False)
+                    if isinstance(widget, AliveLightWidget):
+                        widget.toggle_poll()
+            except Exception:
+                pass
 
     def stop_all_activity(self):
         """Flushes queued JTAG threads, stops all auto-polling, and disarms breakpoint timers."""
@@ -1859,6 +1863,7 @@ class ModernOpenOCD_GUI(ctk.CTk):
             self.btn_detach_ocd.configure(text="Detach Session", state="normal")
             self.btn_resume_ocd.configure(text="Resume Session", state="disabled")
             self.btn_rst.configure(state="normal")
+            self._update_target_mode_ui()
             self.log_msg("Detached session aborted. Ready to start a fresh OpenOCD session.")
             return
 
@@ -1871,11 +1876,25 @@ class ModernOpenOCD_GUI(ctk.CTk):
             try:
                 set_session_detached(False)
                 self.abort_transfers = False
-                self.ocd_process = start_openocd_console(exe, cfg)
+                proc = start_openocd_console(exe, cfg)
+                self.ocd_process = proc
                 self.btn_start_ocd.configure(text="Stop OpenOCD", fg_color="#C62828", hover_color="#b71c1c")
                 self.btn_detach_ocd.configure(text="Detach Session", state="normal")
                 self.btn_resume_ocd.configure(text="Resume Session", state="disabled")
                 self.log_msg("OpenOCD started in colorized console window.")
+
+                # Only in explicit Load .elf modes: wait for port 6666 readiness, then prompt download
+                if self.target_mode_var.get() != "Attach (Running)" and not self.session_detached:
+                    def _wait_and_trigger_load():
+                        ready, err = wait_for_openocd_ready(proc=proc, timeout=8.0)
+                        if self.ocd_process is not proc or self.session_detached:
+                            return
+                        if ready:
+                            self.after(0, lambda: self.execute_elf_target_load(from_start_ocd=True))
+                        else:
+                            self.after(0, lambda e=err: self.log_msg(f"Target ELF Auto-Load skipped: {e}"))
+
+                    threading.Thread(target=_wait_and_trigger_load, daemon=True).start()
             except Exception as e:
                 self.log_msg(f"Failed to start OpenOCD: {e}")
         else:
@@ -1883,9 +1902,6 @@ class ModernOpenOCD_GUI(ctk.CTk):
             self.stop_all_activity()
             stop_openocd_console(self.ocd_process)
             self.ocd_process = None
-            #TO DO: VERIFIFY THIS CONDITION
-            if self.target_mode_var.get() != "Attach (Running)" and not getattr(self, "session_detached", False):
-                        self.after(150, lambda: self.execute_elf_target_load(from_start_ocd=True))
             self.btn_start_ocd.configure(text="Start OpenOCD", fg_color="#00695C", hover_color="#004D40")
             self.log_msg("OpenOCD server stopped. All polling and queued reads flushed.")
 
@@ -2256,10 +2272,15 @@ class ModernOpenOCD_GUI(ctk.CTk):
         threading.Thread(target=_task, daemon=True).start()
 
     def on_closing(self):
-        self.stop_all_activity()
-        stop_openocd_console(self.ocd_process)
-        self.ocd_process = None
-        self.destroy()
+        try:
+            self.stop_all_activity()
+        except Exception:
+            pass
+        try:
+            stop_openocd_console(self.ocd_process)
+            self.ocd_process = None
+        finally:
+            self.destroy()
 
     def _register_and_merge_symbol_source(self, kind: str, src_data: dict):
         """

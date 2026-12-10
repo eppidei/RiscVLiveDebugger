@@ -11,6 +11,7 @@ from tkinter import filedialog
 
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
+from matplotlib.ticker import FuncFormatter
 
 from ocd_backend import OpenOCDSession, resolve_array_or_symbol, resolve_c_address_plan
 from elf_dwarf import execute_address_plan
@@ -36,29 +37,29 @@ class BaseWidget(ctk.CTkFrame):
     AUTO_SCROLL_MAX_STEP = 28    # Base logical px scrolled per tick at viewport edge
 
     DEFAULT_SIZES = {
-        "AliveLightWidget": (560, 135),
+        "AliveLightWidget": (580, 140),
         "VarSlider": (620, 155),
         "EnumSelectorWidget": (600, 185),
         "MemFileLoader": (580, 165),
-        "ReadMonitor": (640, 145),
-        "MemBlockPlotter": (640, 400),
+        "ReadMonitor": (750, 145),
+        "MemBlockPlotter": (750, 400),
         "RoiCropWidget": (860, 390),
-        "BreakOnFuncWidget": (900, 320),
-        "BreakOnLineWidget": (900, 320),
-        "BreakOnVarWidget": (900, 320),
+        "BreakOnFuncWidget": (920, 410),
+        "BreakOnLineWidget": (920, 410),
+        "BreakOnVarWidget": (920, 410),
     }
 
     MIN_CONTENT_SIZES = {
-        "AliveLightWidget": (530, 105),
+        "AliveLightWidget": (550, 110),
         "VarSlider": (590, 125),
         "EnumSelectorWidget": (560, 155),
         "MemFileLoader": (550, 130),
-        "ReadMonitor": (610, 115),
-        "MemBlockPlotter": (600, 340),
+        "ReadMonitor": (675, 115),
+        "MemBlockPlotter": (720, 340),
         "RoiCropWidget": (810, 340),
-        "BreakOnFuncWidget": (820, 260),
-        "BreakOnLineWidget": (820, 260),
-        "BreakOnVarWidget": (820, 260),
+        "BreakOnFuncWidget": (830, 365),
+        "BreakOnLineWidget": (830, 365),
+        "BreakOnVarWidget": (830, 365),
     }
 
     SUPPORTS_PORTRAIT = False
@@ -1155,8 +1156,66 @@ class EnumSelectorWidget(BaseWidget):
             self.current_selection.set(sel)
 
 
+MONITOR_FORMATS = ["Dec", "Hex", "Bin", "Oct", "Float"]
+BITFIELD_FORMATS = ["Dec+Hex", "Dec", "Hex", "Bin"]
+
+
+def format_monitor_word(
+    raw_val: int,
+    bits: int = 32,
+    is_signed: bool = False,
+    fmt: str = "Dec",
+    frac_bits: int = 0,
+    group_bin: bool = True,
+) -> str:
+    """Formats a raw 8/16/32-bit word independently of its C data type."""
+    if raw_val is None:
+        return "---"
+    word = int(raw_val) & ((1 << bits) - 1)
+
+    if fmt == "Hex":
+        digits = max(1, (bits + 3) // 4)
+        return f"0x{word:0{digits}X}"
+
+    if fmt == "Bin":
+        b_str = f"{word:0{bits}b}"
+        if group_bin and bits > 4:
+            rem = bits % 4
+            parts = ([b_str[:rem]] if rem else []) + [
+                b_str[i : i + 4] for i in range(rem, bits, 4)
+            ]
+            return "0b" + "_".join(parts)
+        return "0b" + b_str
+
+    if fmt == "Oct":
+        digits = max(1, (bits + 2) // 3)
+        return f"0o{word:0{digits}o}"
+
+    if fmt == "Float":
+        if bits == 32:
+            try:
+                f_val = struct.unpack("<f", struct.pack("<I", word))[0]
+                return f"{f_val:.6g}"
+            except Exception:
+                return "NaN"
+        if bits == 16:
+            try:
+                f_val = struct.unpack("<e", struct.pack("<H", word))[0]
+                return f"{f_val:.5g}"
+            except Exception:
+                return "NaN"
+        return "N/A (8b)"
+
+    # Default: "Dec" (signed/unsigned integer or fixed-point Q-format)
+    val = word - (1 << bits) if (is_signed and (word & (1 << (bits - 1)))) else word
+    if frac_bits > 0:
+        num = val / (1 << frac_bits)
+        return f"{num:.6f}".rstrip("0").rstrip(".") or "0"
+    return str(val)
+
+
 class ReadMonitor(BaseWidget):
-    # --- SINGLE VARIABLE READ, PLOT, & DYNAMIC BITFIELD WIDGET ---
+    # --- SINGLE VARIABLE READ, PLOT, INDEPENDENT FORMAT & DYNAMIC BITFIELD WIDGET ---
     SUPPORTS_PORTRAIT = True
     MAX_AUTO_TILE_H_LANDSCAPE = 580
     MAX_AUTO_TILE_H_PORTRAIT = 740
@@ -1168,6 +1227,8 @@ class ReadMonitor(BaseWidget):
 
         self.var_name = ctk.StringVar(value="status_flags")
         self.var_type = ctk.StringVar(value="uint32")
+        self.display_fmt = ctk.StringVar(value="Dec")
+        self.bf_display_fmt = ctk.StringVar(value="Dec+Hex")
         self.frac_bits = ctk.StringVar(value="0")
         self.auto_poll = ctk.BooleanVar(value=False)
         self.poll_interval = ctk.StringVar(value="500")
@@ -1192,14 +1253,14 @@ class ReadMonitor(BaseWidget):
         self._last_logged_array_res = None
         self._last_raw_val = None
         self._bf_count_timer = None
-        self._bf_backup = {}  # Preserves {row_idx: (name, range)} if clamped when switching Type
+        self._bf_backup = {}
 
         # --- TOP CONFIG CONTROLS ---
         self.config_frame = ctk.CTkFrame(self, fg_color="transparent")
         self.config_frame.pack(fill="x", padx=10, pady=(4, 4))
 
         self.lbl_title = ctk.CTkLabel(self.config_frame, text="Read | Addr/Name:")
-        self.name_entry = ctk.CTkEntry(self.config_frame, textvariable=self.var_name, width=130)
+        self.name_entry = ctk.CTkEntry(self.config_frame, textvariable=self.var_name, width=122)
         self.name_entry.bind("<Return>", lambda e: self._on_name_submitted())
 
         self.lbl_type = ctk.CTkLabel(self.config_frame, text="Type:")
@@ -1207,12 +1268,23 @@ class ReadMonitor(BaseWidget):
             self.config_frame,
             variable=self.var_type,
             values=["uint8", "uint16", "uint32", "int8", "int16", "int32"],
-            width=85,
+            width=82,
             command=self._on_type_changed,
         )
 
-        self.lbl_frac = ctk.CTkLabel(self.config_frame, text="Frac Bits:")
+        self.lbl_fmt = ctk.CTkLabel(self.config_frame, text="Fmt:")
+        self.fmt_combo = ctk.CTkComboBox(
+            self.config_frame,
+            variable=self.display_fmt,
+            values=MONITOR_FORMATS,
+            width=72,
+            command=self._on_format_changed,
+        )
+
+        self.lbl_frac = ctk.CTkLabel(self.config_frame, text="Frac:")
         self.frac_entry = ctk.CTkEntry(self.config_frame, textvariable=self.frac_bits, width=35)
+        self.frac_entry.bind("<Return>", lambda e: self._on_format_changed())
+        self.frac_entry.bind("<FocusOut>", lambda e: self._on_format_changed())
 
         self.chk_bf = ctk.CTkCheckBox(
             self.config_frame, text="Bitfields", variable=self.show_bitfields, command=self.toggle_bitfields
@@ -1251,7 +1323,12 @@ class ReadMonitor(BaseWidget):
             self.bf_ctrl_frame, text="Num Bitfields:", font=("Consolas", 11, "bold"), text_color="#80DEEA"
         )
         self.btn_bf_dec = ctk.CTkButton(
-            self.bf_ctrl_frame, text="-", width=26, height=24, fg_color="#37474F", hover_color="#263238",
+            self.bf_ctrl_frame,
+            text="-",
+            width=26,
+            height=24,
+            fg_color="#37474F",
+            hover_color="#263238",
             command=lambda: self._step_num_bitfields(-1),
         )
         self.ent_num_bf = ctk.CTkEntry(
@@ -1262,21 +1339,42 @@ class ReadMonitor(BaseWidget):
         self.ent_num_bf.bind("<KeyRelease>", self._on_num_bf_key_release)
 
         self.btn_bf_inc = ctk.CTkButton(
-            self.bf_ctrl_frame, text="+", width=26, height=24, fg_color="#37474F", hover_color="#263238",
+            self.bf_ctrl_frame,
+            text="+",
+            width=26,
+            height=24,
+            fg_color="#37474F",
+            hover_color="#263238",
             command=lambda: self._step_num_bitfields(1),
         )
         self.lbl_bf_max = ctk.CTkLabel(
             self.bf_ctrl_frame, text="(1..32)", font=("Consolas", 11), text_color="#888888"
         )
+        self.lbl_bf_fmt = ctk.CTkLabel(
+            self.bf_ctrl_frame, text="BF Fmt:", font=("Consolas", 11), text_color="#B0BEC5"
+        )
+        self.bf_fmt_combo = ctk.CTkComboBox(
+            self.bf_ctrl_frame,
+            variable=self.bf_display_fmt,
+            values=BITFIELD_FORMATS,
+            width=88,
+            height=24,
+            command=lambda _c: self._refresh_cached_bitfields(),
+        )
         self.btn_bf_autofill = ctk.CTkButton(
-            self.bf_ctrl_frame, text="Fill 0..N-1", width=82, height=24, fg_color="#455A64", hover_color="#37474F",
+            self.bf_ctrl_frame,
+            text="Fill 0..N-1",
+            width=82,
+            height=24,
+            fg_color="#455A64",
+            hover_color="#37474F",
             command=self._autofill_sequential_bits,
         )
 
         self.bf_rows_frame = ctk.CTkFrame(self.bf_frame, fg_color="transparent")
         self.bf_rows_frame.pack(fill="x", padx=4, pady=(0, 6))
 
-        for w in (self.bf_frame, self.bf_ctrl_frame, self.bf_rows_frame, self.lbl_num_bf, self.lbl_bf_max):
+        for w in (self.bf_frame, self.bf_ctrl_frame, self.bf_rows_frame, self.lbl_num_bf, self.lbl_bf_max, self.lbl_bf_fmt):
             w.bind("<MouseWheel>", self._on_tile_mousewheel, add="+")
 
         self.bitfield_rows = []
@@ -1317,30 +1415,70 @@ class ReadMonitor(BaseWidget):
 
         self._apply_orientation(False)
 
-    # --- DATA WIDTH & DYNAMIC BITFIELD MANAGEMENT ---
+    # --- DATA WIDTH, DISPLAY FORMATTING & DYNAMIC BITFIELDS ---
     def _get_data_bits(self) -> int:
         vt = self.var_type.get()
         return 8 if "8" in vt else (16 if "16" in vt else 32)
 
+    def _get_frac_bits(self) -> int:
+        try:
+            return max(0, int(self.frac_bits.get()))
+        except ValueError:
+            return 0
+
     def _get_min_content_size(self):
-        """Computes exact natural content bounds for all N bitfield rows so tile scrollbars appear automatically."""
         is_vert = getattr(self, "_is_vertical", False) and self.SUPPORTS_PORTRAIT
         n_bf = len(self.bitfield_rows) if self.show_bitfields.get() else 0
 
         if is_vert:
-            min_w, min_h = 250, 210
+            min_w, min_h = 260, 238
             if n_bf > 0:
-                min_h += 52 + n_bf * 54
+                min_h += 58 + n_bf * 54
             if self.show_plot.get():
                 min_h += 260
             return min_w, min_h
 
-        min_w, min_h = 610, 115
+        min_w, min_h = 675, 115
         if n_bf > 0:
             min_h += 46 + n_bf * 32
         if self.show_plot.get():
             min_h += 230
         return min_w, min_h
+
+    def _render_main_value(self, raw_val: int):
+        """Updates value_label using the independent display_fmt without querying JTAG."""
+        bits = self._get_data_bits()
+        is_signed = self.var_type.get().startswith("int")
+        fmt = self.display_fmt.get()
+        f_bits = self._get_frac_bits()
+
+        txt = format_monitor_word(
+            raw_val,
+            bits=bits,
+            is_signed=is_signed,
+            fmt=fmt,
+            frac_bits=f_bits,
+            group_bin=True,
+        )
+
+        # Auto-fit font size so 16/32-bit binary & 32-bit octal readouts stay legible without clipping
+        if fmt == "Bin" and bits == 32:
+            font_cfg = ("Consolas", 11, "bold")
+        elif fmt == "Bin" and bits == 16:
+            font_cfg = ("Consolas", 13, "bold")
+        elif fmt == "Oct" and bits == 32:
+            font_cfg = ("Consolas", 15, "bold")
+        else:
+            font_cfg = ("Consolas", 20, "bold")
+
+        self.value_label.configure(text=txt, font=font_cfg, text_color="#DCE4EE")
+
+    def _on_format_changed(self, _choice=None):
+        """Instantly re-renders cached raw value and plot axis ticks when Fmt or Frac Bits changes."""
+        if self._last_raw_val is not None:
+            self._render_main_value(self._last_raw_val)
+        if self.show_plot.get():
+            self.update_plot_visuals()
 
     def _on_name_submitted(self):
         self._last_raw_val = None
@@ -1368,8 +1506,10 @@ class ReadMonitor(BaseWidget):
             self.app.log_msg(
                 f"ReadVar Bitfields: Clamped num_bitfields to {max_bits} (max bits for {self.var_type.get()})."
             )
-        elif self._last_raw_val is not None and self.show_bitfields.get():
-            self._update_bitfield_labels(self._last_raw_val)
+        elif self._last_raw_val is not None:
+            self._render_main_value(self._last_raw_val)
+            if self.show_bitfields.get():
+                self._update_bitfield_labels(self._last_raw_val)
 
         self.execute_read()
 
@@ -1406,7 +1546,6 @@ class ReadMonitor(BaseWidget):
             return
 
         if not clamp_entry and (requested < 1 or requested > max_bits):
-            # Let user finish typing multi-digit numbers; clamp on <Return> or <FocusOut>
             return
 
         clamped = max(1, min(max_bits, requested))
@@ -1461,7 +1600,7 @@ class ReadMonitor(BaseWidget):
         lbl_b = ctk.CTkLabel(row_frame, text="Bits:", font=("Consolas", 11))
         ent_rng = ctk.CTkEntry(row_frame, textvariable=range_var, width=76)
         val_lbl = ctk.CTkLabel(
-            row_frame, text="-", font=("Consolas", 14, "bold"), text_color="#00FF00", width=125, anchor="w"
+            row_frame, text="-", font=("Consolas", 13, "bold"), text_color="#00FF00", width=135, anchor="w"
         )
 
         ent_rng.bind("<Return>", lambda e: self._refresh_cached_bitfields())
@@ -1507,7 +1646,6 @@ class ReadMonitor(BaseWidget):
             self._on_viewport_configure()
 
     def _autofill_sequential_bits(self):
-        """Populates empty Bits boxes with 0, 1, ..., N-1 (and default names if blank)."""
         max_bits = self._get_data_bits()
         for idx, bf in enumerate(self.bitfield_rows):
             if idx >= max_bits:
@@ -1521,6 +1659,18 @@ class ReadMonitor(BaseWidget):
     def _refresh_cached_bitfields(self):
         if self._last_raw_val is not None and self.show_bitfields.get():
             self._update_bitfield_labels(self._last_raw_val)
+
+    def _format_bitfield_slice(self, bf_val: int, width: int) -> str:
+        bf_fmt = self.bf_display_fmt.get()
+        if bf_fmt == "Dec":
+            return str(bf_val)
+        if bf_fmt == "Hex":
+            nibbles = max(1, (width + 3) // 4)
+            return f"0x{bf_val:0{nibbles}X}"
+        if bf_fmt == "Bin":
+            return format_monitor_word(bf_val, bits=width, is_signed=False, fmt="Bin", group_bin=True)
+        # Default "Dec+Hex"
+        return f"{bf_val}" if width == 1 else f"{bf_val} (0x{bf_val:X})"
 
     def _update_bitfield_labels(self, raw_val: int):
         bits = self._get_data_bits()
@@ -1549,8 +1699,7 @@ class ReadMonitor(BaseWidget):
                 width = high - low + 1
                 mask = ((1 << width) - 1) << low
                 bf_val = (word_val & mask) >> low
-                disp = f"{bf_val}" if width == 1 else f"{bf_val} (0x{bf_val:X})"
-                bf["label"].configure(text=disp, text_color="#00FF00")
+                bf["label"].configure(text=self._format_bitfield_slice(bf_val, width), text_color="#00FF00")
             except Exception:
                 bf["label"].configure(text="ERR", text_color="#FF5252")
 
@@ -1559,13 +1708,12 @@ class ReadMonitor(BaseWidget):
         # 1. Config Frame
         for w in self.config_frame.winfo_children():
             w.grid_forget()
-        for c in range(9):
+        for c in range(12):
             self.config_frame.grid_columnconfigure(c, weight=0)
 
         if is_vertical:
             self.config_frame.grid_columnconfigure(1, weight=1)
             self.config_frame.grid_columnconfigure(3, weight=1)
-            self.lbl_frac.configure(text="Frac:")
 
             self.lbl_title.grid(row=0, column=0, columnspan=3, padx=(4, 2), pady=(2, 2), sticky="w")
             self.btn_close.grid(row=0, column=3, padx=(2, 4), pady=(2, 2), sticky="e")
@@ -1573,22 +1721,25 @@ class ReadMonitor(BaseWidget):
 
             self.lbl_type.grid(row=2, column=0, padx=(4, 2), pady=2, sticky="w")
             self.type_combo.grid(row=2, column=1, padx=2, pady=2, sticky="ew")
-            self.lbl_frac.grid(row=2, column=2, padx=(6, 2), pady=2, sticky="e")
-            self.frac_entry.grid(row=2, column=3, padx=(2, 4), pady=2, sticky="ew")
+            self.lbl_fmt.grid(row=2, column=2, padx=(6, 2), pady=2, sticky="e")
+            self.fmt_combo.grid(row=2, column=3, padx=(2, 4), pady=2, sticky="ew")
 
-            self.chk_bf.grid(row=3, column=0, columnspan=2, padx=4, pady=(2, 2), sticky="w")
-            self.chk_plot.grid(row=3, column=2, columnspan=2, padx=4, pady=(2, 2), sticky="w")
+            self.lbl_frac.grid(row=3, column=0, padx=(4, 2), pady=2, sticky="w")
+            self.frac_entry.grid(row=3, column=1, padx=2, pady=2, sticky="ew")
+            self.chk_bf.grid(row=3, column=2, padx=(4, 2), pady=2, sticky="w")
+            self.chk_plot.grid(row=3, column=3, padx=(2, 4), pady=2, sticky="w")
         else:
-            self.lbl_frac.configure(text="Frac Bits:")
-            self.lbl_title.grid(row=0, column=0, padx=(5, 2), pady=2)
+            self.lbl_title.grid(row=0, column=0, padx=(4, 2), pady=2)
             self.name_entry.grid(row=0, column=1, padx=2, pady=2)
-            self.lbl_type.grid(row=0, column=2, padx=(10, 2), pady=2)
+            self.lbl_type.grid(row=0, column=2, padx=(8, 2), pady=2)
             self.type_combo.grid(row=0, column=3, padx=2, pady=2)
-            self.lbl_frac.grid(row=0, column=4, padx=(10, 2), pady=2)
-            self.frac_entry.grid(row=0, column=5, padx=2, pady=2)
-            self.chk_bf.grid(row=0, column=6, padx=(15, 5), pady=2)
-            self.chk_plot.grid(row=0, column=7, padx=5, pady=2)
-            self.btn_close.grid(row=0, column=8, padx=(10, 5), pady=2)
+            self.lbl_fmt.grid(row=0, column=4, padx=(8, 2), pady=2)
+            self.fmt_combo.grid(row=0, column=5, padx=2, pady=2)
+            self.lbl_frac.grid(row=0, column=6, padx=(8, 2), pady=2)
+            self.frac_entry.grid(row=0, column=7, padx=2, pady=2)
+            self.chk_bf.grid(row=0, column=8, padx=(10, 4), pady=2)
+            self.chk_plot.grid(row=0, column=9, padx=4, pady=2)
+            self.btn_close.grid(row=0, column=10, padx=(8, 4), pady=2)
 
         # 2. Readout & Poll Frame
         for w in self.display_frame.winfo_children():
@@ -1616,7 +1767,7 @@ class ReadMonitor(BaseWidget):
         # 3. Bitfields Header & Dynamic Rows
         for w in self.bf_ctrl_frame.winfo_children():
             w.grid_forget()
-        for c in range(7):
+        for c in range(9):
             self.bf_ctrl_frame.grid_columnconfigure(c, weight=0)
 
         if is_vertical:
@@ -1627,16 +1778,21 @@ class ReadMonitor(BaseWidget):
             self.ent_num_bf.grid(row=0, column=2, padx=2, pady=2)
             self.btn_bf_inc.grid(row=0, column=3, padx=1, pady=2)
             self.lbl_bf_max.grid(row=0, column=4, padx=(4, 2), pady=2, sticky="w")
-            self.btn_bf_autofill.grid(row=1, column=0, columnspan=5, padx=2, pady=(2, 0), sticky="ew")
+
+            self.lbl_bf_fmt.grid(row=1, column=0, padx=(2, 2), pady=(2, 0), sticky="w")
+            self.bf_fmt_combo.grid(row=1, column=1, columnspan=3, padx=2, pady=(2, 0), sticky="ew")
+            self.btn_bf_autofill.grid(row=1, column=4, padx=2, pady=(2, 0), sticky="e")
         else:
-            self.bf_ctrl_frame.grid_columnconfigure(5, weight=1)
+            self.bf_ctrl_frame.grid_columnconfigure(4, weight=1)
             self.lbl_num_bf.configure(text="Num Bitfields:")
             self.lbl_num_bf.grid(row=0, column=0, padx=(4, 6), pady=2, sticky="w")
             self.btn_bf_dec.grid(row=0, column=1, padx=2, pady=2)
             self.ent_num_bf.grid(row=0, column=2, padx=2, pady=2)
             self.btn_bf_inc.grid(row=0, column=3, padx=2, pady=2)
             self.lbl_bf_max.grid(row=0, column=4, padx=(6, 4), pady=2, sticky="w")
-            self.btn_bf_autofill.grid(row=0, column=5, padx=4, pady=2, sticky="e")
+            self.lbl_bf_fmt.grid(row=0, column=5, padx=(8, 3), pady=2, sticky="e")
+            self.bf_fmt_combo.grid(row=0, column=6, padx=(0, 6), pady=2, sticky="e")
+            self.btn_bf_autofill.grid(row=0, column=7, padx=4, pady=2, sticky="e")
 
         for idx, bf in enumerate(self.bitfield_rows):
             self._layout_single_bitfield_row(idx, bf, is_vertical)
@@ -1681,7 +1837,7 @@ class ReadMonitor(BaseWidget):
             self.ent_ymax.grid(row=0, column=6, padx=2, pady=2)
             self.btn_clear.grid(row=0, column=7, padx=2, pady=2, sticky="e")
 
-            self.fig.subplots_adjust(left=0.09, right=0.98, top=0.90, bottom=0.20)
+            self.fig.subplots_adjust(left=0.12, right=0.98, top=0.90, bottom=0.20)
 
         if self.show_plot.get():
             self.update_plot_visuals()
@@ -1706,9 +1862,10 @@ class ReadMonitor(BaseWidget):
             return 100
 
     def cancel_poll_timer(self):
-        if self._poll_timer is not None:
+        timer = getattr(self, "_poll_timer", None)
+        if timer is not None:
             try:
-                self.after_cancel(self._poll_timer)
+                self.after_cancel(timer)
             except Exception:
                 pass
             self._poll_timer = None
@@ -1736,7 +1893,7 @@ class ReadMonitor(BaseWidget):
         desired_h = ((min_content_h + 30 + self.GRID_SNAP - 1) // self.GRID_SNAP) * self.GRID_SNAP
 
         if not self.show_bitfields.get() and not self.show_plot.get():
-            target_h = max(self._tile_w + 20, 235) if is_vert else 145
+            target_h = max(self._tile_w + 20, 260) if is_vert else 145
             self.set_tile_size(h=target_h)
             return
 
@@ -1744,8 +1901,6 @@ class ReadMonitor(BaseWidget):
         if self.show_bitfields.get() and self.show_plot.get():
             max_auto += 180
 
-        # Cap automatic growth so 32 bitfields stay comfortably on-screen with a scrollbar,
-        # while respecting any larger height the user manually dragged the tile to.
         cap_h = max(max_auto, self._tile_h) if desired_h > self._tile_h else max_auto
         target_h = min(desired_h, cap_h)
         if is_vert:
@@ -1796,7 +1951,7 @@ class ReadMonitor(BaseWidget):
     def show_special_status(self, label_txt: str, color: str = "#FFB74D", from_sync_tick: bool = False):
         if not self.winfo_exists():
             return
-        self.value_label.configure(text=label_txt, text_color=color)
+        self.value_label.configure(text=label_txt, font=("Consolas", 18, "bold"), text_color=color)
         self.progress.set(0)
         if from_sync_tick:
             self.x_data.append(self._sample_idx)
@@ -1902,7 +2057,6 @@ class ReadMonitor(BaseWidget):
                     elif special_tag == "UNALIGNED":
                         self.show_special_status("ALIGN", "#FFB74D")
                     elif ok and read_output is not None:
-                        self.value_label.configure(text_color="#DCE4EE")
                         if any(tok in name for tok in ("[", ".", "->", "*")) and resolved_hex:
                             res_key = (name.strip(), v_type, resolved_hex)
                             if res_key != self._last_logged_array_res:
@@ -1959,18 +2113,10 @@ class ReadMonitor(BaseWidget):
                 if is_signed and (raw_val & (1 << (bits - 1))):
                     val = raw_val - (1 << bits)
 
-                try:
-                    f_bits = int(self.frac_bits.get())
-                except ValueError:
-                    f_bits = 0
-
+                f_bits = self._get_frac_bits()
                 numeric_val = val / (1 << f_bits) if f_bits > 0 else val
 
-                if f_bits > 0:
-                    real_str = f"{numeric_val:.6f}".rstrip("0").rstrip(".") or "0"
-                    self.value_label.configure(text=real_str)
-                else:
-                    self.value_label.configure(text=str(val))
+                self._render_main_value(raw_val)
 
                 min_v = -(1 << (bits - 1)) if is_signed else 0
                 max_v = (1 << (bits - 1)) - 1 if is_signed else (1 << bits) - 1
@@ -2024,16 +2170,36 @@ class ReadMonitor(BaseWidget):
             except ValueError:
                 pass
 
-        if getattr(self, "_is_vertical", False):
+        fmt = self.display_fmt.get()
+        bits = self._get_data_bits()
+        f_bits = self._get_frac_bits()
+
+        def _val_tick_fmt(v, _pos):
+            if fmt in ("Hex", "Bin", "Oct") and f_bits == 0:
+                return format_monitor_word(
+                    int(round(v)),
+                    bits=bits,
+                    is_signed=False,
+                    fmt=fmt,
+                    group_bin=(bits <= 16),
+                )
+            return f"{v:g}"
+
+        is_vert = getattr(self, "_is_vertical", False)
+        if is_vert:
             self.line.set_xdata(ys)
             self.line.set_ydata(xs)
             self.ax.set_ylim(idx_min, idx_max)
             self.ax.set_xlim(*val_bounds)
+            self.ax.xaxis.set_major_formatter(FuncFormatter(_val_tick_fmt))
+            self.ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{int(round(v))}"))
         else:
             self.line.set_xdata(xs)
             self.line.set_ydata(ys)
             self.ax.set_xlim(idx_min, idx_max)
             self.ax.set_ylim(*val_bounds)
+            self.ax.yaxis.set_major_formatter(FuncFormatter(_val_tick_fmt))
+            self.ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{int(round(v))}"))
 
         self.canvas.draw_idle()
 
@@ -2044,6 +2210,8 @@ class ReadMonitor(BaseWidget):
             "widget_type": "read",
             "var_name": self.var_name.get(),
             "var_type": self.var_type.get(),
+            "display_fmt": self.display_fmt.get(),
+            "bf_display_fmt": self.bf_display_fmt.get(),
             "frac_bits": self.frac_bits.get(),
             "poll_interval": self.poll_interval.get(),
             "show_bitfields": self.show_bitfields.get(),
@@ -2061,6 +2229,13 @@ class ReadMonitor(BaseWidget):
         self._last_raw_val = None
         self.var_name.set(state.get("var_name", "status_flags"))
         self.var_type.set(state.get("var_type", "uint32"))
+
+        fmt = state.get("display_fmt", "Dec")
+        self.display_fmt.set(fmt if fmt in MONITOR_FORMATS else "Dec")
+
+        bf_fmt = state.get("bf_display_fmt", "Dec+Hex")
+        self.bf_display_fmt.set(bf_fmt if bf_fmt in BITFIELD_FORMATS else "Dec+Hex")
+
         self.frac_bits.set(state.get("frac_bits", "0"))
         self.poll_interval.set(state.get("poll_interval", "500"))
 
@@ -2102,7 +2277,7 @@ class ReadMonitor(BaseWidget):
 
 
 class MemBlockPlotter(BaseWidget):
-    # --- MEMORY BLOCK DUMP & HISTOGRAM WIDGET ---
+    # --- MEMORY BLOCK DUMP, TYPE/FORMAT INSPECTOR & HISTOGRAM WIDGET ---
     def __init__(self, parent, app):
         super().__init__(parent, corner_radius=10, border_width=2, border_color="#8E24AA")
         self.app = app
@@ -2110,48 +2285,149 @@ class MemBlockPlotter(BaseWidget):
 
         self.base_addr = ctk.StringVar(value="0x60000000")
         self.word_count = ctk.StringVar(value="64")
-        self.word_size = ctk.StringVar(value="32")
+        self.word_size = ctk.StringVar(value="32")  # Synced with var_type for RiscVDebugger Read All
+        self.var_type = ctk.StringVar(value="uint32")
+        self.display_fmt = ctk.StringVar(value="Dec")
         self.plot_type = ctk.StringVar(value="Bar")
 
         self.auto_poll = ctk.BooleanVar(value=False)
         self.poll_interval = ctk.StringVar(value="1000")
         self._busy = False
+        self._poll_timer = None
 
         config_frame = ctk.CTkFrame(self, fg_color="transparent")
-        config_frame.pack(fill="x", padx=10, pady=(4, 4))
+        config_frame.pack(fill="x", padx=10, pady=(10, 5))
 
-        ctk.CTkLabel(config_frame, text="Block Dump | Addr:").grid(row=0, column=0, padx=(5, 2))
-        ctk.CTkEntry(config_frame, textvariable=self.base_addr, width=120).grid(row=0, column=1, padx=2)
+        ctk.CTkLabel(config_frame, text="Block Dump | Addr:").grid(row=0, column=0, padx=(4, 2))
+        ctk.CTkEntry(config_frame, textvariable=self.base_addr, width=115).grid(row=0, column=1, padx=2)
 
-        ctk.CTkLabel(config_frame, text="Size:").grid(row=0, column=2, padx=(10, 2))
-        ctk.CTkComboBox(config_frame, variable=self.word_size, values=["8", "16", "32"], width=65).grid(row=0, column=3, padx=2)
+        ctk.CTkLabel(config_frame, text="Type:").grid(row=0, column=2, padx=(8, 2))
+        ctk.CTkComboBox(
+            config_frame,
+            variable=self.var_type,
+            values=["uint8", "uint16", "uint32", "int8", "int16", "int32"],
+            width=82,
+            command=self._on_type_changed,
+        ).grid(row=0, column=3, padx=2)
 
-        ctk.CTkLabel(config_frame, text="Count:").grid(row=0, column=4, padx=(10, 2))
-        ctk.CTkEntry(config_frame, textvariable=self.word_count, width=50).grid(row=0, column=5, padx=2)
+        ctk.CTkLabel(config_frame, text="Fmt:").grid(row=0, column=4, padx=(8, 2))
+        ctk.CTkComboBox(
+            config_frame,
+            variable=self.display_fmt,
+            values=MONITOR_FORMATS,
+            width=72,
+            command=lambda _c: self.force_redraw(),
+        ).grid(row=0, column=5, padx=2)
 
-        ctk.CTkLabel(config_frame, text="Style:").grid(row=0, column=6, padx=(10, 2))
-        ctk.CTkComboBox(config_frame, variable=self.plot_type, values=["Bar", "Line"], width=75, command=lambda x: self.force_redraw()).grid(row=0, column=7, padx=2)
+        ctk.CTkLabel(config_frame, text="Count:").grid(row=0, column=6, padx=(8, 2))
+        ctk.CTkEntry(config_frame, textvariable=self.word_count, width=48).grid(row=0, column=7, padx=2)
 
-        ctk.CTkButton(config_frame, text="X", width=30, fg_color="#C62828", hover_color="#b71c1c", command=self.destroy).grid(row=0, column=8, padx=(15, 5))
+        ctk.CTkLabel(config_frame, text="Style:").grid(row=0, column=8, padx=(8, 2))
+        ctk.CTkComboBox(
+            config_frame,
+            variable=self.plot_type,
+            values=["Bar", "Line"],
+            width=72,
+            command=lambda _c: self.force_redraw(),
+        ).grid(row=0, column=9, padx=2)
+
+        ctk.CTkButton(
+            config_frame, text="X", width=30, fg_color="#C62828", hover_color="#b71c1c", command=self.destroy
+        ).grid(row=0, column=10, padx=(10, 4))
 
         action_frame = ctk.CTkFrame(self, fg_color="transparent")
         action_frame.pack(fill="x", padx=15, pady=(0, 5))
 
         ctk.CTkButton(action_frame, text="Dump & Plot", width=100, command=self.execute_dump).pack(side="left")
 
+        self.inspect_lbl = ctk.CTkLabel(
+            action_frame,
+            text="Hover plot to inspect word",
+            font=("Consolas", 11),
+            text_color="#CE93D8",
+            anchor="w",
+        )
+        self.inspect_lbl.pack(side="left", padx=(12, 6))
+
         ctk.CTkEntry(action_frame, textvariable=self.poll_interval, width=50).pack(side="right")
         ctk.CTkLabel(action_frame, text="ms").pack(side="right", padx=(0, 5))
-        ctk.CTkSwitch(action_frame, text="Auto", variable=self.auto_poll, command=self.toggle_poll).pack(side="right", padx=(10, 5))
+        ctk.CTkSwitch(action_frame, text="Auto", variable=self.auto_poll, command=self.toggle_poll).pack(
+            side="right", padx=(10, 5)
+        )
 
-        self.fig = Figure(figsize=(5.5, 2.6), dpi=100)
+        self.fig = Figure(figsize=(8, 3.5), dpi=100)
         self.fig.patch.set_facecolor("#242424")
-        self.fig.subplots_adjust(left=0.09, right=0.98, top=0.9, bottom=0.15)
+        self.fig.subplots_adjust(left=0.13, right=0.98, top=0.90, bottom=0.15)
         self.ax = self.fig.add_subplot(111)
         self.setup_axes()
 
+        self.last_raw_words = []
         self.last_values = []
         self.canvas = FigureCanvasTkAgg(self.fig, master=self)
-        self.canvas.get_tk_widget().pack(fill="both", expand=True, padx=10, pady=(4, 8))
+        self.canvas.get_tk_widget().pack(fill="both", expand=True, padx=10, pady=(5, 10))
+        self.canvas.mpl_connect("motion_notify_event", self._on_plot_hover)
+
+    def _get_bits(self) -> int:
+        vt = self.var_type.get()
+        return 8 if "8" in vt else (16 if "16" in vt else 32)
+
+    def _sync_word_size_from_type(self) -> str:
+        ws = str(self._get_bits())
+        if self.word_size.get() != ws:
+            self.word_size.set(ws)
+        return ws
+
+    def _on_type_changed(self, _choice=None):
+        prev_ws = self.word_size.get()
+        new_ws = self._sync_word_size_from_type()
+        if prev_ws == new_ws and self.last_raw_words:
+            # Same byte width (e.g. uint16 <-> int16): re-interpret cached dump immediately
+            self.force_redraw()
+        elif self.last_raw_words:
+            self.last_raw_words.clear()
+            self.last_values.clear()
+            self.execute_dump()
+
+    def _decode_raw_words(self, raw_words: list) -> list:
+        bits = self._get_bits()
+        mask = (1 << bits) - 1
+        is_signed = self.var_type.get().startswith("int")
+        fmt = self.display_fmt.get()
+
+        decoded = []
+        for rw in raw_words:
+            w = rw & mask
+            if fmt == "Float" and bits in (16, 32):
+                try:
+                    if bits == 32:
+                        fv = struct.unpack("<f", struct.pack("<I", w))[0]
+                    else:
+                        fv = struct.unpack("<e", struct.pack("<H", w))[0]
+                    decoded.append(fv if math.isfinite(fv) else 0.0)
+                except Exception:
+                    decoded.append(0.0)
+            else:
+                val = w - (1 << bits) if (is_signed and (w & (1 << (bits - 1)))) else w
+                decoded.append(val)
+        return decoded
+
+    def _on_plot_hover(self, event):
+        if event.inaxes != self.ax or not self.last_raw_words or event.xdata is None:
+            return
+        idx = int(round(event.xdata))
+        if 0 <= idx < len(self.last_raw_words):
+            bits = self._get_bits()
+            byte_off = idx * (bits // 8)
+            is_signed = self.var_type.get().startswith("int")
+            fmt = self.display_fmt.get()
+            formatted = format_monitor_word(
+                self.last_raw_words[idx],
+                bits=bits,
+                is_signed=is_signed,
+                fmt=fmt,
+                group_bin=True,
+            )
+            self.inspect_lbl.configure(text=f"[{idx} | +0x{byte_off:X}] = {formatted}")
 
     def setup_axes(self):
         self.ax.set_facecolor("#1E1E1E")
@@ -2177,7 +2453,10 @@ class MemBlockPlotter(BaseWidget):
             self.cancel_poll_timer()
 
     def force_redraw(self):
-        if self.last_values:
+        if self.last_raw_words:
+            self.last_values = self._decode_raw_words(self.last_raw_words)
+            self.draw_graph(self.last_values)
+        elif self.last_values:
             self.draw_graph(self.last_values)
 
     def execute_dump(self, halted_only=False):
@@ -2208,7 +2487,7 @@ class MemBlockPlotter(BaseWidget):
             req_interval = 1000
             self.poll_interval.set("1000")
 
-        ws = self.word_size.get()
+        ws = self._sync_word_size_from_type()
         cmd = "mdb" if ws == "8" else ("mdh" if ws == "16" else "mdw")
         byte_step = 1 if ws == "8" else (2 if ws == "16" else 4)
         self._busy = True
@@ -2278,64 +2557,30 @@ class MemBlockPlotter(BaseWidget):
 
         threading.Thread(target=_dump_task, daemon=True).start()
 
-        def _dump_task():
-            try:
-                with self.app.jtag_lock:
-                    if getattr(self.app, "abort_transfers", False):
-                        return
-                    try:
-                        with OpenOCDSession(timeout=3.0) as ocd:
-                            if halted_only or self.app.target_halted_at_bp:
-                                raw_data = ocd.send(f"{cmd} {addr} {count}")
-                            else:
-                                state = ocd.send("[target current] curstate")
-                                if "halted" in state:
-                                    self.after(0, self.app.disable_all_auto_poll)
-                                    raw_data = ocd.send(f"{cmd} {addr} {count}")
-                                else:
-                                    ocd.send("halt; wait_halt")
-                                    raw_data = ocd.send(f"{cmd} {addr} {count}")
-                                    ocd.send("resume")
-
-                            if not getattr(self.app, "abort_transfers", False):
-                                self.after(0, lambda: self.process_dump(raw_data))
-                    except Exception:
-                        pass
-            finally:
-                self._busy = False
-                if (
-                    self.winfo_exists()
-                    and self.auto_poll.get()
-                    and not halted_only
-                    and not getattr(self.app, "abort_transfers", False)
-                ):
-                    self.after(interval, self.execute_dump)
-
-        threading.Thread(target=_dump_task, daemon=True).start()
-
     def process_dump(self, raw_text):
         if not self.winfo_exists():
             return
-        values = []
-        for line in raw_text.split("\n"):
+        raw_words = []
+        for line in (raw_text or "").split("\n"):
             if ":" in line:
-                parts = line.split(":")[1].strip().split()
+                parts = line.split(":", 1)[1].strip().split()
                 for p in parts:
                     try:
-                        values.append(int(p, 16))
+                        raw_words.append(int(p, 16))
                     except ValueError:
                         pass
 
-        if not values:
+        if not raw_words:
             if not self.auto_poll.get():
                 self.app.log_msg("Plotter Error: No valid hex data found in OpenOCD response.")
             return
 
-        self.last_values = values
-        self.draw_graph(values)
+        self.last_raw_words = raw_words
+        self.last_values = self._decode_raw_words(raw_words)
+        self.draw_graph(self.last_values)
 
         if not self.auto_poll.get():
-            self.app.log_msg(f"Plotted {len(values)} words from {self.base_addr.get()}.")
+            self.app.log_msg(f"Plotted {len(raw_words)} words from {self.base_addr.get()}.")
 
     def draw_graph(self, values):
         self.ax.clear()
@@ -2350,17 +2595,45 @@ class MemBlockPlotter(BaseWidget):
 
         if values:
             min_v, max_v = min(values), max(values)
-            margin = (max_v - min_v) * 0.1 if max_v != min_v else max(1, max_v * 0.1)
+            margin = (max_v - min_v) * 0.1 if max_v != min_v else max(1, abs(max_v) * 0.1)
             self.ax.set_ylim(min_v - margin, max_v + margin)
+
+        fmt = self.display_fmt.get()
+        bits = self._get_bits()
+        is_signed = self.var_type.get().startswith("int")
+
+        if fmt in ("Hex", "Bin", "Oct"):
+            self.ax.yaxis.set_major_formatter(
+                FuncFormatter(
+                    lambda v, _p: format_monitor_word(
+                        int(round(v)),
+                        bits=bits,
+                        is_signed=False,
+                        fmt=fmt,
+                        group_bin=(bits <= 16),
+                    )
+                )
+            )
+        else:
+            self.ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v:g}"))
+
+        if self.last_raw_words:
+            f0 = format_monitor_word(
+                self.last_raw_words[0], bits=bits, is_signed=is_signed, fmt=fmt, group_bin=True
+            )
+            self.inspect_lbl.configure(text=f"[0] = {f0}  ({len(self.last_raw_words)} words)")
 
         self.canvas.draw_idle()
 
     def get_state(self):
+        self._sync_word_size_from_type()
         return {
             "widget_type": "plotter",
             "base_addr": self.base_addr.get(),
             "word_count": self.word_count.get(),
             "word_size": self.word_size.get(),
+            "var_type": self.var_type.get(),
+            "display_fmt": self.display_fmt.get(),
             "plot_type": self.plot_type.get(),
             "poll_interval": self.poll_interval.get(),
         }
@@ -2368,13 +2641,242 @@ class MemBlockPlotter(BaseWidget):
     def set_state(self, state):
         self.base_addr.set(state.get("base_addr", "0x60000000"))
         self.word_count.set(state.get("word_count", "64"))
-        self.word_size.set(state.get("word_size", "32"))
+
+        ws = str(state.get("word_size", "32"))
+        saved_type = state.get("var_type", f"uint{ws}" if ws in ("8", "16", "32") else "uint32")
+        self.var_type.set(saved_type)
+        self._sync_word_size_from_type()
+
+        fmt = state.get("display_fmt", "Dec")
+        self.display_fmt.set(fmt if fmt in MONITOR_FORMATS else "Dec")
+
         self.plot_type.set(state.get("plot_type", "Bar"))
         self.poll_interval.set(state.get("poll_interval", "1000"))
         if state.get("auto_poll", False):
             self.auto_poll.set(True)
             self.toggle_poll()
 
+
+class AliveLightWidget(BaseWidget):
+    # --- ALIVE LIGHT INDICATOR WIDGET WITH INDEPENDENT DISPLAY FORMAT ---
+    def __init__(self, parent, app):
+        super().__init__(parent, corner_radius=10, border_width=2, border_color="#FBC02D")
+        self.app = app
+        self.pack(fill="x", pady=10, padx=10)
+
+        self.var_name = ctk.StringVar(value="system_alive")
+        self.var_type = ctk.StringVar(value="uint8")
+        self.display_fmt = ctk.StringVar(value="Dec")
+        self.auto_poll = ctk.BooleanVar(value=False)
+        self.poll_interval = ctk.StringVar(value="500")
+        self._busy = False
+        self._poll_timer = None
+        self._last_raw_val = None
+
+        config_frame = ctk.CTkFrame(self, fg_color="transparent")
+        config_frame.pack(fill="x", padx=10, pady=(10, 5))
+
+        ctk.CTkLabel(config_frame, text="Alive Light | Addr:").grid(row=0, column=0, padx=(5, 2))
+        ctk.CTkEntry(config_frame, textvariable=self.var_name, width=125).grid(row=0, column=1, padx=2)
+
+        ctk.CTkLabel(config_frame, text="Type:").grid(row=0, column=2, padx=(8, 2))
+        ctk.CTkComboBox(
+            config_frame,
+            variable=self.var_type,
+            values=["uint8", "uint16", "uint32", "int8", "int16", "int32"],
+            width=82,
+            command=lambda _c: self._refresh_cached_display(),
+        ).grid(row=0, column=3, padx=2)
+
+        ctk.CTkLabel(config_frame, text="Fmt:").grid(row=0, column=4, padx=(8, 2))
+        ctk.CTkComboBox(
+            config_frame,
+            variable=self.display_fmt,
+            values=MONITOR_FORMATS,
+            width=72,
+            command=lambda _c: self._refresh_cached_display(),
+        ).grid(row=0, column=5, padx=2)
+
+        ctk.CTkButton(
+            config_frame, text="X", width=30, fg_color="#C62828", hover_color="#b71c1c", command=self.destroy
+        ).grid(row=0, column=6, padx=(12, 5))
+
+        display_frame = ctk.CTkFrame(self, fg_color="transparent")
+        display_frame.pack(fill="x", padx=15, pady=(5, 10))
+
+        self.light = ctk.CTkLabel(display_frame, text="", width=30, height=30, corner_radius=15, fg_color="#424242")
+        self.light.pack(side="left", padx=(10, 15))
+
+        self.status_lbl = ctk.CTkLabel(display_frame, text="Stopped", text_color="gray", font=("Consolas", 14, "bold"))
+        self.status_lbl.pack(side="left")
+
+        ctk.CTkButton(display_frame, text="Read Now", width=80, command=self.execute_read).pack(side="right")
+        ctk.CTkSwitch(display_frame, text="Auto Poll", variable=self.auto_poll, command=self.toggle_poll).pack(
+            side="right", padx=(10, 5)
+        )
+        ctk.CTkLabel(display_frame, text="ms").pack(side="right", padx=(0, 5))
+        ctk.CTkEntry(display_frame, textvariable=self.poll_interval, width=50).pack(side="right")
+
+    def _get_bits(self) -> int:
+        vt = self.var_type.get()
+        return 8 if "8" in vt else (16 if "16" in vt else 32)
+
+    def _render_alive_value(self, raw_val: int):
+        bits = self._get_bits()
+        word = raw_val & ((1 << bits) - 1)
+        is_signed = self.var_type.get().startswith("int")
+        fmt = self.display_fmt.get()
+        formatted = format_monitor_word(word, bits=bits, is_signed=is_signed, fmt=fmt, group_bin=True)
+        font_sz = 11 if (fmt == "Bin" and bits == 32) else 14
+
+        if word != 0:
+            self.light.configure(fg_color="#00E676")
+            self.status_lbl.configure(text=f"TRUE ({formatted})", text_color="#00E676", font=("Consolas", font_sz, "bold"))
+        else:
+            self.light.configure(fg_color="#424242")
+            self.status_lbl.configure(text=f"FALSE ({formatted})", text_color="gray", font=("Consolas", font_sz, "bold"))
+
+    def _refresh_cached_display(self):
+        if self._last_raw_val is not None:
+            self._render_alive_value(self._last_raw_val)
+
+    def cancel_poll_timer(self):
+        timer = getattr(self, "_poll_timer", None)
+        if timer is not None:
+            try:
+                self.after_cancel(timer)
+            except Exception:
+                pass
+            self._poll_timer = None
+
+    def toggle_poll(self):
+        if self.auto_poll.get():
+            if hasattr(self.app, "notify_auto_poll_started"):
+                self.app.notify_auto_poll_started(self)
+            self.execute_read()
+        else:
+            self.cancel_poll_timer()
+            self._last_raw_val = None
+            self.light.configure(fg_color="#424242")
+            self.status_lbl.configure(text="Stopped", text_color="gray", font=("Consolas", 14, "bold"))
+
+    def execute_read(self, halted_only=False):
+        if not self.winfo_exists():
+            return
+        if not self.auto_poll.get() and not halted_only:
+            self.app.abort_transfers = False
+
+        if self._busy and not halted_only:
+            return
+
+        name = self.var_name.get()
+        addr = self.get_resolved_addr(name)
+        if not addr:
+            self.set_error("Invalid Address")
+            self.auto_poll.set(False)
+            self.cancel_poll_timer()
+            return
+
+        try:
+            req_interval = max(50, int(self.poll_interval.get()))
+        except ValueError:
+            req_interval = 500
+            self.poll_interval.set("500")
+
+        v_type = self.var_type.get()
+        cmd = "mdb" if "8" in v_type else ("mdh" if "16" in v_type else "mdw")
+        self._busy = True
+
+        def _read_task():
+            t_start = time.perf_counter()
+            jtag_ms = 0.0
+            output = None
+            ok = False
+            try:
+                with self.app.jtag_lock:
+                    if getattr(self.app, "abort_transfers", False):
+                        return
+                    t_lock = time.perf_counter()
+                    try:
+                        with OpenOCDSession(timeout=2.0) as ocd:
+                            if halted_only or self.app.target_halted_at_bp:
+                                output = ocd.send(f"{cmd} {addr}")
+                            else:
+                                state = ocd.send("[target current] curstate")
+                                if "halted" in state:
+                                    self.after(0, self.app.disable_all_auto_poll)
+                                    output = ocd.send(f"{cmd} {addr}")
+                                else:
+                                    ocd.send("halt; wait_halt")
+                                    try:
+                                        output = ocd.send(f"{cmd} {addr}")
+                                    finally:
+                                        ocd.send("resume")
+                            ok = bool(output and ":" in output)
+                    except Exception:
+                        ok = False
+                    jtag_ms = (time.perf_counter() - t_lock) * 1000.0
+            finally:
+                cycle_ms = (time.perf_counter() - t_start) * 1000.0
+
+                def _finish_alive():
+                    self._busy = False
+                    if not self.winfo_exists() or getattr(self.app, "abort_transfers", False):
+                        return
+                    if ok and output is not None:
+                        self.process_read(output)
+                    else:
+                        self.set_error("Comm Error")
+                    if not halted_only and hasattr(self.app, "record_refresh_metrics"):
+                        self.app.record_refresh_metrics(
+                            self, name.strip() or addr, req_interval, cycle_ms, jtag_ms, ok
+                        )
+                    if self.auto_poll.get() and not halted_only and not getattr(self.app, "abort_transfers", False):
+                        try:
+                            next_ms = max(50, int(self.poll_interval.get()))
+                        except ValueError:
+                            next_ms = 500
+                        self._poll_timer = self.after(next_ms, self.execute_read)
+
+                self.after(0, _finish_alive)
+
+        threading.Thread(target=_read_task, daemon=True).start()
+
+    def process_read(self, output):
+        if not self.winfo_exists():
+            return
+        match = re.search(r":\s*([0-9a-fA-F]+)", output or "")
+        if match:
+            raw_val = int(match.group(1), 16)
+            self._last_raw_val = raw_val
+            self._render_alive_value(raw_val)
+        else:
+            self.set_error("Parse Error")
+
+    def set_error(self, msg):
+        if self.winfo_exists():
+            self._last_raw_val = None
+            self.light.configure(fg_color="#D50000")
+            self.status_lbl.configure(text=msg, text_color="#D50000", font=("Consolas", 14, "bold"))
+
+    def get_state(self):
+        return {
+            "widget_type": "alive_light",
+            "var_name": self.var_name.get(),
+            "var_type": self.var_type.get(),
+            "display_fmt": self.display_fmt.get(),
+            "poll_interval": self.poll_interval.get(),
+        }
+
+    def set_state(self, state):
+        self.var_name.set(state.get("var_name", "system_alive"))
+        self.var_type.set(state.get("var_type", "uint8"))
+        fmt = state.get("display_fmt", "Dec")
+        self.display_fmt.set(fmt if fmt in MONITOR_FORMATS else "Dec")
+        self.poll_interval.set(state.get("poll_interval", "500"))
+        if state.get("auto_poll", False):
+            self.auto_poll.set(True)
+            self.toggle_poll()
 
 class MemFileLoader(BaseWidget):
     # --- MEMORY FILE LOADER WIDGET ---
@@ -2487,177 +2989,3 @@ class MemFileLoader(BaseWidget):
         self.word_size.set(state.get("word_size", "32"))
 
 
-class AliveLightWidget(BaseWidget):
-    # --- ALIVE LIGHT INDICATOR WIDGET ---
-    def __init__(self, parent, app):
-        super().__init__(parent, corner_radius=10, border_width=2, border_color="#FBC02D")
-        self.app = app
-        self.pack(fill="x", pady=10, padx=10)
-
-        self.var_name = ctk.StringVar(value="system_alive")
-        self.var_type = ctk.StringVar(value="uint8")
-        self.auto_poll = ctk.BooleanVar(value=False)
-        self.poll_interval = ctk.StringVar(value="500")
-        self._busy = False
-
-        config_frame = ctk.CTkFrame(self, fg_color="transparent")
-        config_frame.pack(fill="x", padx=10, pady=(4, 4))
-
-        ctk.CTkLabel(config_frame, text="Alive Light | Addr:").grid(row=0, column=0, padx=(5, 2))
-        ctk.CTkEntry(config_frame, textvariable=self.var_name, width=130).grid(row=0, column=1, padx=2)
-
-        ctk.CTkLabel(config_frame, text="Type:").grid(row=0, column=2, padx=(10, 2))
-        ctk.CTkComboBox(config_frame, variable=self.var_type, values=["uint8", "uint16", "uint32"], width=85).grid(row=0, column=3, padx=2)
-
-        ctk.CTkButton(config_frame, text="X", width=30, fg_color="#C62828", hover_color="#b71c1c", command=self.destroy).grid(row=0, column=4, padx=(15, 5))
-
-        display_frame = ctk.CTkFrame(self, fg_color="transparent")
-        display_frame.pack(fill="x", padx=15, pady=(4, 8))
-
-        self.light = ctk.CTkLabel(display_frame, text="", width=30, height=30, corner_radius=15, fg_color="#424242")
-        self.light.pack(side="left", padx=(10, 15))
-
-        self.status_lbl = ctk.CTkLabel(display_frame, text="Stopped", text_color="gray", font=("Consolas", 14, "bold"))
-        self.status_lbl.pack(side="left")
-
-        ctk.CTkButton(display_frame, text="Read Now", width=80, command=self.execute_read).pack(side="right")
-        ctk.CTkSwitch(display_frame, text="Auto Poll", variable=self.auto_poll, command=self.toggle_poll).pack(side="right", padx=(10, 5))
-        ctk.CTkLabel(display_frame, text="ms").pack(side="right", padx=(0, 5))
-        ctk.CTkEntry(display_frame, textvariable=self.poll_interval, width=50).pack(side="right")
-
-    def cancel_poll_timer(self):
-        timer = getattr(self, "_poll_timer", None)
-        if timer is not None:
-            try:
-                self.after_cancel(timer)
-            except Exception:
-                pass
-            self._poll_timer = None
-
-    def toggle_poll(self):
-        if self.auto_poll.get():
-            if hasattr(self.app, "notify_auto_poll_started"):
-                self.app.notify_auto_poll_started(self)
-            self.execute_read()
-        else:
-            self.cancel_poll_timer()
-            self.light.configure(fg_color="#424242")
-            self.status_lbl.configure(text="Stopped", text_color="gray")
-
-    def execute_read(self, halted_only=False):
-        if not self.winfo_exists():
-            return
-        if not self.auto_poll.get() and not halted_only:
-            self.app.abort_transfers = False
-
-        if self._busy and not halted_only:
-            return
-
-        name = self.var_name.get()
-        addr = self.get_resolved_addr(name)
-        if not addr:
-            self.set_error("Invalid Address")
-            self.auto_poll.set(False)
-            self.cancel_poll_timer()
-            return
-
-        try:
-            req_interval = max(50, int(self.poll_interval.get()))
-        except ValueError:
-            req_interval = 500
-            self.poll_interval.set("500")
-
-        v_type = self.var_type.get()
-        cmd = "mdb" if "8" in v_type else ("mdh" if "16" in v_type else "mdw")
-        self._busy = True
-
-        def _read_task():
-            t_start = time.perf_counter()
-            jtag_ms = 0.0
-            output = None
-            ok = False
-            try:
-                with self.app.jtag_lock:
-                    if getattr(self.app, "abort_transfers", False):
-                        return
-                    t_lock = time.perf_counter()
-                    try:
-                        with OpenOCDSession(timeout=2.0) as ocd:
-                            if halted_only or self.app.target_halted_at_bp:
-                                output = ocd.send(f"{cmd} {addr}")
-                            else:
-                                state = ocd.send("[target current] curstate")
-                                if "halted" in state:
-                                    self.after(0, self.app.disable_all_auto_poll)
-                                    output = ocd.send(f"{cmd} {addr}")
-                                else:
-                                    ocd.send("halt; wait_halt")
-                                    try:
-                                        output = ocd.send(f"{cmd} {addr}")
-                                    finally:
-                                        ocd.send("resume")
-                            ok = bool(output and ":" in output)
-                    except Exception:
-                        ok = False
-                    jtag_ms = (time.perf_counter() - t_lock) * 1000.0
-            finally:
-                cycle_ms = (time.perf_counter() - t_start) * 1000.0
-
-                def _finish_alive():
-                    self._busy = False
-                    if not self.winfo_exists() or getattr(self.app, "abort_transfers", False):
-                        return
-                    if ok and output is not None:
-                        self.process_read(output)
-                    else:
-                        self.set_error("Comm Error")
-                    if not halted_only and hasattr(self.app, "record_refresh_metrics"):
-                        self.app.record_refresh_metrics(
-                            self, name.strip() or addr, req_interval, cycle_ms, jtag_ms, ok
-                        )
-                    if self.auto_poll.get() and not halted_only and not getattr(self.app, "abort_transfers", False):
-                        try:
-                            next_ms = max(50, int(self.poll_interval.get()))
-                        except ValueError:
-                            next_ms = 500
-                        self._poll_timer = self.after(next_ms, self.execute_read)
-
-                self.after(0, _finish_alive)
-
-        threading.Thread(target=_read_task, daemon=True).start()
-
-    def process_read(self, output):
-        if not self.winfo_exists():
-            return
-        match = re.search(r":\s*([0-9a-fA-F]+)", output)
-        if match:
-            val = int(match.group(1), 16)
-            if val > 0:
-                self.light.configure(fg_color="#00E676")
-                self.status_lbl.configure(text=f"TRUE ({val})", text_color="#00E676")
-            else:
-                self.light.configure(fg_color="#424242")
-                self.status_lbl.configure(text="FALSE (0)", text_color="gray")
-        else:
-            self.set_error("Parse Error")
-
-    def set_error(self, msg):
-        if self.winfo_exists():
-            self.light.configure(fg_color="#D50000")
-            self.status_lbl.configure(text=msg, text_color="#D50000")
-
-    def get_state(self):
-        return {
-            "widget_type": "alive_light",
-            "var_name": self.var_name.get(),
-            "var_type": self.var_type.get(),
-            "poll_interval": self.poll_interval.get(),
-        }
-
-    def set_state(self, state):
-        self.var_name.set(state.get("var_name", "system_alive"))
-        self.var_type.set(state.get("var_type", "uint8"))
-        self.poll_interval.set(state.get("poll_interval", "500"))
-        if state.get("auto_poll", False):
-            self.auto_poll.set(True)
-            self.toggle_poll()
