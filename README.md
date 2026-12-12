@@ -1,6 +1,6 @@
 # RISC-V Live Memory Tuner, Telemetry & Hardware Breakpoint Dashboard
 
-A standalone, low-intrusion memory inspection, live parameter tuning, hardware breakpoint/stepping, and telemetry acquisition GUI for embedded processors and FPGA soft-cores.
+A standalone, low-intrusion memory inspection, live parameter tuning, hardware breakpoint/stepping, telemetry acquisition GUI, and **headless MCP (Model Context Protocol) AI verification server** for embedded processors and FPGA soft-cores.
 
 While conceived specifically to overcome the limitations of debugging workflows on **Microchip PolarFire SoC and Mi-V (RISC-V)** soft-cores (such as SoftConsole / Eclipse GDB lockups), the architecture connects directly to **OpenOCD's TCL server (`port 6666`)** and is target-agnostic—functioning with any CPU or core supported by OpenOCD (RISC-V, ARM Cortex-M, ESP32, etc.).
 
@@ -14,10 +14,11 @@ While conceived specifically to overcome the limitations of debugging workflows 
 4. [Firmware Requirements & Best Practices](#4-firmware-requirements--best-practices)
 5. [2D Workspace, Toolbars & Widget Reference](#5-2d-workspace-toolbars--widget-reference)
 6. [OpenOCD Integration & External JTAG Handoff](#6-openocd-integration--external-jtag-handoff)
-7. [Getting Started & Typical Workflows](#7-getting-started--typical-workflows)
-8. [Failure Modes, Edge Cases & Limitations](#8-failure-modes-edge-cases--limitations)
-9. [Roadmap & Future Improvements](#9-roadmap--future-improvements)
-10. [License & Attribution](#10-license--attribution)
+7. [Headless MCP Server & AI-Assisted Verification](#7-headless-mcp-server--ai-assisted-verification)
+8. [Getting Started & Typical Workflows](#8-getting-started--typical-workflows)
+9. [Failure Modes, Edge Cases & Limitations](#9-failure-modes-edge-cases--limitations)
+10. [Roadmap & Future Improvements](#10-roadmap--future-improvements)
+11. [License & Attribution](#11-license--attribution)
 
 ---
 
@@ -38,6 +39,7 @@ This dashboard bypasses GDB entirely and communicates directly with OpenOCD's li
 - **All-in-One ELF/DWARF & C Expression Engine:** Parses `.elf` (DWARF v2–v5), `.map`, and `.lst` files with zero external Python packages—unlocking `struct.field`, multi-dimensional arrays (`matrix[1][3]`), and live pointer dereferencing (`*ptr`, `ptr->field`) with `NULL` and alignment fault guards.
 - **Hardware Breakpoints with Visual Stop/Next-Step Inspection:** Uses native RISC-V hardware triggers (`bp` and `wp`) to catch faults at full clock speed, snapshot all RAM variables, preview upcoming branch/call/return destinations, and execute **Step Over** / **Step Into** with visual confirmation.
 - **Optional GDB-Free `.elf` Target Loading:** Downloads compiled `.elf` `PT_LOAD` segments straight into target RAM (`load_image`), verifies entry memory, and launches from `_start` or halts cleanly at `main()`—eliminating the need to open SoftConsole just to push a debug build into LSRAM/DDR.
+- **Headless MCP Server for AI-Assisted Verification:** Exposes C source/DWARF correlation, live target telemetry, deterministic waveform/step-response/FFT analysis, and policy-gated supervisor tuning over `stdio` to AI coding assistants (VS Code Copilot, Claude Desktop/Code, Cursor)—while keeping breakpoints, stepping, and write permissions strictly under human control.
 
 ---
 
@@ -76,17 +78,19 @@ Although **`Load .elf`** replaces GDB for day-to-day RAM firmware loading, live 
 
 ## 3. Modular Architecture & Symbol Files (.elf, .map, .lst)
 
-The application is split into six focused Python modules with zero external binary dependencies beyond `customtkinter` and `matplotlib`:
+The codebase is organized into eight focused Python modules—keeping the interactive GUI (`customtkinter` + `matplotlib`) cleanly decoupled from the zero-GUI-dependency headless core (`elf_dwarf.py`, `ocd_backend.py`, `waveform_analysis.py`, and `mcp_server.py`):
 
 ```text
 RiscVLiveDebugger/
 ├── RiscVDebugger.py         # Main GUI, capsule toolbars, target loader, Refresh Guard, Read All Auto, layout manager
 ├── ocd_backend.py           # OpenOCD TCP client, console launcher, .map/.lst parsers, RV32IMC step & context engine, ELF loader
 ├── elf_dwarf.py             # Pure-Python ELF32/ELF64 & DWARF (v2-v5) parser and C struct/array/pointer expression planner
+├── waveform_analysis.py     # Pure-Python stats, signal health, step-response solver, radix-2 FFT, and spec verifier
+├── mcp_server.py            # Headless stdio MCP server (11 tools across context, live reads, waveforms & policy-gated writes)
 ├── widgets_telemetry.py     # BaseWidget (2D grid/scroll/orient), ReadMonitor, VarSlider, EnumSelector, Plotter, Loader, AliveLight
 ├── widgets_breakpoints.py   # BaseBreakpointWidget (STOPPED/NEXT inspector, Step Over/Into), BreakOnFunc, BreakOnLine, BreakOnVar
 ├── widgets_roi.py           # RoiCropWidget (2D rectangular region selector, linear formula evaluator & 4x4 target sync)
-├── requirements.txt         # customtkinter, matplotlib
+├── requirements.txt         # customtkinter, matplotlib (optional: mcp for official SDK transport)
 ├── README.md
 ├── LICENSE                  # Apache 2.0
 └── NOTICE
@@ -95,37 +99,46 @@ RiscVLiveDebugger/
 ### System Dataflow
 
 ```text
-+-----------------------------------------------------------------------------------+
-|            RISC-V Live Tuner, Telemetry & Breakpoint GUI (CustomTkinter)          |
-|  [ReadVar] [MemPlotter] [AliveLight] [Slider/Enum/ROI] [BreakOnFunc/Line/Var]     |
-+-----------------------------------------+-----------------------------------------+
-                                          |
-                        Local TCP Socket (Port 6666 / TCL IPC)
-  - Thread-safe Mutex Lock (self.jtag_lock) & Detach/Resume Handoff Guard
++---------------------------------------------+   +-------------------------------------------+
+|   Interactive GUI (CustomTkinter)           |   |   AI Client (VS Code / Claude / Cursor)   |
+|   [Monitors] [Tuners/ROI] [Breakpoints]     |   |   "Verify loop vs spec" / "Analyze buffer"|
++----------------------+----------------------+   +---------------------+---------------------+
+                       |                                                | stdio (JSON-RPC 2.0)
+                       |                                                v
+                       |                          +-------------------------------------------+
+                       |                          |   Headless MCP Server (mcp_server.py)     |
+                       |                          |   + waveform_analysis.py + WritePolicy    |
+                       |                          +---------------------+---------------------+
+                       |                                                |
+                       +-----------------------+------------------------+
+                                               |
+                                               v
+                  Shared Core (elf_dwarf.py + ocd_backend.py / TCP Port 6666)
+  - Thread-safe Mutex Lock & Halted-State Preservation (never resumes human-halted cores)
   - 4-Layer Refresh Guard: Micro-Halt Slicing (<=45 ms) & Duty-Cycle Throttle (<=65%)
   - Hardware Triggers -> Stop/Next-Step Context + Step Over / Step Into + Snapshot
-  - Optional ELF PT_LOAD Target Loader (load_image + entry readback verify)
-                                          |
-+-----------------------------------------v-----------------------------------------+
-|                              OpenOCD Server Process                               |
-|                       (Colorized PowerShell / Console Stream)                     |
-+-----------------------------------------+-----------------------------------------+
-                                          |
-                           JTAG / SWD Hardware Interface
-                           (Microchip FlashPro / FTDI / J-Link)
-                                          |
-+-----------------------------------------v-----------------------------------------+
-|                         Target System (PolarFire FPGA)                            |
-|  +------------------------+                 +----------------------------------+  |
-|  |    Mi-V RISC-V Core    | <---Bus--->     |   Uncached LSRAM / DDR / ITIM    |  |
-|  | (Debug Program Buffer) |                 |   Mapped via .elf / .map / .lst  |  |
-|  +------------------------+                 +----------------------------------+  |
-+-----------------------------------------------------------------------------------+
+  - Optional ELF PT_LOAD Target Loader & Startup-Gated Supervisor Write Rollback
+                                               |
++----------------------------------------------v----------------------------------------------+
+|                                   OpenOCD Server Process                                    |
+|                            (Colorized PowerShell / Console Stream)                          |
++----------------------------------------------+----------------------------------------------+
+                                               |
+                                JTAG / SWD Hardware Interface
+                                (Microchip FlashPro / FTDI / J-Link)
+                                               |
++----------------------------------------------v----------------------------------------------+
+|                              Target System (PolarFire FPGA)                                 |
+|  +-----------------------------+                 +---------------------------------------+  |
+|  |       Mi-V RISC-V Core      | <---Bus--->     |     Uncached LSRAM / DDR / ITIM       |  |
+|  |   (Debug Program Buffer)    |                 |     Mapped via .elf / .map / .lst     |  |
+|  +-----------------------------+                 +---------------------------------------+  |
++---------------------------------------------------------------------------------------------+
 ```
 
 ### Managing `.elf`, `.map`, and `.lst` Without Confusion
 
-The **`SYMBOLS`** capsule supports three compiler artifacts—from a minimal `.map`-only setup up to full DWARF `.elf` inspection—and prevents stale-file mix-ups automatically:
+The **`SYMBOLS`** capsule (and `load_firmware_context` in MCP) supports three compiler artifacts—from a minimal `.map`-only setup up to full DWARF `.elf` inspection—and prevents stale-file mix-ups automatically:
 
 | File Button | Role & What It Unlocks | Redundancy When `.elf` (with `-g`) Is Loaded |
 | :--- | :--- | :--- |
@@ -134,19 +147,19 @@ The **`SYMBOLS`** capsule supports three compiler artifacts—from a minimal `.m
 | **`Load .lst`** | **Optional Disassembly Text:** Parses `objdump -S` listing files for interleaved human-readable assembly mnemonics and `file.c:line` addresses. | Optional once `.elf` is loaded; adds exact `objdump` mnemonic text alongside live RV32IMC instruction decoding. |
 | **`✕` (Clear)** | Clears all loaded symbol tables and snaps Target Mode back to safe `Attach (Running)`. | — |
 
-- **Priority Merging & Build-Mismatch Guard:** When multiple files are loaded, symbols merge deterministically (**`.elf` > `.map` / `.lst`**). The GUI cross-checks file modification timestamps (`> 5 min` skew warning) and shared symbol addresses—prompting to discard stale files immediately if two files belong to different firmware builds.
+- **Priority Merging & Build-Mismatch Guard:** When multiple files are loaded, symbols merge deterministically (**`.elf` > `.map` / `.lst`**). Both the GUI and MCP server cross-check file modification timestamps (`> 5 min` skew warning) and shared symbol addresses—warning or prompting immediately if two files belong to different firmware builds, and auto-reloading when `.elf` is recompiled on disk.
 
-### Supported C Expression Syntax in Widgets
+### Supported C Expression Syntax in Widgets & MCP Tools
 
-| Expression Example | Supported Widgets | Minimum Symbol File Required |
+| Expression Example | Supported Interfaces | Minimum Symbol File Required |
 | :--- | :--- | :--- |
-| `motor_speed` or `0x60000010` | All Read, Write, and Breakpoint widgets | `.map` or `.elf` (or none for raw `0x` hex) |
-| `my_array[3]` or `my_array[0x03]` | All Read, Write, and Watchpoint widgets | `.map` (uses widget `Type` stride) or `.elf` (uses DWARF stride) |
-| `matrix[1][3]`, `cfg.pid.kp`, `sensors[2].val` | All Read, Write, and Watchpoint widgets | **`.elf`** compiled with `-g` (resolves static byte offsets & anonymous unions) |
-| `*ptr`, `*(ptr + 2)` | `Read Var` (`Read Now`, `Auto`, `Read All`, `Align Plots`) | `.map` or **`.elf`** (live two-stage RAM pointer dereference) |
-| `ptr->field`, `ptr[2].gain`, `sys.p_cfg->limit` | `Read Var` (`Read Now`, `Auto`, `Read All`, `Align Plots`) | **`.elf`** compiled with `-g` (live pointer chain with `NULL` & `ALIGN` guards) |
+| `motor_speed` or `0x60000010` | All GUI widgets & MCP read/capture/write tools | `.map` or `.elf` (or none for raw `0x` hex) |
+| `my_array[3]` or `my_array[0x03]` | All GUI widgets & MCP read/capture/write tools | `.map` (uses explicit `Type` stride) or `.elf` (uses DWARF stride) |
+| `matrix[1][3]`, `cfg.pid.kp`, `sensors[2].val` | All GUI widgets & MCP read/capture/write tools | **`.elf`** compiled with `-g` (resolves static byte offsets & anonymous unions) |
+| `*ptr`, `*(ptr + 2)` | GUI `Read Var` & MCP `read_target_values` / `capture_*` / `write_target_values` | `.map` or **`.elf`** (live two-stage RAM pointer dereference) |
+| `ptr->field`, `ptr[2].gain`, `sys.p_cfg->limit` | GUI `Read Var` & MCP `read_target_values` / `capture_*` / `write_target_values` | **`.elf`** compiled with `-g` (live pointer chain with `NULL` & `ALIGN` guards) |
 
-*Pressing `<Return>` after typing a DWARF-backed expression in `Read Var` automatically selects its exact C primitive `Type` (`uint8`..`int32`). Uninitialized (`0x00000000`) or misaligned pointers safely display `NULL` or `ALIGN` without faulting the Mi-V Debug Program Buffer.*
+*Pressing `<Return>` after typing a DWARF-backed expression in `Read Var` (or leaving `var_type="auto"` in MCP tools) automatically selects its exact C primitive type (`uint8`..`int32`, plus `float` in MCP). Uninitialized (`0x00000000`) or misaligned pointers safely report `NULL` or `ALIGN`/`UNALIGNED` without faulting the Mi-V Debug Program Buffer.*
 
 ---
 
@@ -155,7 +168,7 @@ The **`SYMBOLS`** capsule supports three compiler artifacts—from a minimal `.m
 To enable live parameter modification, telemetry acquisition, target `.elf` loading, and hardware breakpoints without unexpected optimization or linker side effects, follow five core rules:
 
 ### 1. Always Declare Monitored & Tuned Variables as `volatile` (Compiler Barrier)
-If a variable is not marked `volatile`, GCC's optimization passes (`-O1`, `-O2`, `-O3`, `-Os`) cache the value inside CPU registers (`s0`–`s11`, `a0`–`a7`) across loop iterations and omit physical memory loads or stores.
+If a variable is not marked `volatile`, GCC's optimization passes (`-O1`, `-O2`, `-O3`, `-Os`) cache the value inside CPU registers (`s0`–`s11`, `a0`–`a7`) across loop iterations and omit physical memory loads or stores. *(Tip: MCP's `query_symbols_and_types` automatically audits DWARF `DW_TAG_volatile_type` qualifiers and C declarations to catch missing `volatile` bugs!)*
 
 ```c
 /* INCORRECT: Compiler may keep value in a CPU register forever */
@@ -173,7 +186,7 @@ Variables must reside permanently in RAM rather than temporarily on the function
 ### 3. Uncached Memory (LSRAM) & Mandatory `(NOLOAD)` for Target `.elf` Loading
 On Microchip Mi-V cores, OpenOCD accesses memory when halted by injecting RISC-V `lw`/`sw` instructions into the **Debug Program Buffer** through the **halted CPU's own Load/Store Unit (LSU)** and L1 D-Cache:
 
-- **CPU-Only Control Variables (Cached RAM Works):** Global `volatile` variables written by the GUI and read exclusively by the CPU remain coherent even in cached RAM.
+- **CPU-Only Control Variables (Cached RAM Works):** Global `volatile` variables written by the GUI/MCP and read exclusively by the CPU remain coherent even in cached RAM.
 - **FPGA Fabric / DMA Monitor Buffers (Uncached LSRAM Mandatory):** Buffers updated directly by **FPGA fabric logic (AXI4 master / DMA)** bypass the CPU's D-Cache and must be placed in **uncached LSRAM** (e.g., `0x60000000`) so the CPU's LSU reads physical RAM directly.
 - **Critical `(NOLOAD)` Rule for `.hex` Generation AND OpenOCD `load_image`:** Always mark uncached telemetry sections `(NOLOAD)` in your linker script (`.ld`) and leave them uninitialized at file scope. This prevents multi-hundred-megabyte address gaps in Libero `.hex` files *and* prevents OpenOCD `load_image` from attempting slow JTAG writes into uninitialized fabric sections during **`Load .elf`**.
 
@@ -331,14 +344,138 @@ Because a single USB JTAG cable (e.g., FlashPro6) cannot be shared simultaneousl
 
 ---
 
-## 7. Getting Started & Typical Workflows
+## 7. Headless MCP Server & AI-Assisted Verification
+
+`mcp_server.py` and `waveform_analysis.py` expose the debugger's ELF/DWARF parser, C expression planner, and OpenOCD TCL telemetry engine over the **Model Context Protocol (`stdio` transport)**. This allows AI coding agents (**VS Code GitHub Copilot Agent**, **Claude Desktop**, **Claude Code**, **Cursor**) to correlate C firmware against system requirements, inspect live or halted target state, capture and post-process waveforms mathematically, and optionally tune bounded supervisor parameters.
+
+### Design Philosophy & Hardware Safety Boundaries
+
+- **Headless & Zero-GUI Dependency:** `mcp_server.py` runs directly on `elf_dwarf.py`, `ocd_backend.py`, and `waveform_analysis.py` without importing `tkinter`, `customtkinter`, or `matplotlib`. It automatically uses the official Python `mcp` SDK (`MCPServer` / `FastMCP`) if installed, and falls back transparently to a built-in zero-dependency Python `stdlib` JSON-RPC 2.0 `stdio` server if `mcp` is not installed.
+- **Human Keeps Control of Breakpoints & Stepping:** Setting hardware triggers, stepping instructions, and resuming execution remain strictly under human control. When you pause the target at a GUI breakpoint and ask the AI for help, `get_target_status` and `read_target_values` inspect `PC`, `RA`, `SP`, C source windows, and RAM variables **in place without ever resuming the halted core**, returning structured `advisory_only` break correlation objects.
+- **Non-SBA Micro-Halt Slicing & Duty-Cycle Guard:** On running non-SBA cores (e.g., PolarFire Mi-V), MCP reads and buffer dumps apply the same micro-halt slicing (`<= 16` scalar reads or `<= 128` block words per `<= 45 ms` halt with a `3 ms` breather) and `<= 65%` JTAG duty-cycle auto-throttling as the GUI.
+- **Server-Side Waveform Store (`capture_id`):** Raw arrays (up to `16,384` samples) stay server-side in memory under a `capture_id` (with optional UTF-8 `.csv` export) rather than flooding LLM context tokens. Capture tools return basic summary stats plus an extrema-preserving 32-point preview, while `analyze_waveform(capture_id, ...)` computes deterministic pure-Python step-response metrics, radix-2 FFT dominant frequencies, and `expected_spec` pass/fail verdicts.
+- **Startup-Controlled Write Gate (AI Cannot Self-Unlock):** Target RAM writes are **disabled by default** (`writes_enabled=False`). Only the human operator can unlock writes at server startup via `--allow-writes` or a JSON policy file (`--policy mcp_write_policy.json`) defining symbol/address allowlists and `[min, max]` clamps. Even when writes are disabled, `write_target_values(..., dry_run=True)` always works so the AI can validate and preview exact OpenOCD `mwb`/`mwh`/`mww` commands safely.
+
+### Summary of the 11 v1 MCP Tools
+
+| # | Tool Name | Group | Mode | Purpose |
+| :--- | :--- | :--- | :--- | :--- |
+| **1** | `load_firmware_context` | A. Context & Code | Setup | Load `.elf` / `.map` / `.lst` / `.cfg`, set C `source_roots`, OpenOCD `host:port`, and `target_hart`. (All args optional; auto-reloads on `.elf` recompile.) |
+| **2** | `get_riscv_config` | A. Context & Code | Read-Only | Parse OpenOCD `.cfg` and query live target/hart names, SMP status, adapter speed, and SBA vs. non-SBA Program Buffer hints. |
+| **3** | `query_symbols_and_types` | A. Context & Code | Read-Only | Search variables, functions, and DWARF structs/unions; resolve C expressions (`cfg.pid.kp`, `ptr->val`, `arr[3]`); audit `volatile` qualifiers & uncached LSRAM sections. |
+| **4** | `inspect_source_context` | A. Context & Code | Read-Only | Read a C source window around a `function_name`, `file.c:line`, or hex `pc_addr` and separate `referenced_global_symbols` from local identifiers. |
+| **5** | `get_target_status` | B. Live Status & Read | Read-Only | Check OpenOCD connection, `curstate`, active hardware triggers, and (if halted) `PC`/`RA`/`SP`, RV32IMC decode, next-step preview, C window, & `advisory_only` break correlation. |
+| **6** | `read_target_values` | B. Live Status & Read | Read-Only | Coherently read `1..32` C expressions with DWARF auto-typing (`uint8`..`int32`, `float`), $Q$-format `frac_bits`, and named `bitfields` (`{"fault": "7:4"}`). |
+| **7** | `capture_memory_buffer` | C. Waveforms & Math | Read-Only | Burst-dump contiguous RAM arrays or circular DMA/ISR ring buffers (unwrapped via `ring_head_expr`) into a `capture_id` + optional `.csv`. |
+| **8** | `capture_time_series` | C. Waveforms & Math | Read-Only | Sample `1..8` C expressions in lockstep over time (`interval_ms >= 50`, JTAG duty-cycle guarded) into a `capture_id` + optional `.csv`. |
+| **9** | `analyze_waveform` | C. Waveforms & Math | Read-Only | Run deterministic post-analysis on `capture_id`: stats, rail clipping/spikes, step response (`overshoot_pct`, `rise_time_10_90_s`, `settling_time_s`, `steady_state_error`, `damping_regime`), Hann-windowed FFT oscillation, and `expected_spec` pass/fail grading. |
+| **10** | `write_target_values` | D. Supervisor Write | Policy-Gated | Atomic `1..16` item write with `dry_run`, `.text`/`.rodata` protection, policy clamping, in-halt readback verification, and pre-write baseline logging. |
+| **11** | `rollback_target_writes` | D. Supervisor Write | Policy-Gated | Restore modified RAM addresses atomically to their pre-session initial baseline (`all_to_initial`) or undo the `last_transaction`. |
+
+---
+
+### Configuring the MCP Server (Client Examples)
+
+#### 1. Quick CLI Smoke Test
+Before registering the server in your AI client, verify that `mcp_server.py` discovers all 11 tools cleanly:
+```bash
+python mcp_server.py --self-test
+```
+*(Optional: `pip install mcp` if you want to run over the official Python MCP SDK transport; otherwise `mcp_server.py` runs out-of-the-box using its built-in zero-dependency `stdlib` JSON-RPC `stdio` server.)*
+
+#### 2. VS Code (GitHub Copilot Agent Mode — `.vscode/mcp.json`)
+Create `.vscode/mcp.json` inside your firmware or debugger workspace (read-only mode by default):
+
+```json
+{
+  "servers": {
+    "riscv-debugger": {
+      "type": "stdio",
+      "command": "python",
+      "args": [
+        "C:/path/to/RiscVLiveDebugger/mcp_server.py",
+        "--ocd-host", "127.0.0.1",
+        "--ocd-port", "6666",
+        "--elf", "${workspaceFolder}/Debug/firmware.elf",
+        "--source-root", "${workspaceFolder}/src"
+      ]
+    }
+  }
+}
+```
+*(Note: `--elf` and `--source-root` are completely optional at startup—you can omit them and either start your debug session manually or let the AI call `load_firmware_context` on demand.)*
+
+#### 3. Claude Desktop (`claude_desktop_config.json`) or Cursor (`.cursor/mcp.json`)
+Add the server under `mcpServers` (shown below on Windows with an explicit Python path and an optional supervisor write policy):
+
+```json
+{
+  "mcpServers": {
+    "riscv-debugger": {
+      "command": "C:/Users/you/AppData/Local/Programs/Python/Python312/python.exe",
+      "args": [
+        "C:/path/to/RiscVLiveDebugger/mcp_server.py",
+        "--ocd-host", "127.0.0.1",
+        "--ocd-port", "6666",
+        "--policy", "C:/path/to/firmware_project/mcp_write_policy.json"
+      ]
+    }
+  }
+}
+```
+
+#### 4. Claude Code CLI
+```bash
+claude mcp add riscv-debugger -- python /path/to/RiscVLiveDebugger/mcp_server.py --ocd-host 127.0.0.1 --ocd-port 6666
+```
+
+#### 5. Optional Supervisor Write Policy (`mcp_write_policy.json`)
+To allow the AI to test bounded parameter adjustments (such as PID gains or setpoints) while strictly protecting all other firmware symbols and address spaces, pass `--policy mcp_write_policy.json`:
+
+```json
+{
+  "writes_enabled": true,
+  "require_allowlist": true,
+  "allowed_symbols": [
+    "pid_cfg.kp",
+    "pid_cfg.ki",
+    "pid_cfg.kd",
+    "motor_target_rpm"
+  ],
+  "denied_symbols": [
+    "safety_*",
+    "fault_*"
+  ],
+  "allowed_address_ranges": [
+    ["0x60000000", "0x6000FFFF"]
+  ],
+  "clamps": {
+    "pid_cfg.kp": [0.0, 5.0],
+    "pid_cfg.ki": {"min": 0.0, "max": 2.0, "action": "clamp"},
+    "motor_target_rpm": {"min": 0, "max": 3000, "action": "reject"}
+  }
+}
+```
+
+#### Example Prompts Once Connected
+- **Requirement vs. Code & Live State Verification:**
+  *"Load `Debug/firmware.elf` with source root `src/`. Audit the control loop variables for missing `volatile` or cache coherency issues, read their live values from OpenOCD, and verify whether `PID_Compute_Step` matches a 1 kHz anti-windup spec."*
+- **Halted Breakpoint Assistance (Human-in-the-Loop):**
+  *"I just hit a hardware watchpoint in the GUI and left the target halted. Check `get_target_status`, inspect the C code around the halted PC, and explain what caused the fault value."*
+- **Waveform Capture & Control-Loop Post-Processing:**
+  *"Capture `step_ring_buf` using `ring_head_expr='step_ring_idx'` at `sample_rate_hz=2000`, save to `captures/step1.csv`, and run `analyze_waveform` against `setpoint=1000` with `max_overshoot_pct=10` and `max_settling_time_s=0.15`. Diagnose any ringing or steady-state error."*
+
+---
+
+## 8. Getting Started & Typical Workflows
 
 ### Prerequisites
 1. **Python 3.8+** installed.
-2. Install required Python packages:
+2. Install required Python packages for the GUI:
    ```bash
    pip install customtkinter matplotlib
    ```
+   *(For headless MCP usage only, zero third-party packages are required; optionally `pip install mcp` for the official MCP SDK wrapper.)*
 3. **OpenOCD & JTAG Drivers:** OpenOCD binary (bundled with SoftConsole or standalone xPack RISC-V OpenOCD) and **Microchip FlashPro Express** / FTDI / J-Link USB drivers.
 
 ### Launching the Dashboard
@@ -357,19 +494,25 @@ python RiscVDebugger.py
 3. Click **Start OpenOCD** (if disconnected) or **Load** (if OpenOCD is already running) and confirm the segment size and `Entry PC` prompt.
 4. When iterating on C code, recompile in your build tool and click **Load** again—the dashboard automatically detects the newer `.elf` timestamp, reloads DWARF symbols/lines, downloads the new image, and restarts execution.
 
----
-
-## 8. Failure Modes, Edge Cases & Limitations
-
-1. **Hardware Watchdog Timers (WDT):** Halting a CPU at a breakpoint—or polling too aggressively with `Read All Auto`—pauses software WDT service loops. Ensure WDT timeouts have ample margin for micro-halts, and disable WDTs during interactive breakpoint stepping.
-2. **CPU Micro-Stutters & Peripheral Read Side-Effects (`Read All Auto`):** On non-SBA cores like `MIV_RV32`, every memory read halts the core briefly via the Debug Program Buffer. Keep global `Read All Auto` at conservative rates (`500–1000+ ms`) on hard real-time control loops, and **never** auto-poll hardware FIFO data registers or clear-on-read interrupt status registers.
-3. **Non-SBA `.elf` Download Speed & Pre-Initialized RAM:** Downloading an `.elf` via the Debug Program Buffer transfers at roughly `15–60 KB/s` depending on JTAG `adapter speed`. Small `32–64 KB` LSRAM builds load in `1–3 s`; multi-hundred-kilobyte DDR builds take longer (timeouts scale automatically up to `180 s`), and target DDR must already be clocked/initialized prior to `load_image`.
-4. **RISC-V Hardware Trigger Slot Limit:** `MIV_RV32` cores typically synthesize `2` to `4` hardware trigger registers (`tdata1`/`tdata2`). Note that **`Step Over`** temporarily borrows `1` free hardware trigger slot when skipping over a function call (`jal`/`jalr`)—if all hardware slots are already armed, disarm one trigger or use **`Step Into`**.
-5. **Zombie OpenOCD Processes:** Closing the GUI window terminates OpenOCD automatically. If Python is force-killed externally, free `port 6666` via `taskkill /F /IM openocd.exe` (Windows) or `pkill openocd` (Linux).
+### Workflow C: Hybrid Human + AI MCP Debugging Session
+1. Start OpenOCD from `RiscVDebugger.py` (or standalone CLI) so TCL `port 6666` is active.
+2. Use the GUI interactively to load `.elf`, watch live plots, or arm hardware breakpoints (`+ Func` / `+ Line` / `+ Var`). *(Tip: Pause `Read All Auto` when running long multi-second MCP `capture_time_series` runs so both processes don't compete for JTAG bandwidth.)*
+3. Ask your MCP-connected AI assistant to audit firmware vs. live RAM values, diagnose a halted breakpoint context, or capture and grade a step-response buffer.
 
 ---
 
-## 9. Roadmap & Future Improvements
+## 9. Failure Modes, Edge Cases & Limitations
+
+1. **Hardware Watchdog Timers (WDT):** Halting a CPU at a breakpoint—or polling too aggressively with `Read All Auto` / `capture_time_series`—pauses software WDT service loops. Ensure WDT timeouts have ample margin for micro-halts, and disable WDTs during interactive breakpoint stepping.
+2. **CPU Micro-Stutters & Peripheral Read Side-Effects:** On non-SBA cores like `MIV_RV32`, every memory read halts the core briefly via the Debug Program Buffer. Keep global `Read All Auto` at conservative rates (`500–1000+ ms`) on hard real-time control loops, and **never** auto-poll hardware FIFO data registers or clear-on-read interrupt status registers.
+3. **Concurrent GUI + MCP Socket Contention:** Because OpenOCD's TCL server (`port 6666`) executes commands sequentially, avoid leaving high-rate GUI `Auto` polling active at the exact same moment the MCP server is executing a `capture_time_series` sweep. When the target is halted at a GUI breakpoint, GUI auto-polling disables automatically and MCP tools safely inspect the halted state without resuming the CPU.
+4. **Non-SBA `.elf` Download Speed & Pre-Initialized RAM:** Downloading an `.elf` via the Debug Program Buffer transfers at roughly `15–60 KB/s` depending on JTAG `adapter speed`. Small `32–64 KB` LSRAM builds load in `1–3 s`; multi-hundred-kilobyte DDR builds take longer (timeouts scale automatically up to `180 s`), and target DDR must already be clocked/initialized prior to `load_image`.
+5. **RISC-V Hardware Trigger Slot Limit:** `MIV_RV32` cores typically synthesize `2` to `4` hardware trigger registers (`tdata1`/`tdata2`). Note that **`Step Over`** temporarily borrows `1` free hardware trigger slot when skipping over a function call (`jal`/`jalr`)—if all hardware slots are already armed, disarm one trigger or use **`Step Into`**.
+6. **Zombie OpenOCD Processes:** Closing the GUI window terminates OpenOCD automatically. If Python is force-killed externally, free `port 6666` via `taskkill /F /IM openocd.exe` (Windows) or `pkill openocd` (Linux).
+
+---
+
+## 10. Roadmap & Future Improvements
 
 ### 1. Non-Halting Mode via System Bus Access (SBA)
 In the **RISC-V External Debug Support Specification**, a Debug Module can access target memory either via **CPU-Mediated Program Buffer execution** or via a dedicated **System Bus Access (SBA)** master:
@@ -384,12 +527,12 @@ In the **RISC-V External Debug Support Specification**, a Debug Module can acces
 
 Adding an optional **"Non-Halting (SBA) Mode"** toggle is planned for third-party RISC-V cores that implement SBA and ARM Cortex-M targets using AHB-AP/AXI-AP.
 
-### 2. Multi-Core Target Selector (PolarFire SoC MSS)
-Adding a per-widget or global **Core Target Selector (`targets riscv.cpu0` – `riscv.cpu4`)** and multi-`.elf`/`.map` association to support Asymmetric Multiprocessing (AMP) and Symmetric Multiprocessing (SMP) clusters on the 5-core PolarFire SoC.
+### 2. Multi-Core GUI Target Selector (PolarFire SoC MSS)
+While `mcp_server.py` already supports per-call and per-session `target_hart` selection (`targets riscv.cpuX`), adding a per-widget or global **Core Target Selector (`targets riscv.cpu0` – `riscv.cpu4`)** and multi-`.elf`/`.map` association in the GUI is planned for Asymmetric Multiprocessing (AMP) and Symmetric Multiprocessing (SMP) clusters on the 5-core PolarFire SoC.
 
 ---
 
-## 10. License & Attribution
+## 11. License & Attribution
 
 This project is licensed under the **Apache License, Version 2.0**. You may freely use, modify, and distribute this software for personal, academic, or commercial purposes.
 
