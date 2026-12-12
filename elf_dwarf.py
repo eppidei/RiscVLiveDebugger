@@ -1,20 +1,50 @@
 # elf_dwarf.py
 """
 Zero-dependency ELF32/ELF64 & DWARF (v2-v5) parser and C expression address planner
-for RISC-V / ARM embedded live telemetry and hardware breakpoint debugging.
+for RISC-V (RV32 / RV64) & ARM embedded live telemetry and hardware breakpoint debugging.
 """
 import os
 import re
 import struct
 import zlib
 
-from ocd_backend import OpenOCDSession  # used only for type hints / doc context if needed
-
 
 _IGNORED_SYM_PREFIXES = (
-    "__", "_start", "_end", "_edata", "_fbss", "_sdata", "_etext",
-    "_heap", "_stack", "_impure", "_global_impure", "_ctype_",
+    "__",
+    "_start",
+    "_end",
+    "_edata",
+    "_fbss",
+    "_ebss",
+    "_sbss",
+    "_sdata",
+    "_sidata",
+    "_etext",
+    "_stext",
+    "_srodata",
+    "_erodata",
+    "_sinit",
+    "_einit",
+    "_heap",
+    "_stack",
+    "_estack",
+    "_sstack",
+    "_gp",
+    "_impure",
+    "_global_impure",
+    "_ctype_",
 )
+
+_IGNORED_EXACT_SYMS = {
+    "gp",
+    "end",
+    "edata",
+    "etext",
+    "heap_start",
+    "heap_end",
+    "stack_top",
+    "stack_bottom",
+}
 
 
 # =========================================================================
@@ -62,7 +92,7 @@ def _read_cstring(buf: bytes, pos: int):
 
 
 # =========================================================================
-# ELF SECTION & SYMBOL TABLE PARSER
+# ELF SECTION & SYMBOL TABLE PARSER (ELF32 & ELF64)
 # =========================================================================
 
 def _extract_elf_sections(data: bytes):
@@ -80,32 +110,50 @@ def _extract_elf_sections(data: bytes):
     endian = "<" if ei_data == 1 else ">"
     byteorder = "little" if ei_data == 1 else "big"
 
+    # ELF32 offset 32..52: e_shoff(I), e_flags(I), e_ehsize(H), e_phentsize(H), e_phnum(H),
+    #                      e_shentsize(H), e_shnum(H), e_shstrndx(H)  -> 2I6H (20 bytes)
+    # ELF64 offset 40..64: e_shoff(Q), e_flags(I), e_ehsize(H), e_phentsize(H), e_phnum(H),
+    #                      e_shentsize(H), e_shnum(H), e_shstrndx(H)  -> QI6H (24 bytes)
     if ei_class == 1:
-        e_shoff, _, _, _, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(f"{endian}I6H", data, 32)
+        e_shoff, _, _, _, _, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(f"{endian}2I6H", data, 32)
+        min_shdr_sz = 40
     else:
-        e_shoff, _, _, _, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(f"{endian}QI4H", data, 40)
+        e_shoff, _, _, _, _, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(f"{endian}QI6H", data, 40)
+        min_shdr_sz = 64
 
-    if e_shoff == 0 or e_shnum == 0:
-        raise ValueError("ELF file contains no section headers.")
+    if e_shoff == 0 or e_shentsize < min_shdr_sz or e_shoff >= len(data):
+        raise ValueError("ELF file contains no valid section header table.")
+
+    def _unpack_shdr(off: int):
+        if ei_class == 1:
+            return struct.unpack_from(f"{endian}10I", data, off)
+        return struct.unpack_from(f"{endian}2I4Q2I2Q", data, off)
+
+    # Support ELF extended section numbering (e_shnum == 0 or e_shstrndx == SHN_XINDEX)
+    if e_shnum == 0 or e_shstrndx == 0xFFFF:
+        if e_shoff + min_shdr_sz > len(data):
+            raise ValueError("Truncated ELF section header 0.")
+        sh0 = _unpack_shdr(e_shoff)
+        if e_shnum == 0:
+            e_shnum = sh0[5]
+        if e_shstrndx == 0xFFFF:
+            e_shstrndx = sh0[6]
+
+    if e_shnum == 0:
+        raise ValueError("ELF file contains zero section headers.")
 
     raw_shdrs = []
     for i in range(e_shnum):
         off = e_shoff + i * e_shentsize
-        if ei_class == 1:
-            sh = struct.unpack_from(f"{endian}10I", data, off)
-            raw_shdrs.append(sh)
-        else:
-            sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_link, sh_info, sh_align, sh_entsize = (
-                struct.unpack_from(f"{endian}2I4Q2I2Q", data, off)
-            )
-            raw_shdrs.append(
-                (sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_link, sh_info, sh_align, sh_entsize)
-            )
+        if off + min_shdr_sz > len(data):
+            break
+        raw_shdrs.append(_unpack_shdr(off))
 
     shstr_data = b""
     if 0 <= e_shstrndx < len(raw_shdrs):
         _, _, _, _, s_off, s_sz, _, _, _, _ = raw_shdrs[e_shstrndx]
-        shstr_data = data[s_off : s_off + s_sz]
+        if 0 <= s_off < len(data):
+            shstr_data = data[s_off : min(len(data), s_off + s_sz)]
 
     sections_by_idx = []
     sections_by_name = {}
@@ -113,18 +161,28 @@ def _extract_elf_sections(data: bytes):
     for idx, sh in enumerate(raw_shdrs):
         sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_link, sh_info, _, sh_entsize = sh
         name, _ = _read_cstring(shstr_data, sh_name)
-        sec_bytes = b"" if sh_type == 8 else data[sh_offset : sh_offset + sh_size]  # 8 = SHT_NOBITS (.bss)
 
-        # Handle SHF_COMPRESSED (0x800) or GNU .zdebug_* sections transparently
+        if sh_type == 8 or sh_size == 0 or sh_offset >= len(data):  # 8 = SHT_NOBITS (.bss)
+            sec_bytes = b""
+        else:
+            sec_bytes = data[sh_offset : min(len(data), sh_offset + sh_size)]
+
+        # Transparently decompress SHF_COMPRESSED (0x800) or GNU .zdebug_* sections
         if sec_bytes and (sh_flags & 0x800):
             ch_sz = 12 if ei_class == 1 else 24
             if len(sec_bytes) >= ch_sz:
                 ch_type = struct.unpack_from(f"{endian}I", sec_bytes, 0)[0]
-                if ch_type == 1:
-                    sec_bytes = zlib.decompress(sec_bytes[ch_sz:])
+                if ch_type == 1:  # ELFCOMPRESS_ZLIB
+                    try:
+                        sec_bytes = zlib.decompress(sec_bytes[ch_sz:])
+                    except zlib.error:
+                        sec_bytes = b""
         elif name.startswith(".zdebug_") and sec_bytes[:4] == b"ZLIB" and len(sec_bytes) >= 12:
-            sec_bytes = zlib.decompress(sec_bytes[12:])
-            name = "." + name[2:]
+            try:
+                sec_bytes = zlib.decompress(sec_bytes[12:])
+                name = "." + name[2:]
+            except zlib.error:
+                sec_bytes = b""
 
         sec_obj = {
             "idx": idx,
@@ -139,7 +197,8 @@ def _extract_elf_sections(data: bytes):
             "data": sec_bytes,
         }
         sections_by_idx.append(sec_obj)
-        sections_by_name[name] = sec_obj
+        if name not in sections_by_name or sec_bytes:
+            sections_by_name[name] = sec_obj
 
     return ei_class, endian, byteorder, sections_by_idx, sections_by_name
 
@@ -155,26 +214,52 @@ def _parse_elf_symtab(ei_class: int, endian: str, sections_by_idx: list):
     exec_ranges = []
     exec_sections = []
     sec_kind = {}
+    non_var_secs = set()
 
     for sec in sections_by_idx:
         flags = sec["flags"]
-        if (flags & 0x4) and sec["size"] > 0:  # SHF_EXECINSTR
+        sname = (sec["name"] or "").lower()
+        if sec["size"] <= 0:
+            continue
+
+        # Exclude TLS (.tdata/.tbss) and stack/heap reservation blocks from automatic C variable discovery
+        if (flags & 0x400) or any(k in sname for k in (".tdata", ".tbss")):  # SHF_TLS
+            non_var_secs.add(sec["idx"])
+            continue
+        if any(k in sname for k in (".heap", ".stack")):
+            non_var_secs.add(sec["idx"])
+            continue
+
+        is_exec = bool(flags & 0x4) or any(
+            k in sname for k in (".entry", ".text", ".init", ".fini", ".ram_code", ".itim", ".fast_code", ".vector")
+        )
+        is_var = bool(flags & 0x2) or any(
+            k in sname
+            for k in (".data", ".bss", ".sdata", ".sbss", ".rodata", ".srodata", ".uncached", "common", ".noinit", ".l2")
+        )
+
+        if is_exec:
             sec_kind[sec["idx"]] = "func"
             exec_ranges.append((sec["addr"], sec["addr"] + sec["size"]))
             if sec["data"]:
                 exec_sections.append((sec["addr"], sec["addr"] + len(sec["data"]), sec["data"]))
-        elif (flags & 0x2) and sec["size"] > 0:  # SHF_ALLOC (RAM / ROM data)
+        elif is_var:
             sec_kind[sec["idx"]] = "var"
 
-    for sec in sections_by_idx:
-        if sec["type"] != 2:  # SHT_SYMTAB
-            continue
+    # Prefer SHT_SYMTAB (2); fall back to SHT_DYNSYM (11) only if .symtab was stripped
+    sym_secs = [s for s in sections_by_idx if s["type"] == 2]
+    if not sym_secs:
+        sym_secs = [s for s in sections_by_idx if s["type"] == 11]
+
+    default_ent_sz = 16 if ei_class == 1 else 24
+
+    for sec in sym_secs:
         str_idx = sec["link"]
         if not (0 <= str_idx < len(sections_by_idx)):
             continue
         strtab = sections_by_idx[str_idx]["data"]
         sym_data = sec["data"]
-        ent_sz = sec["entsize"] or (16 if ei_class == 1 else 24)
+        ent_sz = sec["entsize"] if (sec["entsize"] and sec["entsize"] >= default_ent_sz) else default_ent_sz
 
         for off in range(0, len(sym_data) - ent_sz + 1, ent_sz):
             if ei_class == 1:
@@ -183,21 +268,58 @@ def _parse_elf_symtab(ei_class: int, endian: str, sections_by_idx: list):
                 st_name, st_info, _, st_shndx, st_value, st_size = struct.unpack_from(f"{endian}I2BH2Q", sym_data, off)
 
             # Skip undefined (0) and linker-script absolute constants (SHN_ABS = 0xFFF1)
-            if st_shndx in (0, 0xFFF1) or st_value == 0:
+            if st_shndx in (0, 0xFFF1) or st_value == 0 or st_shndx in non_var_secs:
                 continue
 
             st_bind = st_info >> 4   # 0=LOCAL, 1=GLOBAL, 2=WEAK
-            st_type = st_info & 0xF  # 0=NOTYPE, 1=OBJECT, 2=FUNC, 3=SECTION, 4=FILE
-            if st_type in (3, 4):
+            st_type = st_info & 0xF  # 0=NOTYPE, 1=OBJECT, 2=FUNC, 3=SECTION, 4=FILE, 6=TLS
+            if st_type in (3, 4, 6):
                 continue
 
             sym_name, _ = _read_cstring(strtab, st_name)
-            if not sym_name or sym_name.startswith(_IGNORED_SYM_PREFIXES):
+            if not sym_name:
                 continue
+
+            # Record _start in func_entries/addr_to_func so halted PC banners resolve startup code cleanly
+            if sym_name in ("_start", "__start") and sec_kind.get(st_shndx) == "func":
+                clean_start = st_value & ~1
+                func_entries.setdefault(sym_name, clean_start)
+                for a in range(clean_start, clean_start + min(max(st_size, 4), 0x1000), 2):
+                    addr_to_func.setdefault(a, sym_name)
+                continue
+
+            if sym_name in _IGNORED_EXACT_SYMS or sym_name.startswith(_IGNORED_SYM_PREFIXES):
+                continue
+
+            # Map GCC optimization clones (e.g. foo.constprop.0 / foo.isra.0) in addr_to_func without polluting dropdowns
+            if "." in sym_name:
+                base_fn = sym_name.split(".", 1)[0]
+                if st_type == 2 and st_size > 0 and re.match(r"^[a-zA-Z_]\w*$", base_fn):
+                    clean_c = st_value & ~1
+                    func_entries.setdefault(base_fn, clean_c)
+                    for a in range(clean_c, clean_c + min(st_size, 0x20000), 2):
+                        addr_to_func.setdefault(a, base_fn)
+                continue
+
             if not re.match(r"^[a-zA-Z_]\w*$", sym_name):
                 continue
 
-            kind = "func" if st_type == 2 else ("var" if st_type == 1 else sec_kind.get(st_shndx))
+            if st_type == 2:
+                kind = "func"
+            elif st_type == 1 or st_shndx == 0xFFF2:  # STT_OBJECT or SHN_COMMON
+                kind = "var"
+            elif st_type == 0:
+                sk = sec_kind.get(st_shndx)
+                if sk == "func":
+                    kind = "func"
+                elif sk == "var" and st_size > 0:
+                    # Require st_size > 0 for STT_NOTYPE in data sections to skip linker boundary labels (_ebss = .)
+                    kind = "var"
+                else:
+                    kind = None
+            else:
+                kind = None
+
             if kind is None:
                 continue
 
@@ -207,7 +329,6 @@ def _parse_elf_symtab(ei_class: int, endian: str, sections_by_idx: list):
             if is_global:
                 global_seen.add(sym_name)
 
-            # Clear Thumb LSB if ARM target; RISC-V addresses are already 2-byte aligned
             clean_addr = (st_value & ~1) if kind == "func" else st_value
             norm_addr = f"0x{clean_addr:08X}"
 
@@ -221,11 +342,6 @@ def _parse_elf_symtab(ei_class: int, endian: str, sections_by_idx: list):
             else:
                 var_symbols[sym_name] = norm_addr
 
-    if not var_symbols:
-        var_symbols.update(symbol_table)
-    if not func_symbols:
-        func_symbols.update(symbol_table)
-
     return symbol_table, var_symbols, func_symbols, func_entries, addr_to_func, exec_ranges, exec_sections
 
 
@@ -234,28 +350,65 @@ def _parse_elf_symtab(ei_class: int, endian: str, sections_by_idx: list):
 # =========================================================================
 
 def _addr_in_exec_ranges(addr: int, exec_ranges: list) -> bool:
-    if addr <= 0:
+    if addr <= 0 or addr in (0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
         return False
     if not exec_ranges:
-        return addr < 0xFFFFFFF0
+        return True
     return any(lo <= addr < hi for lo, hi in exec_ranges)
 
 
-def _read_lnct_form(buf: bytes, pos: int, form: int, endian: str, offset_size: int, debug_str: bytes, debug_line_str: bytes):
+def _insn_step_at(addr: int, exec_sections: list, byteorder: str) -> int:
+    """Returns exact 2-byte or 4-byte RISC-V instruction length at addr using loaded .text bytes."""
+    for lo, hi, sec_bytes in exec_sections:
+        if lo <= addr < hi:
+            off = addr - lo
+            if off + 2 <= len(sec_bytes):
+                hw0 = int.from_bytes(sec_bytes[off : off + 2], byteorder)
+                return 2 if (hw0 & 0x3) != 0x3 else 4
+            break
+    return 2
+
+
+def _read_lnct_form(
+    buf: bytes,
+    pos: int,
+    form: int,
+    endian: str,
+    byteorder: str,
+    offset_size: int,
+    debug_str: bytes,
+    debug_line_str: bytes,
+    debug_str_offsets: bytes,
+    str_offsets_base: int,
+):
     if form == 0x08:  # DW_FORM_string
         return _read_cstring(buf, pos)
     if form == 0x0E:  # DW_FORM_strp
-        fmt = f"{endian}{'Q' if offset_size == 8 else 'I'}"
-        s_off = struct.unpack_from(fmt, buf, pos)[0]
+        s_off = int.from_bytes(buf[pos : pos + offset_size], byteorder)
         s, _ = _read_cstring(debug_str, s_off)
         return s, pos + offset_size
     if form == 0x1F:  # DW_FORM_line_strp
-        fmt = f"{endian}{'Q' if offset_size == 8 else 'I'}"
-        s_off = struct.unpack_from(fmt, buf, pos)[0]
+        s_off = int.from_bytes(buf[pos : pos + offset_size], byteorder)
         s, _ = _read_cstring(debug_line_str, s_off)
         return s, pos + offset_size
+    if form in (0x1A, 0x25, 0x26, 0x27, 0x28):  # DW_FORM_strx / strx1..4
+        if form == 0x1A:
+            idx, pos = _read_uleb128(buf, pos)
+        else:
+            sz = form - 0x24
+            idx = int.from_bytes(buf[pos : pos + sz], byteorder)
+            pos += sz
+        s = ""
+        if debug_str_offsets:
+            off_pos = str_offsets_base + idx * offset_size
+            if 0 <= off_pos <= len(debug_str_offsets) - offset_size:
+                s_off = int.from_bytes(debug_str_offsets[off_pos : off_pos + offset_size], byteorder)
+                s, _ = _read_cstring(debug_str, s_off)
+        return s, pos
     if form == 0x0F:  # DW_FORM_udata
         return _read_uleb128(buf, pos)
+    if form == 0x0D:  # DW_FORM_sdata
+        return _read_sleb128(buf, pos)
     if form == 0x0B:  # DW_FORM_data1
         return buf[pos], pos + 1
     if form == 0x05:  # DW_FORM_data2
@@ -266,16 +419,26 @@ def _read_lnct_form(buf: bytes, pos: int, form: int, endian: str, offset_size: i
         return struct.unpack_from(f"{endian}Q", buf, pos)[0], pos + 8
     if form == 0x1E:  # DW_FORM_data16
         return buf[pos : pos + 16], pos + 16
+    if form == 0x17:  # DW_FORM_sec_offset
+        return int.from_bytes(buf[pos : pos + offset_size], byteorder), pos + offset_size
+    if form == 0x19:  # DW_FORM_flag_present
+        return True, pos
+    if form == 0x09:  # DW_FORM_block
+        ln, pos = _read_uleb128(buf, pos)
+        return buf[pos : pos + ln], pos + ln
     raise ValueError(f"Unsupported .debug_line form 0x{form:X}")
 
 
 def _parse_dwarf_lines(
     line_sec: bytes,
     endian: str,
+    byteorder: str,
     default_addr_size: int,
     exec_ranges: list,
+    exec_sections: list,
     debug_str: bytes,
     debug_line_str: bytes,
+    debug_str_offsets: bytes,
     elf_dir: str,
 ):
     lst_table = {}
@@ -322,7 +485,7 @@ def _parse_dwarf_lines(
             pos += offset_size
             prog_start = pos + header_length
 
-            min_inst_len = line_sec[pos]
+            min_inst_len = max(1, line_sec[pos])
             pos += 1
             max_ops_per_inst = 1
             if version >= 4:
@@ -338,6 +501,7 @@ def _parse_dwarf_lines(
             std_op_lens = list(line_sec[pos : pos + max(0, opcode_base - 1)])
             pos += max(0, opcode_base - 1)
 
+            str_off_base = 8 if offset_size == 4 else 16
             dirs = []
             files = []  # list of (basename, full_path_candidate)
 
@@ -353,7 +517,10 @@ def _parse_dwarf_lines(
                 for _ in range(dir_cnt):
                     d_path = ""
                     for ct, fm in dir_fmts:
-                        val, pos = _read_lnct_form(line_sec, pos, fm, endian, offset_size, debug_str, debug_line_str)
+                        val, pos = _read_lnct_form(
+                            line_sec, pos, fm, endian, byteorder, offset_size,
+                            debug_str, debug_line_str, debug_str_offsets, str_off_base,
+                        )
                         if ct == 1 and isinstance(val, str):
                             d_path = val
                     dirs.append(d_path)
@@ -370,7 +537,10 @@ def _parse_dwarf_lines(
                     f_path = ""
                     d_idx = 0
                     for ct, fm in file_fmts:
-                        val, pos = _read_lnct_form(line_sec, pos, fm, endian, offset_size, debug_str, debug_line_str)
+                        val, pos = _read_lnct_form(
+                            line_sec, pos, fm, endian, byteorder, offset_size,
+                            debug_str, debug_line_str, debug_str_offsets, str_off_base,
+                        )
                         if ct == 1 and isinstance(val, str):
                             f_path = val
                         elif ct == 2 and isinstance(val, int):
@@ -399,12 +569,13 @@ def _parse_dwarf_lines(
                 if version >= 5:
                     if 0 <= f_reg < len(files):
                         return files[f_reg]
+                    if f_reg == 1 and len(files) == 1:
+                        return files[0]
                 else:
                     if 1 <= f_reg <= len(files):
                         return files[f_reg - 1]
                 return None
 
-            # Execute line number program state machine
             p = prog_start
             address = 0
             op_index = 0
@@ -429,12 +600,14 @@ def _parse_dwarf_lines(
                     if r_key not in any_best_addr or r_addr < any_best_addr[r_key]:
                         any_best_addr[r_key] = r_addr
 
-                    # Fill 2-byte RV32IMC instruction addresses up to next row so multi-instruction C-line stepping works
+                    # Walk true 2B/4B instruction boundaries up to next DWARF row for multi-instruction C-line stepping
                     nxt_a = seq_rows[i + 1][0] if (i + 1) < len(seq_rows) else end_addr
                     if nxt_a is not None and r_addr < nxt_a <= (r_addr + 256):
-                        for fill_a in range(r_addr + 2, nxt_a, 2):
+                        fill_a = r_addr + _insn_step_at(r_addr, exec_sections, byteorder)
+                        while fill_a < nxt_a:
                             inst_addrs.add(fill_a)
                             addr_to_line.setdefault(fill_a, r_key)
+                            fill_a += _insn_step_at(fill_a, exec_sections, byteorder)
                 seq_rows.clear()
 
             def _emit_row():
@@ -465,14 +638,14 @@ def _parse_dwarf_lines(
                         is_stmt = default_is_stmt
                     elif sub_op == 2:  # DW_LNE_set_address
                         rem = ext_end - p
-                        if rem >= 8 and addr_size == 8:
+                        if rem >= 8 and (addr_size == 8 or rem == 8):
                             address = struct.unpack_from(f"{endian}Q", line_sec, p)[0]
                         elif rem >= 4:
                             address = struct.unpack_from(f"{endian}I", line_sec, p)[0]
                         op_index = 0
                     elif sub_op == 3 and version < 5:  # DW_LNE_define_file
                         f_path, p2 = _read_cstring(line_sec, p)
-                        d_idx, p2 = _read_uleb128(line_sec, p2)
+                        d_idx, _ = _read_uleb128(line_sec, p2)
                         d_str = dirs[d_idx - 1] if 1 <= d_idx <= len(dirs) else ""
                         full_p = os.path.join(d_str, f_path) if (d_str and not os.path.isabs(f_path)) else f_path
                         files.append((os.path.basename(f_path.replace("\\", "/")), full_p))
@@ -567,7 +740,7 @@ def _parse_dwarf_lines(
 
 
 # =========================================================================
-# DWARF .debug_info TYPE & VARIABLE GRAPH PARSER (v2, v3, v4, v5)
+# DWARF .debug_info TYPE, VARIABLE & SUBPROGRAM PARSER (v2, v3, v4, v5)
 # =========================================================================
 
 def _parse_abbrev_table(abbrev_sec: bytes, start_off: int) -> dict:
@@ -669,15 +842,18 @@ def _read_dwarf_form(
         return int.from_bytes(buf[pos : pos + offset_size], byteorder), pos + offset_size
     if form == 0x19:  # DW_FORM_flag_present
         return True, pos
-    if form == 0x1A:  # DW_FORM_strx
+    if form in (0x1A, 0x1F02):  # DW_FORM_strx / DW_FORM_GNU_str_index
         idx, pos = _read_uleb128(buf, pos)
         return ("strx", idx), pos
-    if form in (0x1B, 0x22, 0x23):  # DW_FORM_addrx / loclistx / rnglistx
+    if form in (0x1B, 0x1F01):  # DW_FORM_addrx / DW_FORM_GNU_addr_index
         idx, pos = _read_uleb128(buf, pos)
+        return ("addrx", idx), pos
+    if form in (0x22, 0x23):  # DW_FORM_loclistx / rnglistx
+        _, pos = _read_uleb128(buf, pos)
         return None, pos
     if form == 0x1C:  # DW_FORM_ref_sup4
         return None, pos + 4
-    if form == 0x1D:  # DW_FORM_strp_sup
+    if form in (0x1D, 0x1F20, 0x1F21):  # DW_FORM_strp_sup / GNU_ref_alt / GNU_strp_alt
         return None, pos + offset_size
     if form == 0x1E:  # DW_FORM_data16
         return buf[pos : pos + 16], pos + 16
@@ -695,7 +871,8 @@ def _read_dwarf_form(
         return ("strx", idx), pos + sz
     if form in (0x29, 0x2A, 0x2B, 0x2C):  # DW_FORM_addrx1..4
         sz = form - 0x28
-        return None, pos + sz
+        idx = int.from_bytes(buf[pos : pos + sz], byteorder)
+        return ("addrx", idx), pos + sz
     raise ValueError(f"Unknown DWARF form 0x{form:X}")
 
 
@@ -706,10 +883,7 @@ def _decode_member_offset(val) -> int:
         if not val:
             return 0
         op = val[0]
-        if op == 0x23:  # DW_OP_plus_uconst
-            off, _ = _read_uleb128(val, 1)
-            return off
-        if op == 0x10:  # DW_OP_constu
+        if op in (0x23, 0x10):  # DW_OP_plus_uconst / DW_OP_constu
             off, _ = _read_uleb128(val, 1)
             return off
         if 0x30 <= op <= 0x4F:  # DW_OP_lit0..lit31
@@ -717,13 +891,35 @@ def _decode_member_offset(val) -> int:
     return 0
 
 
-def _decode_static_location_addr(loc_val, addr_size: int, byteorder: str):
-    if isinstance(loc_val, (bytes, bytearray)) and len(loc_val) >= 1 + addr_size:
-        if loc_val[0] == 0x03:  # DW_OP_addr
-            addr = int.from_bytes(loc_val[1 : 1 + addr_size], byteorder)
-            if addr > 0:
-                return addr
-    return None
+def _decode_static_location_addr(loc_val, addr_size: int, byteorder: str, debug_addr: bytes, addr_base: int):
+    if not isinstance(loc_val, (bytes, bytearray)) or not loc_val:
+        return None
+
+    op = loc_val[0]
+    addr = None
+    next_p = 1
+
+    if op == 0x03 and len(loc_val) >= 1 + addr_size:  # DW_OP_addr
+        addr = int.from_bytes(loc_val[1 : 1 + addr_size], byteorder)
+        next_p = 1 + addr_size
+    elif op == 0xA1 and debug_addr:  # DW_OP_addrx (DWARF v5)
+        idx, next_p = _read_uleb128(loc_val, 1)
+        off = addr_base + idx * addr_size
+        if 0 <= off <= len(debug_addr) - addr_size:
+            addr = int.from_bytes(debug_addr[off : off + addr_size], byteorder)
+
+    if addr is None or addr <= 0 or addr in (0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
+        return None
+
+    # Handle optional trailing DW_OP_plus_uconst offset; reject non-address expressions (e.g. DW_OP_stack_value)
+    if next_p < len(loc_val):
+        if loc_val[next_p] == 0x23:  # DW_OP_plus_uconst
+            off_add, end_p = _read_uleb128(loc_val, next_p + 1)
+            if end_p == len(loc_val):
+                return addr + off_add
+        return None
+
+    return addr
 
 
 def _parse_dwarf_types_and_vars(
@@ -732,16 +928,32 @@ def _parse_dwarf_types_and_vars(
     debug_str: bytes,
     debug_line_str: bytes,
     debug_str_offsets: bytes,
+    debug_addr: bytes,
     endian: str,
     byteorder: str,
     default_addr_size: int,
+    exec_ranges: list,
 ):
-    types = {}        # die_offset -> type dict
-    var_decls = {}    # die_offset -> {"name": str, "type_ref": int, "external": bool, "file_scope": bool}
-    var_types = {}    # var_name -> type_ref
-    var_addrs = {}    # var_name -> "0xXXXXXXXX"
+    types = {}            # die_offset -> type dict
+    named_structs = {}    # ("struct"|"union", name) -> complete die_offset
+    var_decls = {}        # die_offset -> {"name", "type_ref", "external", "file_scope"}
+    subprog_decls = {}    # die_offset -> name
+    var_types = {}        # var_name -> type_ref
+    var_type_has_def = set()
+    var_addrs = {}        # var_name -> "0xXXXXXXXX"
+    dwarf_funcs = {}      # func_name -> (entry_addr_int, size_int)
     global_var_names = set()
     abbrev_cache = {}
+
+    # Tracked DWARF attribute IDs:
+    # 0x02=location, 0x03=name, 0x0B=byte_size, 0x0D=bit_size, 0x11=low_pc, 0x12=high_pc,
+    # 0x2F=upper_bound, 0x31=abstract_origin, 0x37=count, 0x38=data_member_location,
+    # 0x3C=declaration, 0x3E=encoding, 0x3F=external, 0x47=specification, 0x49=type,
+    # 0x6B=data_bit_offset, 0x72=str_offsets_base, 0x73=addr_base
+    _WANTED_ATTRS = {
+        0x02, 0x03, 0x0B, 0x0D, 0x11, 0x12, 0x2F, 0x31, 0x37,
+        0x38, 0x3C, 0x3E, 0x3F, 0x47, 0x49, 0x6B, 0x72, 0x73,
+    }
 
     pos = 0
     n = len(info_sec)
@@ -776,9 +988,9 @@ def _parse_dwarf_types_and_vars(
                 pos += 2
                 abbrev_off = int.from_bytes(info_sec[pos : pos + offset_size], byteorder)
                 pos += offset_size
-                if unit_type in (0x04, 0x05):
+                if unit_type in (0x04, 0x05):      # skeleton / split_compile (8B dwo_id)
                     pos += 8
-                elif unit_type in (0x02, 0x06):
+                elif unit_type in (0x02, 0x06):    # type / split_type (8B signature + type_offset)
                     pos += 8 + offset_size
             else:
                 abbrev_off = int.from_bytes(info_sec[pos : pos + offset_size], byteorder)
@@ -791,6 +1003,7 @@ def _parse_dwarf_types_and_vars(
             abbrevs = abbrev_cache[abbrev_off]
 
             str_offsets_base = 8 if offset_size == 4 else 16
+            addr_base = 8 if addr_size == 4 else 16
 
             def _resolve_str(val):
                 if isinstance(val, str):
@@ -803,7 +1016,15 @@ def _parse_dwarf_types_and_vars(
                         return s
                 return None
 
-            # Stack entries: (tag, die_offset)
+            def _resolve_addr(val):
+                if isinstance(val, int):
+                    return val
+                if isinstance(val, tuple) and val[0] == "addrx" and debug_addr:
+                    off_pos = addr_base + val[1] * addr_size
+                    if 0 <= off_pos <= len(debug_addr) - addr_size:
+                        return int.from_bytes(debug_addr[off_pos : off_pos + addr_size], byteorder)
+                return None
+
             parent_stack = []
             p = pos
 
@@ -812,7 +1033,11 @@ def _parse_dwarf_types_and_vars(
                 code, p = _read_uleb128(info_sec, p)
                 if code == 0:
                     if parent_stack:
-                        parent_stack.pop()
+                        popped_tag, popped_off = parent_stack.pop()
+                        if popped_tag in (0x13, 0x17) and popped_off in types:
+                            st_obj = types[popped_off]
+                            if st_obj.get("name") and not st_obj.get("declaration") and st_obj.get("members"):
+                                named_structs[(st_obj["kind"], st_obj["name"])] = popped_off
                     continue
 
                 entry = abbrevs.get(code)
@@ -826,22 +1051,26 @@ def _parse_dwarf_types_and_vars(
                         info_sec, p, at_form, imp_val, endian, byteorder,
                         addr_size, offset_size, version, cu_start, debug_str, debug_line_str,
                     )
-                    if at_name in (0x03, 0x49, 0x0B, 0x3E, 0x38, 0x6B, 0x0D, 0x37, 0x2F, 0x02, 0x3F, 0x47, 0x31, 0x72):
+                    if at_name in _WANTED_ATTRS:
                         attrs[at_name] = val
 
-                if tag == 0x11 and 0x72 in attrs and isinstance(attrs[0x72], int):  # DW_TAG_compile_unit + DW_AT_str_offsets_base
-                    str_offsets_base = attrs[0x72]
+                if tag in (0x11, 0x4A):  # DW_TAG_compile_unit / skeleton_unit
+                    if isinstance(attrs.get(0x72), int):
+                        str_offsets_base = attrs[0x72]
+                    if isinstance(attrs.get(0x73), int):
+                        addr_base = attrs[0x73]
 
                 name = _resolve_str(attrs.get(0x03))
                 t_ref_raw = attrs.get(0x49)
                 t_ref = t_ref_raw[1] if (isinstance(t_ref_raw, tuple) and t_ref_raw[0] == "ref") else None
                 byte_sz = attrs.get(0x0B) if isinstance(attrs.get(0x0B), int) else None
+                is_decl = bool(attrs.get(0x3C))
                 parent_tag, parent_off = parent_stack[-1] if parent_stack else (0, None)
-                in_subprogram = any(pt in (0x2E, 0x1D) for pt, _ in parent_stack)  # subprogram / inlined_subroutine
+                in_subprogram = any(pt in (0x2E, 0x1D) for pt, _ in parent_stack)
 
                 # 1. Base & Enum Types
-                if tag in (0x24, 0x04):  # DW_TAG_base_type / DW_TAG_enumeration_type
-                    enc = attrs.get(0x3E, 0)  # DW_AT_encoding (4=float, 5/6=signed, 7/8=unsigned, 2=bool)
+                if tag in (0x24, 0x04):
+                    enc = attrs.get(0x3E, 0)
                     types[die_off] = {
                         "kind": "base",
                         "name": name or ("enum" if tag == 0x04 else "int"),
@@ -851,7 +1080,7 @@ def _parse_dwarf_types_and_vars(
                     }
 
                 # 2. Qualifiers & Typedefs
-                elif tag in (0x16, 0x26, 0x35, 0x37):  # typedef, const, volatile, restrict
+                elif tag in (0x16, 0x26, 0x35, 0x37):
                     types[die_off] = {
                         "kind": "qualifier",
                         "name": name,
@@ -859,7 +1088,7 @@ def _parse_dwarf_types_and_vars(
                     }
 
                 # 3. Pointer Type
-                elif tag == 0x0F:  # DW_TAG_pointer_type
+                elif tag == 0x0F:
                     types[die_off] = {
                         "kind": "pointer",
                         "byte_size": byte_sz or addr_size or default_addr_size,
@@ -867,43 +1096,73 @@ def _parse_dwarf_types_and_vars(
                     }
 
                 # 4. Array Type & Subrange Bounds
-                elif tag == 0x01:  # DW_TAG_array_type
+                elif tag == 0x01:
                     types[die_off] = {
                         "kind": "array",
                         "target": t_ref,
                         "dims": [],
                     }
-                elif tag == 0x21 and parent_tag == 0x01 and parent_off in types:  # DW_TAG_subrange_type
-                    cnt = attrs.get(0x37)  # DW_AT_count
+                elif tag == 0x21 and parent_tag == 0x01 and parent_off in types:
+                    cnt = attrs.get(0x37)
                     if not isinstance(cnt, int):
-                        ub = attrs.get(0x2F)  # DW_AT_upper_bound
+                        ub = attrs.get(0x2F)
                         cnt = (ub + 1) if isinstance(ub, int) and ub >= 0 else None
                     types[parent_off]["dims"].append(cnt)
 
                 # 5. Struct & Union Types + Members
-                elif tag in (0x13, 0x17):  # DW_TAG_structure_type / DW_TAG_union_type
+                elif tag in (0x13, 0x17):
                     types[die_off] = {
                         "kind": "struct" if tag == 0x13 else "union",
                         "name": name,
                         "byte_size": byte_sz or 0,
-                        "members": [],  # list of (member_name_or_None, byte_offset, member_type_ref, bit_size)
+                        "declaration": is_decl,
+                        "members": [],
                     }
-                elif tag == 0x0D and parent_tag in (0x13, 0x17) and parent_off in types:  # DW_TAG_member
+                elif tag == 0x0D and parent_tag in (0x13, 0x17) and parent_off in types:
                     if 0x38 in attrs:
                         m_off = _decode_member_offset(attrs[0x38])
-                    elif 0x6B in attrs and isinstance(attrs[0x6B], int):  # DW_AT_data_bit_offset
+                    elif 0x6B in attrs and isinstance(attrs[0x6B], int):
                         m_off = max(0, attrs[0x6B]) // 8
                     else:
                         m_off = 0
                     bit_sz = attrs.get(0x0D) if isinstance(attrs.get(0x0D), int) else None
                     types[parent_off]["members"].append((name, m_off, t_ref, bit_sz))
 
-                # 6. Global & Static RAM Variables
-                elif tag == 0x34:  # DW_TAG_variable
-                    spec_raw = attrs.get(0x47) or attrs.get(0x31)  # DW_AT_specification / abstract_origin
+                # 6. Subprograms (fallback function discovery if .symtab was stripped)
+                elif tag == 0x2E:
+                    spec_raw = attrs.get(0x47) or attrs.get(0x31)
+                    spec_off = spec_raw[1] if (isinstance(spec_raw, tuple) and spec_raw[0] == "ref") else None
+                    if not name and spec_off in subprog_decls:
+                        name = subprog_decls[spec_off]
+                    if name:
+                        subprog_decls[die_off] = name
+                    low_pc = _resolve_addr(attrs.get(0x11))
+                    if (
+                        name
+                        and low_pc
+                        and _addr_in_exec_ranges(low_pc, exec_ranges)
+                        and not name.startswith(_IGNORED_SYM_PREFIXES)
+                        and re.match(r"^[a-zA-Z_]\w*$", name)
+                    ):
+                        high_raw = attrs.get(0x12)
+                        fn_sz = 0
+                        if isinstance(high_raw, int):
+                            # In DWARF v4+, DW_FORM_data* high_pc is a byte length; DW_FORM_addr is an end address
+                            fn_sz = (high_raw - low_pc) if high_raw >= low_pc else high_raw
+                        elif isinstance(high_raw, tuple) and high_raw[0] == "addrx":
+                            hi_a = _resolve_addr(high_raw)
+                            if hi_a and hi_a > low_pc:
+                                fn_sz = hi_a - low_pc
+                        dwarf_funcs[name] = (low_pc & ~1, max(0, fn_sz))
+
+                # 7. Global & Static RAM Variables
+                elif tag == 0x34:
+                    spec_raw = attrs.get(0x47) or attrs.get(0x31)
                     spec_off = spec_raw[1] if (isinstance(spec_raw, tuple) and spec_raw[0] == "ref") else None
                     is_ext = bool(attrs.get(0x3F))
-                    static_addr = _decode_static_location_addr(attrs.get(0x02), addr_size, byteorder)
+                    static_addr = _decode_static_location_addr(
+                        attrs.get(0x02), addr_size, byteorder, debug_addr, addr_base
+                    )
 
                     if spec_off and spec_off in var_decls:
                         decl = var_decls[spec_off]
@@ -919,10 +1178,19 @@ def _parse_dwarf_types_and_vars(
                         "file_scope": not in_subprogram,
                     }
 
-                    # Ignore local stack/register variables inside functions unless backed by a static RAM address
-                    if name and t_ref is not None and (not in_subprogram or is_ext or static_addr is not None):
-                        if is_ext or name not in global_var_names:
+                    if (
+                        name
+                        and t_ref is not None
+                        and not name.startswith(_IGNORED_SYM_PREFIXES)
+                        and name not in _IGNORED_EXACT_SYMS
+                        and (not in_subprogram or is_ext or static_addr is not None)
+                    ):
+                        is_def = (not is_decl) or (static_addr is not None)
+                        # Never let an extern header forward-declaration overwrite a real variable definition
+                        if is_def or (name not in var_type_has_def and (is_ext or name not in global_var_names)):
                             var_types[name] = t_ref
+                            if is_def:
+                                var_type_has_def.add(name)
                             if is_ext:
                                 global_var_names.add(name)
                         if static_addr is not None and (is_ext or name not in var_addrs):
@@ -935,7 +1203,18 @@ def _parse_dwarf_types_and_vars(
 
         pos = cu_end
 
-    return types, var_types, var_addrs
+    # Link forward-declared opaque structs/unions to their full definitions across compilation units
+    if named_structs:
+        for t in types.values():
+            if t["kind"] in ("struct", "union") and (t.get("declaration") or not t.get("members")):
+                full_off = named_structs.get((t["kind"], t.get("name")))
+                if full_off is not None and full_off in types:
+                    full_t = types[full_off]
+                    t["byte_size"] = full_t["byte_size"]
+                    t["members"] = full_t["members"]
+                    t["declaration"] = False
+
+    return types, var_types, var_addrs, dwarf_funcs
 
 
 # =========================================================================
@@ -988,7 +1267,6 @@ def find_struct_member(types: dict, struct_type: dict, field_name: str, depth: i
     for m_name, m_off, m_tref, m_bits in struct_type.get("members", []):
         if m_name == field_name:
             return m_off, m_tref, m_bits
-    # Search inside anonymous nested structs/unions
     for m_name, m_off, m_tref, _ in struct_type.get("members", []):
         if not m_name and m_tref is not None:
             sub_t, _ = unwrap_dwarf_type(types, m_tref)
@@ -1019,7 +1297,7 @@ def dwarf_type_to_widget_type(types: dict, type_ref):
 
 
 def read_elf_insn_word(elf_info: dict, pc_int: int):
-    """Reads a 16-bit or 32-bit RV32IMC instruction word directly from loaded .elf .text bytes."""
+    """Reads a 16-bit or 32-bit RISC-V instruction word directly from loaded .elf .text bytes."""
     if not elf_info or pc_int is None:
         return None, 4
     byteorder = elf_info.get("byteorder", "little")
@@ -1035,7 +1313,8 @@ def read_elf_insn_word(elf_info: dict, pc_int: int):
                     return hw0 | (hw1 << 16), 4
     return None, 4
 
-def _extract_elf_load_metadata(data: bytes, func_symbols: dict) -> dict:
+
+def _extract_elf_load_metadata(data: bytes, func_symbols: dict, func_entries: dict = None) -> dict:
     """Extracts ELF header entry point (e_entry) and PT_LOAD program segments for OpenOCD load_image."""
     ei_class = data[4]
     endian = "<" if data[5] == 1 else ">"
@@ -1080,10 +1359,12 @@ def _extract_elf_load_metadata(data: bytes, func_symbols: dict) -> dict:
                 elif p_memsz > 0:
                     noload_segments.append({"paddr": p_paddr, "vaddr": p_vaddr, "memsz": p_memsz})
 
-    # Clear Thumb bit on EM_ARM (40); RISC-V (243) entry points are already 2-byte aligned
     entry_pc = (e_entry & ~1) if e_machine == 40 else e_entry
     if entry_pc == 0:
         for cand_sym in ("_start", "Reset_Handler", "__start", "entry", "main"):
+            if func_entries and cand_sym in func_entries:
+                entry_pc = func_entries[cand_sym]
+                break
             if func_symbols and cand_sym in func_symbols:
                 entry_pc = int(func_symbols[cand_sym], 16)
                 break
@@ -1116,6 +1397,7 @@ def _extract_elf_load_metadata(data: bytes, func_symbols: dict) -> dict:
         "is_loadable": is_loadable,
     }
 
+
 def parse_elf_file(filepath: str) -> dict:
     """
     Parses an ELF32/ELF64 firmware binary and returns a unified dictionary containing:
@@ -1141,6 +1423,7 @@ def parse_elf_file(filepath: str) -> dict:
     debug_str = sections_by_name.get(".debug_str", {}).get("data", b"")
     debug_line_str = sections_by_name.get(".debug_line_str", {}).get("data", b"")
     debug_str_offsets = sections_by_name.get(".debug_str_offsets", {}).get("data", b"")
+    debug_addr = sections_by_name.get(".debug_addr", {}).get("data", b"")
     debug_line = sections_by_name.get(".debug_line", {}).get("data", b"")
     debug_info = sections_by_name.get(".debug_info", {}).get("data", b"")
     debug_abbrev = sections_by_name.get(".debug_abbrev", {}).get("data", b"")
@@ -1149,19 +1432,28 @@ def parse_elf_file(filepath: str) -> dict:
 
     if debug_line:
         lst_table, addr_to_line, line_to_src, sorted_addrs = _parse_dwarf_lines(
-            debug_line, endian, default_addr_size, exec_ranges, debug_str, debug_line_str, elf_dir
+            debug_line, endian, byteorder, default_addr_size,
+            exec_ranges, exec_sections, debug_str, debug_line_str, debug_str_offsets, elf_dir,
         )
     else:
         lst_table, addr_to_line, line_to_src, sorted_addrs = {}, {}, {}, []
 
     if debug_info and debug_abbrev:
-        types, var_types, dwarf_var_addrs = _parse_dwarf_types_and_vars(
-            debug_info, debug_abbrev, debug_str, debug_line_str, debug_str_offsets,
-            endian, byteorder, default_addr_size,
+        types, var_types, dwarf_var_addrs, dwarf_funcs = _parse_dwarf_types_and_vars(
+            debug_info, debug_abbrev, debug_str, debug_line_str, debug_str_offsets, debug_addr,
+            endian, byteorder, default_addr_size, exec_ranges,
         )
         for vname, vaddr in dwarf_var_addrs.items():
             var_symbols.setdefault(vname, vaddr)
             symbol_table.setdefault(vname, vaddr)
+        for fname, (faddr, fsz) in dwarf_funcs.items():
+            fhex = f"0x{faddr:08X}"
+            func_symbols.setdefault(fname, fhex)
+            symbol_table.setdefault(fname, fhex)
+            func_entries.setdefault(fname, faddr)
+            if fsz > 0:
+                for a in range(faddr, faddr + min(fsz, 0x20000), 2):
+                    addr_to_func.setdefault(a, fname)
     else:
         types, var_types = {}, {}
 
@@ -1176,7 +1468,7 @@ def parse_elf_file(filepath: str) -> dict:
         "sorted_addrs": sorted_addrs,
     }
 
-    load_meta = _extract_elf_load_metadata(data, func_symbols)
+    load_meta = _extract_elf_load_metadata(data, func_symbols, func_entries)
 
     res = {
         "filepath": filepath,
@@ -1203,7 +1495,7 @@ def parse_elf_file(filepath: str) -> dict:
 # C EXPRESSION PARSER & STATIC / DYNAMIC POINTER ADDRESS PLANNER
 # =========================================================================
 
-_TOK_RE = re.compile(r"\s*(->|\.|\[|\]|\(|\)|\*|\+|-|0[xX][0-9a-fA-F]+|\d+|[a-zA-Z_]\w*)")
+_TOK_RE = re.compile(r"\s*(->|\.|\[|\]|\(|\)|\*|&|\+|-|0[xX][0-9a-fA-F]+|\d+|[a-zA-Z_]\w*)")
 
 
 def _tokenize_c_expr(expr: str):
@@ -1246,6 +1538,9 @@ class _ExprParser:
         return node
 
     def parse_unary(self):
+        if self.peek() == "&":
+            self.pop("&")
+            return self.parse_unary()
         if self.peek() == "*":
             self.pop("*")
             return ("deref", self.parse_unary())
@@ -1253,7 +1548,8 @@ class _ExprParser:
             self.pop("-")
             sub = self.parse_unary()
             if sub[0] == "int":
-                return ("int", -sub[1])
+                raw_s = f"-{sub[2]}" if len(sub) > 2 else str(-sub[1])
+                return ("int", -sub[1], raw_s)
             raise ValueError("Unary '-' is only valid on integer constants.")
         return self.parse_postfix()
 
@@ -1334,16 +1630,7 @@ def plan_c_expression(
     elf_info: dict = None,
 ):
     """
-    Compiles a C variable / array / struct / pointer expression into an execution plan:
-      {
-        'expr': str,
-        'base_addr': int,
-        'steps': [('add', off) | ('deref', ptr_bytes, label), ...],
-        'is_static': bool,
-        'static_addr': '0xXXXXXXXX' | None,
-        'suggested_type': 'uint8'|'uint16'|'uint32'|'int8'|'int16'|'int32'|None,
-        'bit_size': int | None,
-      }
+    Compiles a C variable / array / struct / pointer expression into an execution plan.
     Returns (plan_or_None, error_or_tip_or_None).
     """
     raw = (expr or "").strip()
@@ -1356,7 +1643,6 @@ def plan_c_expression(
     has_dwarf_types = bool(types and var_types)
     ptr_default_sz = (elf_info or {}).get("addr_size", 4)
 
-    # Fast path for plain symbol or plain hex literal
     direct = _lookup_symbol_hex(raw, symbol_table, var_symbols, func_symbols)
     if direct:
         t_ref = var_types.get(raw)
@@ -1426,7 +1712,6 @@ def plan_c_expression(
             base_a, steps, t_ref, _ = _eval_lvalue(lhs)
             delta_elems = rhs[1] if op == "+" else -rhs[1]
             t_unw, _ = unwrap_dwarf_type(types, t_ref)
-            # *(ptr + 2) dereferences ptr first, then advances by 2 pointed-to elements
             if t_unw and t_unw["kind"] == "pointer":
                 psz = t_unw.get("byte_size", ptr_default_sz)
                 steps.append(("deref", psz, raw))
@@ -1437,14 +1722,12 @@ def plan_c_expression(
                 stride = get_dwarf_type_size(types, t_unw.get("target"))
                 _append_offset_step(steps, delta_elems * stride)
                 return base_a, steps, t_unw.get("target"), None
-            # .map fallback for *(ptr + N): dereference pointer symbol, then step by widget elem_bytes
             steps.append(("deref", ptr_default_sz, raw))
             _append_offset_step(steps, delta_elems * elem_bytes)
             return base_a, steps, None, None
 
         if kind == "deref":
             sub = node[1]
-            # *(ptr + 2) already dereferenced in binop above
             if sub[0] == "binop":
                 return _eval_lvalue(sub)
             base_a, steps, t_ref, _ = _eval_lvalue(sub)
@@ -1461,7 +1744,6 @@ def plan_c_expression(
                         return base_a, steps, -id(synth), None
                     return base_a, steps, t_unw.get("target"), None
                 raise LookupError(f"Type Error: Cannot dereference non-pointer '{raw}' (type is {t_unw['kind']}).")
-            # .map-only fallback: allow *my_ptr (32-bit pointer dereference)
             steps.append(("deref", ptr_default_sz, raw))
             return base_a, steps, None, None
 
@@ -1501,7 +1783,6 @@ def plan_c_expression(
 
                 raise LookupError(f"Type Error: '{raw}' indexes a non-array/non-pointer ({t_unw['kind']}).")
 
-            # .map-only fallback: 1D array indexing uses widget Type byte width
             if sub[0] == "index":
                 raise LookupError(_missing_dwarf_tip("multi-dimensional array strides"))
             _append_offset_step(steps, idx * max(1, int(elem_bytes)))
@@ -1577,13 +1858,7 @@ def plan_c_expression(
 
 
 def execute_address_plan(plan: dict, ocd, final_align: int = 1):
-    """
-    Executes an address plan over an already-halted OpenOCDSession:
-      - Returns (final_addr_hex, None) on success
-      - Returns (None, "NULL") if an intermediate pointer in RAM is 0x00000000
-      - Returns (None, "UNALIGNED") if a pointer/target address violates RISC-V alignment
-      - Returns (None, "ERR") on JTAG communication parse failure
-    """
+    """Executes an address plan over an already-halted OpenOCDSession."""
     if not plan:
         return None, "ERR"
     if plan["is_static"]:
