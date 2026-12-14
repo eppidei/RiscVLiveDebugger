@@ -15,6 +15,7 @@ import matplotlib
 matplotlib.use("TkAgg")
 
 from ocd_backend import (
+    AUTO_HART_LABEL,
     OpenOCDSession,
     start_openocd_console,
     stop_openocd_console,
@@ -23,6 +24,13 @@ from ocd_backend import (
     set_session_detached,
     set_active_elf_info,
     set_active_lst_meta,
+    normalize_hart_spec,
+    set_hart_event_callback,
+    set_requested_target_hart,
+    get_requested_target_hart,
+    get_effective_target_hart,
+    clear_openocd_target_cache,
+    probe_openocd_targets,
     parse_map_file,
     parse_lst_file_detailed,
     load_elf_to_target,
@@ -176,10 +184,21 @@ class ModernOpenOCD_GUI(ctk.CTk):
         self.ocd_exe_path = ctk.StringVar()
         self.ocd_cfg_path = ctk.StringVar()
 
+        self.DEFAULT_HART_CHOICES = [AUTO_HART_LABEL, "hart0", "hart1", "hart2", "hart3", "hart4"]
+        self.target_hart_var = ctk.StringVar(value=AUTO_HART_LABEL)
+        self._known_ocd_targets = []
+        self._last_hart_evt = None
+        self._hart_probe_busy = False
+        self._suppress_hart_cb = False
+        self._cfg_has_smp = False
+        self._closing = False
+
         self.protocol("WM_DELETE_WINDOW", self.on_closing)
 
         self.build_ui()
-        self.log_msg("Ready. Load a .map file (and optional .lst file for Break on Line).")
+        set_hart_event_callback(self._schedule_backend_hart_event)
+        self.log_msg("Ready. Load a .elf or .map file (and optional .lst file for Break on Line).")
+        self.after(300, lambda: self.probe_target_harts(silent_if_offline=True))
 
     def _tip(self, widget, text: str):
         tp = ToolTip(widget, text)
@@ -347,6 +366,79 @@ class ModernOpenOCD_GUI(ctk.CTk):
         )
 
         self._update_target_mode_ui()
+
+        # Sub-row 1 inside ocd_frame: Global Target Hart Selector & Live Status Indicator
+        hart_bar = ctk.CTkFrame(ocd_frame, fg_color="transparent")
+        hart_bar.grid(row=1, column=0, columnspan=next_col + 1, sticky="ew", padx=(10, 8), pady=(0, 5))
+
+        ctk.CTkLabel(
+            hart_bar, text="TARGET HART", font=("Consolas", 10, "bold"), text_color="#80CBC4"
+        ).pack(side="left", padx=(0, 6))
+
+        sep_hart = ctk.CTkFrame(hart_bar, width=1, height=16, fg_color="#333333")
+        sep_hart.pack(side="left", padx=(0, 8), pady=2)
+
+        ctk.CTkLabel(hart_bar, text="Select:", font=("Consolas", 11)).pack(side="left", padx=(0, 4))
+
+        self.hart_combo = ctk.CTkComboBox(
+            hart_bar,
+            variable=self.target_hart_var,
+            values=self.DEFAULT_HART_CHOICES,
+            width=195,
+            height=24,
+            font=("Consolas", 11),
+            command=self._on_hart_selected,
+        )
+        self.hart_combo.pack(side="left", padx=(0, 5))
+        hart_entry = getattr(self.hart_combo, "_entry", None)
+        if hart_entry is not None:
+            hart_entry.bind("<Return>", self._on_hart_entry_commit, add="+")
+            hart_entry.bind("<FocusOut>", self._on_hart_entry_commit, add="+")
+        self._tip(
+            self.hart_combo,
+            "Global Target Hart / Core:\n"
+            "• Auto (OCD Current): Uses OpenOCD's currently active target.\n"
+            "• Or select/type a discovered target name (e.g. MPFS.hart1_u54_1, riscv.cpu0) or hart index (0..4, hart1).\n"
+            "• Graceful Fallback: If a requested hart/index is missing on the connected device, "
+            "automatically recovers to OpenOCD's active target without failing reads/writes.",
+        )
+
+        self.btn_probe_harts = ctk.CTkButton(
+            hart_bar,
+            text="⟳ Probe",
+            width=68,
+            height=24,
+            fg_color="#37474F",
+            hover_color="#263238",
+            font=("Consolas", 11),
+            command=lambda: self.probe_target_harts(silent_if_offline=False, user_switched=False),
+        )
+        self.btn_probe_harts.pack(side="left", padx=(0, 8))
+        self._tip(self.btn_probe_harts, "Query live OpenOCD targets/harts and refresh active hart status")
+
+        self.hart_indicator_badge = ctk.CTkLabel(
+            hart_bar,
+            text=" ○ HART: Auto (Offline) ",
+            font=("Consolas", 11, "bold"),
+            fg_color="#2A2E33",
+            text_color="#90A4AE",
+            corner_radius=5,
+            height=24,
+        )
+        self.hart_indicator_badge.pack(side="left", padx=(0, 8))
+        self._hart_badge_tip = self._tip(
+            self.hart_indicator_badge,
+            "OpenOCD not connected yet. Start OpenOCD (or click '⟳ Probe' if external OpenOCD is running).",
+        )
+
+        self.hart_hint_lbl = ctk.CTkLabel(
+            hart_bar,
+            text="Global target for reads, writes & breakpoints",
+            font=("Consolas", 10),
+            text_color="#78909C",
+            anchor="e",
+        )
+        self.hart_hint_lbl.pack(side="right", padx=(4, 2))
 
         # =====================================================================
         # BAR 2: SYMBOLS  |  LIVE SYNC  |  LAYOUT
@@ -1832,9 +1924,272 @@ class ModernOpenOCD_GUI(ctk.CTk):
             self.ocd_exe_path.set(fp)
 
     def browse_cfg(self):
-        fp = filedialog.askopenfilename(title="Select main OpenOCD .cfg", filetypes=[("Config Files", "*.cfg"), ("All Files", "*.*")])
+        fp = filedialog.askopenfilename(
+            title="Select main OpenOCD .cfg",
+            filetypes=[("Config Files", "*.cfg"), ("All Files", "*.*")],
+        )
         if fp:
             self.ocd_cfg_path.set(fp)
+            self._refresh_cfg_smp_hint()
+
+    def _refresh_cfg_smp_hint(self):
+        """Passively inspects the selected .cfg file for 'target smp' to inform multicore halt expectations."""
+        cfg = self.ocd_cfg_path.get().strip()
+        has_smp = False
+        if cfg and os.path.isfile(cfg):
+            try:
+                with open(cfg, "r", encoding="utf-8", errors="ignore") as f:
+                    for raw_line in f:
+                        line = raw_line.split("#", 1)[0].strip()
+                        if re.match(r"^target\s+smp\b", line):
+                            has_smp = True
+                            break
+            except Exception:
+                pass
+        self._cfg_has_smp = has_smp
+        if hasattr(self, "hart_hint_lbl") and self.hart_hint_lbl.winfo_exists():
+            if has_smp:
+                self.hart_hint_lbl.configure(
+                    text="[SMP in .cfg: breakpoints halt grouped harts]",
+                    text_color="#80CBC4",
+                )
+            else:
+                self.hart_hint_lbl.configure(
+                    text="Global target for reads, writes & breakpoints",
+                    text_color="#78909C",
+                )
+
+    # --- GLOBAL HART SELECTOR, LIVE INDICATOR & GRACEFUL FALLBACK ---
+    def _set_hart_combo_display(self, text: str):
+        self._suppress_hart_cb = True
+        try:
+            self.target_hart_var.set(text)
+        finally:
+            self._suppress_hart_cb = False
+
+    def _set_hart_badge_offline(self, connecting: bool = False):
+        if not hasattr(self, "hart_indicator_badge") or not self.hart_indicator_badge.winfo_exists():
+            return
+        req = get_requested_target_hart()
+        if connecting:
+            disp = "Auto" if req == "auto" else req
+            self.hart_indicator_badge.configure(
+                text=f" ⏳ HART: Connecting ({disp})... ",
+                fg_color="#1E3A4C",
+                text_color="#80DEEA",
+            )
+            return
+
+        if req == "auto":
+            self.hart_indicator_badge.configure(
+                text=" ○ HART: Auto (Offline) ",
+                fg_color="#2A2E33",
+                text_color="#90A4AE",
+            )
+            self._hart_badge_tip.text = (
+                "Target Hart: Auto (OCD Current) — Offline.\n"
+                "Start OpenOCD or click '⟳ Probe' to discover available harts."
+            )
+        else:
+            self.hart_indicator_badge.configure(
+                text=f" ○ HART: {req} (Pending — Offline) ",
+                fg_color="#2E353B",
+                text_color="#B0BEC5",
+            )
+            self._hart_badge_tip.text = (
+                f"Requested Hart: '{req}' (buffered while OpenOCD is offline).\n"
+                "Will verify & apply automatically on connect, or fall back safely if absent."
+            )
+
+    def _schedule_backend_hart_event(self, evt: dict):
+        if self._closing:
+            return
+        try:
+            self.after(0, lambda e=dict(evt): self._apply_hart_event_ui(e))
+        except Exception:
+            pass
+
+    def _apply_hart_event_ui(self, evt: dict):
+        if self._closing or not self.winfo_exists() or not evt or not evt.get("ok"):
+            return
+
+        self._last_hart_evt = dict(evt)
+        targets = evt.get("targets") or []
+        states = evt.get("states") or {}
+        active = evt.get("active_hart") or "default"
+        st = (evt.get("state") or states.get(active) or "ready").strip().lower()
+        mode = evt.get("mode", "auto")
+        is_fallback = bool(evt.get("fallback"))
+        failed_hart = evt.get("failed_hart")
+
+        self._known_ocd_targets = list(targets)
+        combo_vals = ([AUTO_HART_LABEL] + self._known_ocd_targets) if self._known_ocd_targets else self.DEFAULT_HART_CHOICES
+        self.hart_combo.configure(values=combo_vals)
+
+        if mode == "auto":
+            self._set_hart_combo_display(AUTO_HART_LABEL)
+        elif active:
+            self._set_hart_combo_display(active)
+
+        n_t = len(targets)
+        halted_cnt = sum(1 for t in targets if "halted" in (states.get(t) or ""))
+        if n_t > 1:
+            if halted_cnt > 0:
+                multi_tag = f" • {halted_cnt}/{n_t} halted"
+            else:
+                multi_tag = f" • {n_t} harts"
+        elif n_t == 1:
+            multi_tag = " • 1 hart"
+        else:
+            multi_tag = ""
+
+        mode_tag = " (Auto)" if mode == "auto" else ""
+
+        if is_fallback:
+            avail_str = ", ".join(targets) if targets else (active or "none")
+            self.hart_indicator_badge.configure(
+                text=f" ⚠ FALLBACK ➔ {active} [{st.upper() if 'halted' in st else st}] ('{failed_hart}' missing) ",
+                fg_color="#4E3810",
+                text_color="#FFD740",
+            )
+            self.log_msg(
+                f"[Hart Fallback] Requested hart '{failed_hart}' not present on target "
+                f"(available: {avail_str}). Gracefully recovered to '{active}' (Auto)."
+            )
+        elif "halted" in st:
+            self.hart_indicator_badge.configure(
+                text=f" ● HART: {active} [HALTED]{mode_tag}{multi_tag} ",
+                fg_color="#4E1C1C",
+                text_color="#FF8A80",
+            )
+        else:
+            self.hart_indicator_badge.configure(
+                text=f" ● HART: {active} [{st}]{mode_tag}{multi_tag} ",
+                fg_color="#123B34",
+                text_color="#69F0AE",
+            )
+
+        # Build detailed multi-hart hover tooltip
+        tip_lines = [
+            f"Active Target Hart: {active} ({st})",
+            f"Selection Mode:     {'Auto (OpenOCD Current)' if mode == 'auto' else 'Pinned Manual Selection'}",
+        ]
+        if is_fallback:
+            tip_lines.append(f"Last Recovery:      '{failed_hart}' not found -> fell back to '{active}'")
+        if self._cfg_has_smp:
+            tip_lines.append("OpenOCD Config:     'target smp' detected in .cfg (breakpoints halt grouped harts)")
+        if targets:
+            tip_lines.append(f"Discovered Targets ({len(targets)}):")
+            for idx, t_name in enumerate(targets):
+                mark = "▶" if t_name == active else " "
+                t_st = states.get(t_name, "unknown")
+                tip_lines.append(f"  {mark} [{idx}] {t_name:<20} — {t_st}")
+        self._hart_badge_tip.text = "\n".join(tip_lines)
+
+    def update_hart_badge_state(self, new_state: str):
+        """Fast UI-only state update called when breakpoints hit or resume without extra JTAG traffic."""
+        if self._closing or not self._last_hart_evt or getattr(self, "session_detached", False):
+            return
+        evt = dict(self._last_hart_evt)
+        active = evt.get("active_hart")
+        st_low = (new_state or "").strip().lower()
+        evt["state"] = st_low
+        evt["fallback"] = False
+        evt["failed_hart"] = None
+        if active and isinstance(evt.get("states"), dict):
+            evt["states"] = dict(evt["states"])
+            evt["states"][active] = st_low
+        self._apply_hart_event_ui(evt)
+
+    def _on_hart_selected(self, choice: str):
+        if self._suppress_hart_cb or getattr(self, "session_detached", False):
+            return
+        set_requested_target_hart(choice)
+        self.probe_target_harts(silent_if_offline=True, user_switched=True)
+
+    def _on_hart_entry_commit(self, event=None):
+        if self._suppress_hart_cb or getattr(self, "session_detached", False):
+            return
+        typed = self.target_hart_var.get()
+        norm = normalize_hart_spec(typed)
+        is_return = bool(event is not None and getattr(event, "keysym", "") == "Return")
+        if norm != get_requested_target_hart() or is_return:
+            set_requested_target_hart(typed)
+            self.probe_target_harts(silent_if_offline=True, user_switched=True)
+
+    def probe_target_harts(self, silent_if_offline: bool = False, user_switched: bool = False):
+        """Queries OpenOCD targets, applies/validates selected hart (with fallback), and syncs UI."""
+        if getattr(self, "session_detached", False):
+            if not silent_if_offline:
+                self.log_msg("Hart Probe blocked: OpenOCD session is detached. Click 'Resume Session' first.")
+            return
+        if self._hart_probe_busy:
+            return
+
+        self._refresh_cfg_smp_hint()
+        self._hart_probe_busy = True
+
+        def _worker():
+            with self.jtag_lock:
+                res = probe_openocd_targets(emit_event=False)
+
+            def _finish():
+                self._hart_probe_busy = False
+                if self._closing or not self.winfo_exists():
+                    return
+
+                if not res.get("ok"):
+                    self._last_hart_evt = None
+                    self._set_hart_badge_offline(connecting=False)
+                    req = get_requested_target_hart()
+                    disp = AUTO_HART_LABEL if req == "auto" else req
+                    if user_switched:
+                        self.log_msg(
+                            f"[Target Hart] Selected '{disp}' (OpenOCD offline — will verify & apply on connect)."
+                        )
+                    elif not silent_if_offline:
+                        self.log_msg(f"Hart Probe: OpenOCD not reachable on port 6666 ({res.get('error', 'offline')}).")
+                    return
+
+                prev_active = self._last_hart_evt.get("active_hart") if self._last_hart_evt else None
+                self._apply_hart_event_ui(res)
+
+                active = res.get("active_hart") or "default"
+                st = (res.get("state") or "").lower()
+                mode = res.get("mode", "auto")
+
+                if user_switched and not res.get("fallback"):
+                    mode_lbl = "Auto" if mode == "auto" else "Pinned"
+                    n_t = len(res.get("targets") or [])
+                    self.log_msg(
+                        f"[Target Hart] Active hart -> '{active}' ({mode_lbl}, state: {st or 'ready'}, "
+                        f"{n_t or 1} target(s))."
+                    )
+
+                # Synchronize halted breakpoint context cleanly when switching harts
+                if user_switched and prev_active and active and prev_active != active:
+                    halted_bps = [
+                        w for w in self.scrollable_frame.winfo_children()
+                        if isinstance(w, BaseBreakpointWidget) and w.winfo_exists() and w.is_halted_here
+                    ]
+                    if halted_bps:
+                        if "halted" in st:
+                            for bw in halted_bps:
+                                if hasattr(bw, "refresh_halted_hart_context"):
+                                    bw.refresh_halted_hart_context()
+                        else:
+                            self.target_halted_at_bp = False
+                            for bw in halted_bps:
+                                if hasattr(bw, "park_halt_on_hart_switch"):
+                                    bw.park_halt_on_hart_switch(active)
+                            self.log_msg(
+                                f"[Target Hart] Switched to running hart '{active}'; "
+                                f"parked halt controls from '{prev_active}'."
+                            )
+
+            self.after(0, _finish)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     @staticmethod
     def _read_reg_hex(ocd, reg_name: str):
@@ -1853,6 +2208,7 @@ class ModernOpenOCD_GUI(ctk.CTk):
         # Escape hatch if user wants to abandon a detached session without reconnecting
         if self.session_detached:
             set_session_detached(False)
+            clear_openocd_target_cache()
             self.session_detached = False
             self.detached_context = None
             self.stop_all_activity()
@@ -1863,6 +2219,9 @@ class ModernOpenOCD_GUI(ctk.CTk):
             self.btn_detach_ocd.configure(text="Detach Session", state="normal")
             self.btn_resume_ocd.configure(text="Resume Session", state="disabled")
             self.btn_rst.configure(state="normal")
+            self.hart_combo.configure(state="normal")
+            self.btn_probe_harts.configure(state="normal")
+            self._set_hart_badge_offline(connecting=False)
             self._update_target_mode_ui()
             self.log_msg("Detached session aborted. Ready to start a fresh OpenOCD session.")
             return
@@ -1875,26 +2234,43 @@ class ModernOpenOCD_GUI(ctk.CTk):
                 return
             try:
                 set_session_detached(False)
+                clear_openocd_target_cache()
+                self._refresh_cfg_smp_hint()
                 self.abort_transfers = False
                 proc = start_openocd_console(exe, cfg)
                 self.ocd_process = proc
                 self.btn_start_ocd.configure(text="Stop OpenOCD", fg_color="#C62828", hover_color="#b71c1c")
                 self.btn_detach_ocd.configure(text="Detach Session", state="normal")
                 self.btn_resume_ocd.configure(text="Resume Session", state="disabled")
+                self._set_hart_badge_offline(connecting=True)
                 self.log_msg("OpenOCD started in colorized console window.")
 
-                # Only in explicit Load .elf modes: wait for port 6666 readiness, then prompt download
-                if self.target_mode_var.get() != "Attach (Running)" and not self.session_detached:
-                    def _wait_and_trigger_load():
-                        ready, err = wait_for_openocd_ready(proc=proc, timeout=8.0)
-                        if self.ocd_process is not proc or self.session_detached:
-                            return
-                        if ready:
-                            self.after(0, lambda: self.execute_elf_target_load(from_start_ocd=True))
-                        else:
+                def _wait_ready_and_discover():
+                    ready, err = wait_for_openocd_ready(proc=proc, timeout=8.0)
+                    if self._closing or self.ocd_process is not proc or self.session_detached:
+                        return
+                    if not ready:
+                        self.after(0, lambda: self._set_hart_badge_offline(connecting=False))
+                        if self.target_mode_var.get() != "Attach (Running)":
                             self.after(0, lambda e=err: self.log_msg(f"Target ELF Auto-Load skipped: {e}"))
+                        else:
+                            self.after(0, lambda e=err: self.log_msg(f"OpenOCD readiness note: {e}"))
+                        return
 
-                    threading.Thread(target=_wait_and_trigger_load, daemon=True).start()
+                    with self.jtag_lock:
+                        probe_res = probe_openocd_targets(emit_event=False)
+
+                    def _after_ready():
+                        if self._closing or self.ocd_process is not proc or self.session_detached:
+                            return
+                        if probe_res.get("ok"):
+                            self._apply_hart_event_ui(probe_res)
+                        if self.target_mode_var.get() != "Attach (Running)":
+                            self.execute_elf_target_load(from_start_ocd=True)
+
+                    self.after(0, _after_ready)
+
+                threading.Thread(target=_wait_ready_and_discover, daemon=True).start()
             except Exception as e:
                 self.log_msg(f"Failed to start OpenOCD: {e}")
         else:
@@ -1902,6 +2278,9 @@ class ModernOpenOCD_GUI(ctk.CTk):
             self.stop_all_activity()
             stop_openocd_console(self.ocd_process)
             self.ocd_process = None
+            clear_openocd_target_cache()
+            self._last_hart_evt = None
+            self._set_hart_badge_offline(connecting=False)
             self.btn_start_ocd.configure(text="Start OpenOCD", fg_color="#00695C", hover_color="#004D40")
             self.log_msg("OpenOCD server stopped. All polling and queued reads flushed.")
 
@@ -1939,11 +2318,12 @@ class ModernOpenOCD_GUI(ctk.CTk):
 
     def _confirm_and_execute_detach(self, state, was_halted, pc_str, pc_int, sp_str, sp_int, ra_str, ra_int):
         halt_before_detach = False
+        active_hart = get_effective_target_hart() or "target"
 
         if not was_halted:
             ans = messagebox.askyesnocancel(
                 "Target Running — Halt Before Detaching?",
-                "The RISC-V CPU is currently RUNNING (not halted at a breakpoint).\n\n"
+                f"Target ({active_hart}) is currently RUNNING (not halted at a breakpoint).\n\n"
                 "• YES: Halt the CPU right now to freeze its PC before releasing JTAG.\n"
                 "• NO: Detach OpenOCD while leaving the CPU free-running.\n"
                 "• CANCEL: Abort detach.\n\n"
@@ -1956,7 +2336,7 @@ class ModernOpenOCD_GUI(ctk.CTk):
         else:
             ok = messagebox.askokcancel(
                 "Detach OpenOCD Session — JTAG Handoff Warning",
-                f"CPU is currently HALTED at PC = {pc_str or 'unknown'}.\n\n"
+                f"Target ({active_hart}) is currently HALTED at PC = {pc_str or 'unknown'}.\n\n"
                 "OpenOCD will shut down cleanly to release the USB JTAG pins for your hardware debugger "
                 "(e.g. Synopsys Identify / SmartDebug).\n\n"
                 "IMPORTANT HANDOFF RULES:\n"
@@ -1988,9 +2368,11 @@ class ModernOpenOCD_GUI(ctk.CTk):
 
         def _detach_worker():
             nonlocal was_halted, pc_str, pc_int, sp_str, sp_int, ra_str, ra_int
+            snap_hart = get_effective_target_hart()
             with self.jtag_lock:
                 try:
                     with OpenOCDSession(timeout=2.0, ignore_detach=True) as ocd:
+                        snap_hart = get_effective_target_hart() or snap_hart
                         if halt_before_detach:
                             ocd.send("halt; wait_halt")
                             was_halted = True
@@ -2004,12 +2386,14 @@ class ModernOpenOCD_GUI(ctk.CTk):
                     pass
 
                 graceful_shutdown_openocd(proc_to_close)
+                clear_openocd_target_cache()
                 set_session_detached(True)
 
             def _apply_detached_ui():
                 self.ocd_process = None
                 self.session_detached = True
                 self.detached_context = {
+                    "active_hart": snap_hart,
                     "was_halted": was_halted,
                     "halted_by_detach": halt_before_detach,
                     "pc_str": pc_str,
@@ -2029,10 +2413,18 @@ class ModernOpenOCD_GUI(ctk.CTk):
                 self.btn_detach_ocd.configure(text="Detached", state="disabled")
                 self.btn_resume_ocd.configure(text="Resume Session", state="normal")
                 self.btn_rst.configure(state="disabled")
+                self.hart_combo.configure(state="disabled")
+                self.btn_probe_harts.configure(state="disabled")
+                self.hart_indicator_badge.configure(
+                    text=f" 🔌 DETACHED: {snap_hart or 'target'} ",
+                    fg_color="#3B1B54",
+                    text_color="#E1BEE7",
+                )
+                self._update_target_mode_ui()
 
                 state_desc = f"HALTED at PC={pc_str}" if was_halted else "RUNNING"
                 self.log_msg(
-                    f"[DETACHED] OpenOCD closed & JTAG pins released ({state_desc}). "
+                    f"[DETACHED] OpenOCD closed & JTAG pins released ({snap_hart or 'target'}: {state_desc}). "
                     "Close external JTAG tool before clicking 'Resume Session'."
                 )
 
@@ -2053,7 +2445,6 @@ class ModernOpenOCD_GUI(ctk.CTk):
 
         def _resume_worker():
             spawned_proc = None
-            # 1. Check if an external OpenOCD was already started by the user; otherwise spawn managed OpenOCD
             already_up, _ = wait_for_openocd_ready(proc=None, timeout=0.4)
             if not already_up:
                 if not exe or not cfg:
@@ -2070,7 +2461,6 @@ class ModernOpenOCD_GUI(ctk.CTk):
                     self.after(0, lambda err=str(e): self._on_resume_failed(f"Failed to launch OpenOCD: {err}"))
                     return
 
-            # 2. Wait for OpenOCD JTAG examination & TCL server readiness
             ready, state_or_err = wait_for_openocd_ready(proc=spawned_proc, timeout=8.0)
             if not ready:
                 if spawned_proc is not None:
@@ -2083,11 +2473,19 @@ class ModernOpenOCD_GUI(ctk.CTk):
                 )
                 return
 
-            # 3. Query current state & registers and compare against pre-detach snapshot
             ctx = self.detached_context
+            probe_res = None
             with self.jtag_lock:
                 try:
                     with OpenOCDSession(timeout=2.5, ignore_detach=True) as ocd:
+                        # Ensure we verify registers against the exact hart snapshotted before Detach
+                        snap_hart = ctx.get("active_hart")
+                        if snap_hart and get_requested_target_hart() == "auto":
+                            ocd.send(f"targets {{{snap_hart}}}")
+                        probe_res = probe_openocd_targets(ocd=ocd, emit_event=False)
+                        if snap_hart and get_requested_target_hart() == "auto":
+                            ocd.send(f"targets {{{snap_hart}}}")
+
                         curstate = ocd.send("[target current] curstate").strip().lower()
                         now_halted = "halted" in curstate
                         new_pc_str, new_pc_int = self._read_reg_hex(ocd, "pc") if now_halted else (None, None)
@@ -2100,7 +2498,6 @@ class ModernOpenOCD_GUI(ctk.CTk):
                             not expected_halted and not now_halted
                         )
 
-                        # Re-register hardware triggers in the new OpenOCD instance only if target state is intact
                         resynced_count = 0
                         if state_intact:
                             for b in ctx["armed_bps"]:
@@ -2120,6 +2517,7 @@ class ModernOpenOCD_GUI(ctk.CTk):
                 0,
                 lambda: self._finish_resume_session(
                     spawned_proc,
+                    probe_res,
                     curstate,
                     now_halted,
                     new_pc_str,
@@ -2145,6 +2543,7 @@ class ModernOpenOCD_GUI(ctk.CTk):
     def _finish_resume_session(
         self,
         spawned_proc,
+        probe_res,
         curstate,
         now_halted,
         new_pc_str,
@@ -2162,7 +2561,6 @@ class ModernOpenOCD_GUI(ctk.CTk):
         if spawned_proc is not None:
             self.ocd_process = spawned_proc
 
-        # Restore Bar 1 button states
         if self.ocd_process is not None:
             self.btn_start_ocd.configure(text="Stop OpenOCD", fg_color="#C62828", hover_color="#b71c1c", state="normal")
         else:
@@ -2170,6 +2568,11 @@ class ModernOpenOCD_GUI(ctk.CTk):
         self.btn_detach_ocd.configure(text="Detach Session", state="normal")
         self.btn_resume_ocd.configure(text="Resume Session", state="disabled")
         self.btn_rst.configure(state="normal")
+        self.hart_combo.configure(state="normal")
+        self.btn_probe_harts.configure(state="normal")
+        self._update_target_mode_ui()
+        if probe_res and probe_res.get("ok"):
+            self._apply_hart_event_ui(probe_res)
 
         expected_halted = ctx["was_halted"]
 
@@ -2201,7 +2604,6 @@ class ModernOpenOCD_GUI(ctk.CTk):
                 f"Re-synced {resynced_count} trigger(s)."
             )
 
-            # If user halted on-the-fly via Detach (no breakpoint widget holding the halt), offer to resume CPU now
             if ctx.get("halted_by_detach") and not any_bp_halted:
                 if messagebox.askyesno(
                     "Session Verified — Resume CPU Execution?",
@@ -2212,6 +2614,7 @@ class ModernOpenOCD_GUI(ctk.CTk):
                             try:
                                 with OpenOCDSession(timeout=2.0) as ocd:
                                     ocd.send("resume")
+                                self.after(0, lambda: self.update_hart_badge_state("running"))
                                 self.after(0, lambda: self.log_msg("Target CPU resumed after JTAG handoff."))
                             except Exception as e:
                                 self.after(0, lambda err=str(e): self.log_msg(f"Resume CPU error: {err}"))
@@ -2264,14 +2667,23 @@ class ModernOpenOCD_GUI(ctk.CTk):
                 try:
                     with OpenOCDSession(timeout=2.0) as ocd:
                         ocd.send("rbp all; rwp all; reset run")
+                        probe_res = probe_openocd_targets(ocd=ocd, emit_event=False)
                     self.target_halted_at_bp = False
-                    self.after(0, lambda: self.log_msg("Cleared triggers and sent 'reset run' to target."))
+                    def _after_rst():
+                        if probe_res.get("ok"):
+                            self._apply_hart_event_ui(probe_res)
+                        else:
+                            self.update_hart_badge_state("running")
+                        self.log_msg("Cleared triggers and sent 'reset run' to target.")
+                    self.after(0, _after_rst)
                 except Exception as e:
-                    self.after(0, lambda: self.log_msg(f"Reset failed (Is OpenOCD running?): {e}"))
+                    self.after(0, lambda err=str(e): self.log_msg(f"Reset failed (Is OpenOCD running?): {err}"))
 
         threading.Thread(target=_task, daemon=True).start()
 
     def on_closing(self):
+        self._closing = True
+        set_hart_event_callback(None)
         try:
             self.stop_all_activity()
         except Exception:
@@ -2647,11 +3059,14 @@ class ModernOpenOCD_GUI(ctk.CTk):
 
                 if not res.get("halted"):
                     self.target_halted_at_bp = False
+                    self.update_hart_badge_state("running")
+                    self.target_halted_at_bp = True
                     self.log_msg(
                         f"Loaded '{fname}' ({kb:.1f} KB in {dt:.2f}s, {rate_kbs:.1f} KB/s) -> "
                         f"running from entry {entry_hex}."
                     )
                 else:
+                    self.update_hart_badge_state("halted")
                     halt_sym = res.get("halt_sym", "main")
                     halt_addr = res.get("halt_addr", entry_hex)
                     bp_armed = bool(res.get("bp_armed", False))

@@ -6,9 +6,18 @@ import socket
 import subprocess
 import time
 
+AUTO_HART_LABEL = "Auto (OCD Current)"
+
 _SESSION_DETACHED = False
 _LAST_LST_META = {}
 _LAST_ELF_INFO = {}
+
+_REQUESTED_TARGET_HART = "auto"   # "auto" or user-selected hart name / index
+_PINNED_TARGET_NAME = None        # Verified OpenOCD target name when pinned (None in "auto")
+_RESOLVED_TARGET_HART = None      # Most recently verified active OpenOCD target name
+_KNOWN_TARGETS = []               # Ordered list of OpenOCD `target names`
+_TARGET_STATES = {}               # Cached {target_name: state_str}
+_HART_EVENT_CB = None             # Optional GUI callback: fn(event_dict)
 
 
 def set_active_elf_info(elf_info: dict):
@@ -34,24 +43,352 @@ def get_last_lst_meta() -> dict:
     return _LAST_LST_META
 
 
+def normalize_hart_spec(hart_spec: str) -> str:
+    """Normalizes UI / user hart strings into 'auto' or a trimmed target token."""
+    raw = (hart_spec or "").strip()
+    if not raw or raw.lower() in ("auto", AUTO_HART_LABEL.lower(), "current", "default"):
+        return "auto"
+    return raw
+
+
+def set_hart_event_callback(cb):
+    """Registers an optional GUI callback receiving target discovery & fallback dicts."""
+    global _HART_EVENT_CB
+    _HART_EVENT_CB = cb
+
+
+def set_requested_target_hart(hart_spec: str) -> str:
+    """Sets the global target hart preference ('auto', target name, or hart index)."""
+    global _REQUESTED_TARGET_HART, _PINNED_TARGET_NAME
+    norm = normalize_hart_spec(hart_spec)
+    if norm != _REQUESTED_TARGET_HART:
+        _PINNED_TARGET_NAME = None
+    _REQUESTED_TARGET_HART = norm
+    if norm == "auto":
+        _PINNED_TARGET_NAME = None
+    return _REQUESTED_TARGET_HART
+
+
+def get_requested_target_hart() -> str:
+    return _REQUESTED_TARGET_HART
+
+
+def get_effective_target_hart() -> str:
+    """Returns the currently verified OpenOCD target name (or '' if offline/unknown)."""
+    return _PINNED_TARGET_NAME or _RESOLVED_TARGET_HART or ""
+
+
+def get_known_targets() -> list:
+    return list(_KNOWN_TARGETS)
+
+
+def clear_openocd_target_cache():
+    """Clears live discovered target cache on OpenOCD stop/restart while keeping user preference."""
+    global _PINNED_TARGET_NAME, _RESOLVED_TARGET_HART
+    _PINNED_TARGET_NAME = None
+    _RESOLVED_TARGET_HART = None
+    _KNOWN_TARGETS.clear()
+    _TARGET_STATES.clear()
+
+
+def _is_ocd_target_error(resp: str) -> bool:
+    low = (resp or "").strip().lower()
+    if not low:
+        return False
+    return any(
+        k in low
+        for k in (
+            "unknown",
+            "invalid target",
+            "invalid command",
+            "could not be found",
+            "no target",
+            "error:",
+            "try one of",
+        )
+    )
+
+
+def match_requested_hart(requested: str, target_names: list):
+    """
+    Matches a requested hart name, alias, or numeric index against OpenOCD `target names`.
+    Returns the exact OpenOCD target name, or None if not present.
+    """
+    norm = normalize_hart_spec(requested)
+    if norm == "auto" or not target_names:
+        return None
+
+    # 1. Exact match (case-sensitive then case-insensitive)
+    if norm in target_names:
+        return norm
+    req_low = norm.lower()
+    for t in target_names:
+        if t.lower() == req_low:
+            return t
+
+    # 2. Dotted suffix match (e.g. 'hart1_u54_1' -> 'MPFS.hart1_u54_1', 'cpu0' -> 'riscv.cpu0')
+    suffix_hits = [t for t in target_names if t.split(".")[-1].lower() == req_low]
+    if len(suffix_hits) == 1:
+        return suffix_hits[0]
+
+    # 3. Numeric index or hartN / cpuN / coreN match
+    m_idx = re.fullmatch(r"#?(\d+)|(?:hart|cpu|core)[_.-]?(\d+)", req_low)
+    if m_idx:
+        want_id = int(m_idx.group(1) if m_idx.group(1) is not None else m_idx.group(2))
+        explicit_map = {}
+        for t in target_names:
+            m_tid = re.search(r"(?:^|[._-])(?:hart|cpu|core)[_]?(\d+)(?:$|[._-])", t, re.IGNORECASE)
+            if m_tid:
+                explicit_map.setdefault(int(m_tid.group(1)), []).append(t)
+
+        if explicit_map:
+            hits = explicit_map.get(want_id, [])
+            return hits[0] if len(hits) == 1 else None
+
+        if 0 <= want_id < len(target_names):
+            return target_names[want_id]
+        return None
+
+    # 4. Unique token match (e.g. 'e51' -> 'MPFS.hart0_e51', 'u54_2' -> 'MPFS.hart2_u54_2')
+    tok_hits = [
+        t for t in target_names
+        if re.search(rf"(?:^|[._-]){re.escape(req_low)}(?:$|[._-])", t.lower())
+    ]
+    if len(tok_hits) == 1:
+        return tok_hits[0]
+
+    return None
+
+
+def _query_targets_on_session(ocd):
+    """Queries OpenOCD target names, active target, and per-target state table."""
+    names = []
+    states = {}
+
+    raw_names = (ocd.send("target names") or "").strip()
+    if raw_names and not _is_ocd_target_error(raw_names):
+        names = [tok for tok in raw_names.split() if tok]
+
+    cur_name = (ocd.send("target current") or "").strip()
+    if _is_ocd_target_error(cur_name):
+        cur_name = ""
+
+    raw_tbl = ocd.send("targets") or ""
+    for line in raw_tbl.splitlines():
+        s = line.strip()
+        if not s or s.startswith("--") or s.lower().startswith("targetname"):
+            continue
+        m_row = re.match(r"^(\d+)\s*(\*)?\s+(\S+)\s+\S+\s+\S+\s+(.+?)\s*$", s)
+        if m_row:
+            t_name = m_row.group(3)
+            tail = m_row.group(4).strip().lower()
+            t_state = "unknown"
+            for st_kw in ("examine deferred", "debug-running", "halted", "running", "reset", "unknown"):
+                if tail.endswith(st_kw):
+                    t_state = st_kw
+                    break
+            else:
+                parts = tail.split()
+                if len(parts) >= 2:
+                    t_state = parts[-1]
+            states[t_name] = t_state
+            if t_name not in names:
+                names.append(t_name)
+            if m_row.group(2) == "*" and not cur_name:
+                cur_name = t_name
+
+    if cur_name and cur_name not in names:
+        names.append(cur_name)
+
+    return names, cur_name, states
+
+
+def _sync_target_hart_on_session(ocd, force_probe: bool = False, emit_event: bool = True) -> dict:
+    """
+    Ensures the OpenOCD socket session targets the requested global hart.
+    Falls back safely to OpenOCD's active target ('auto') if the requested hart is absent.
+    """
+    global _REQUESTED_TARGET_HART, _PINNED_TARGET_NAME, _RESOLVED_TARGET_HART
+
+    req = _REQUESTED_TARGET_HART
+
+    # Fast path 1: Auto mode once targets are already known (or headless without GUI callback)
+    if not force_probe and req == "auto":
+        if _KNOWN_TARGETS or _HART_EVENT_CB is None:
+            return {
+                "ok": True,
+                "event": "cached",
+                "mode": "auto",
+                "requested_hart": "auto",
+                "active_hart": _RESOLVED_TARGET_HART or "",
+                "state": _TARGET_STATES.get(_RESOLVED_TARGET_HART or "", ""),
+                "targets": list(_KNOWN_TARGETS),
+                "states": dict(_TARGET_STATES),
+                "fallback": False,
+                "failed_hart": None,
+            }
+
+    # Fast path 2: Pinned mode with an already-verified target name
+    if not force_probe and req != "auto" and _PINNED_TARGET_NAME:
+        resp = ocd.send(f"targets {{{_PINNED_TARGET_NAME}}}")
+        if not _is_ocd_target_error(resp):
+            return {
+                "ok": True,
+                "event": "cached",
+                "mode": "pinned",
+                "requested_hart": req,
+                "active_hart": _PINNED_TARGET_NAME,
+                "state": _TARGET_STATES.get(_PINNED_TARGET_NAME, ""),
+                "targets": list(_KNOWN_TARGETS),
+                "states": dict(_TARGET_STATES),
+                "fallback": False,
+                "failed_hart": None,
+            }
+        # Stale target list (e.g. OpenOCD restarted with a different .cfg) -> full probe below
+        _PINNED_TARGET_NAME = None
+
+    names, cur_name, states = _query_targets_on_session(ocd)
+    _KNOWN_TARGETS[:] = names
+    _TARGET_STATES.clear()
+    _TARGET_STATES.update(states)
+
+    if req == "auto":
+        _PINNED_TARGET_NAME = None
+        active = cur_name or (names[0] if names else "")
+        cur_st = (ocd.send("[target current] curstate") or "").strip().lower()
+        if _is_ocd_target_error(cur_st):
+            cur_st = ""
+        if active and cur_st:
+            states[active] = cur_st
+            _TARGET_STATES[active] = cur_st
+        _RESOLVED_TARGET_HART = active
+        evt = {
+            "ok": True,
+            "event": "synced",
+            "mode": "auto",
+            "requested_hart": "auto",
+            "active_hart": active,
+            "state": cur_st or states.get(active, "unknown"),
+            "targets": list(names),
+            "states": dict(states),
+            "fallback": False,
+            "failed_hart": None,
+        }
+    else:
+        matched = match_requested_hart(req, names)
+        switch_ok = False
+        if matched:
+            resp = ocd.send(f"targets {{{matched}}}")
+            if not _is_ocd_target_error(resp):
+                switch_ok = True
+
+        if switch_ok:
+            _PINNED_TARGET_NAME = matched
+            _RESOLVED_TARGET_HART = matched
+            cur_st = (ocd.send("[target current] curstate") or "").strip().lower()
+            if _is_ocd_target_error(cur_st):
+                cur_st = ""
+            if cur_st:
+                states[matched] = cur_st
+                _TARGET_STATES[matched] = cur_st
+            evt = {
+                "ok": True,
+                "event": "synced",
+                "mode": "pinned",
+                "requested_hart": req,
+                "active_hart": matched,
+                "state": cur_st or states.get(matched, "unknown"),
+                "targets": list(names),
+                "states": dict(states),
+                "fallback": False,
+                "failed_hart": None,
+            }
+        else:
+            # Graceful fallback: requested hart/index is not present on target
+            failed_req = req
+            _REQUESTED_TARGET_HART = "auto"
+            _PINNED_TARGET_NAME = None
+            active = (ocd.send("target current") or "").strip()
+            if _is_ocd_target_error(active) or not active:
+                active = cur_name or (names[0] if names else "")
+            _RESOLVED_TARGET_HART = active
+            cur_st = (ocd.send("[target current] curstate") or "").strip().lower()
+            if _is_ocd_target_error(cur_st):
+                cur_st = ""
+            if active and cur_st:
+                states[active] = cur_st
+                _TARGET_STATES[active] = cur_st
+            evt = {
+                "ok": True,
+                "event": "fallback",
+                "mode": "auto",
+                "requested_hart": "auto",
+                "active_hart": active,
+                "state": cur_st or states.get(active, "unknown"),
+                "targets": list(names),
+                "states": dict(states),
+                "fallback": True,
+                "failed_hart": failed_req,
+            }
+
+    if emit_event and _HART_EVENT_CB is not None:
+        try:
+            _HART_EVENT_CB(evt)
+        except Exception:
+            pass
+    return evt
+
+
+def probe_openocd_targets(ocd=None, host="127.0.0.1", port=6666, emit_event: bool = True) -> dict:
+    """Explicitly probes OpenOCD target list, applies/verifies active hart, and returns status dict."""
+    try:
+        if ocd is not None:
+            return _sync_target_hart_on_session(ocd, force_probe=True, emit_event=emit_event)
+        with OpenOCDSession(
+            host=host,
+            port=port,
+            timeout=2.0,
+            connect_timeout=0.3,
+            apply_hart=False,
+        ) as sess:
+            return _sync_target_hart_on_session(sess, force_probe=True, emit_event=emit_event)
+    except Exception as e:
+        return {"ok": False, "error": str(e), "targets": list(_KNOWN_TARGETS)}
+
+
 class OpenOCDSession:
     """Context manager for atomic OpenOCD TCL socket transactions (port 6666)."""
 
-    def __init__(self, host="127.0.0.1", port=6666, timeout=2.0, connect_timeout=0.3, ignore_detach=False):
+    def __init__(
+        self,
+        host="127.0.0.1",
+        port=6666,
+        timeout=2.0,
+        connect_timeout=0.3,
+        ignore_detach=False,
+        apply_hart=True,
+    ):
         self.host = host
         self.port = port
         self.timeout = timeout
         self.connect_timeout = connect_timeout
         self.ignore_detach = ignore_detach
+        self.apply_hart = apply_hart
         self.sock = None
 
     def __enter__(self):
         if _SESSION_DETACHED and not self.ignore_detach:
             raise RuntimeError("OpenOCD session is detached. Click 'Resume Session' first.")
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.settimeout(self.connect_timeout)
-        self.sock.connect((self.host, self.port))
-        self.sock.settimeout(self.timeout)
+        try:
+            self.sock.settimeout(self.connect_timeout)
+            self.sock.connect((self.host, self.port))
+            self.sock.settimeout(self.timeout)
+            if self.apply_hart:
+                _sync_target_hart_on_session(self, force_probe=False, emit_event=True)
+        except Exception:
+            self.__exit__(None, None, None)
+            raise
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
@@ -60,6 +397,7 @@ class OpenOCDSession:
                 self.sock.close()
             except Exception:
                 pass
+            self.sock = None
 
     def send(self, command: str) -> str:
         """Sends a TCL command terminated with 0x1A and returns the response string."""
@@ -137,7 +475,9 @@ def wait_for_openocd_ready(proc=None, timeout=8.0):
         if proc is not None and proc.poll() is not None:
             return False, "OpenOCD process exited prematurely (check console / USB JTAG driver)."
         try:
-            with OpenOCDSession(timeout=1.5, connect_timeout=0.25, ignore_detach=True) as ocd:
+            with OpenOCDSession(
+                timeout=1.5, connect_timeout=0.25, ignore_detach=True, apply_hart=False
+            ) as ocd:
                 state = ocd.send("[target current] curstate").strip().lower()
                 if any(s in state for s in valid_states):
                     return True, state

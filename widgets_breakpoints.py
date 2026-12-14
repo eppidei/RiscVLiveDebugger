@@ -7,6 +7,7 @@ import customtkinter as ctk
 from ocd_backend import (
     OpenOCDSession,
     get_active_ocd_bp_addrs,
+    get_effective_target_hart,
     get_last_lst_meta,
     inspect_halted_execution_context,
     perform_riscv_step,
@@ -734,15 +735,19 @@ class BaseBreakpointWidget(BaseWidget):
             return
         self._step_seq = 0
         self.app.disable_all_auto_poll()
+        if hasattr(self.app, "update_hart_badge_state"):
+            self.app.update_hart_badge_state("halted")
         self.status_lbl.configure(text="HALTED! Inspecting context...", text_color="#FF5252")
         self.exec_badge.configure(text=" ● READING HALT CONTEXT... ", fg_color="#C62828", text_color="#FFFFFF")
 
         def _snapshot_task():
             ctx = None
             results = {}
+            hart_lbl = ""
             with self.app.jtag_lock:
                 try:
                     with OpenOCDSession(timeout=4.0) as ocd:
+                        hart_lbl = get_effective_target_hart()
                         ctx = inspect_halted_execution_context(
                             ocd,
                             func_symbols=self.app.func_symbols,
@@ -758,20 +763,21 @@ class BaseBreakpointWidget(BaseWidget):
                 self._apply_var_snapshot_ui(results, highlight_changes=True)
                 pc_int = ctx["pc"] if ctx else None
                 loc_str = self._format_pc_loc(pc_int=pc_int)
+                hart_tag = f" [{hart_lbl}]" if hart_lbl else ""
                 self._set_halt_action_buttons(True)
-                self.status_lbl.configure(text=f"HALTED @ PC={loc_str}", text_color="#FF5252")
+                self.status_lbl.configure(text=f"HALTED{hart_tag} @ PC={loc_str}", text_color="#FF5252")
 
                 if ctx:
                     trig_desc = getattr(self, "bp_desc", "Trigger")
                     self._render_execution_context(
                         ctx,
-                        badge_text="● STOPPED AT BREAKPOINT",
+                        badge_text=f"● STOPPED AT BREAKPOINT{hart_tag}",
                         confirm_text=f"Caught {trig_desc}  |  Snapshotted {len(results)} RAM variables (auto-poll paused)",
                         is_step=False,
                     )
 
                 self.app.log_msg(
-                    f"Breakpoint hit at PC={loc_str}. Auto-poll disabled; updated {len(results)} variables."
+                    f"Breakpoint hit{hart_tag} at PC={loc_str}. Auto-poll disabled; updated {len(results)} variables."
                 )
                 self.app.refresh_other_widgets_halted()
 
@@ -997,6 +1003,8 @@ class BaseBreakpointWidget(BaseWidget):
                     def _update_ui():
                         if not self.winfo_exists():
                             return
+                        if hasattr(self.app, "update_hart_badge_state"):
+                            self.app.update_hart_badge_state("running")
                         self._set_halt_action_buttons(False)
                         if keep:
                             self.status_lbl.configure(text=f"Armed ({self.bp_desc})", text_color="#FFD740")
@@ -1015,6 +1023,25 @@ class BaseBreakpointWidget(BaseWidget):
                     self.after(0, lambda err=str(e): self.app.log_msg(f"Resume ERROR: {err}"))
 
         threading.Thread(target=_resume_task, daemon=True).start()
+
+    def refresh_halted_hart_context(self):
+        """Re-reads halted PC, next-step preview, and variable snapshot when user switches between halted harts."""
+        if not self.winfo_exists() or not self.is_halted_here or self._stepping:
+            return
+        self.on_breakpoint_hit()
+
+    def park_halt_on_hart_switch(self, new_hart: str):
+        """Safely parks Step/Resume controls if user switches from a halted AMP hart to a running hart."""
+        if not self.winfo_exists():
+            return
+        self.is_halted_here = False
+        self._set_halt_action_buttons(False)
+        note = f"Switched to running '{new_hart}' (trigger stays armed)" if self.is_armed else f"Switched to '{new_hart}'"
+        self.status_lbl.configure(
+            text=f"Armed ({self.bp_desc})" if self.is_armed else "Status: Disarmed",
+            text_color="#FFD740" if self.is_armed else "gray",
+        )
+        self._set_banner_idle(armed=self.is_armed, note=note)
 
     def set_detached_ui(self, detached: bool, pc_str: str = None):
         """Freezes/restores breakpoint and step controls across a JTAG Detach -> Resume Session handoff."""
