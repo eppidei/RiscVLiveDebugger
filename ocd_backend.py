@@ -1,7 +1,9 @@
 # ocd_backend.py
+import base64
 import bisect
 import os
 import re
+import shlex
 import socket
 import subprocess
 import time
@@ -414,26 +416,198 @@ class OpenOCDSession:
         return resp.decode("utf-8", errors="ignore").strip("\x1a\r\n")
 
 
-def start_openocd_console(exe_path: str, cfg_path: str):
-    """Spawns OpenOCD in a visible console window with live colorized output on Windows."""
-    cfg_dir = os.path.dirname(cfg_path)
-    cfg_file = os.path.basename(cfg_path)
+def parse_jtag_speed_khz(speed_spec) -> tuple:
+    """
+    Parses an optional pre-start JTAG clock override in kHz.
+    Returns (khz_int_or_None, error_or_None).
+    """
+    if speed_spec is None:
+        return None, None
+    raw = str(speed_spec).strip()
+    if not raw or raw.lower() in ("default", "default (.cfg)", "auto", ".cfg", "cfg"):
+        return None, None
+    m = re.fullmatch(r"(\d+)\s*(?:khz)?", raw, re.IGNORECASE)
+    if not m:
+        return None, (
+            f"Invalid JTAG speed '{raw}'. Enter an integer in kHz (e.g. 2000) "
+            "or select 'Default (.cfg)'."
+        )
+    khz = int(m.group(1))
+    if not (1 <= khz <= 100000):
+        return None, f"JTAG speed {khz} kHz is out of range (1..100000 kHz)."
+    return khz, None
+
+
+def parse_extra_ocd_args(extra_cmds: str) -> tuple:
+    """
+    Parses Extra OpenOCD input into a CLI argument list placed BEFORE '-f <cfg>'.
+    Accepts either:
+      1. Raw Tcl command(s):   set DEVICE MPFS  -> ['-c', 'set DEVICE MPFS']
+      2. CLI flags (SoftConsole style): --command "set DEVICE MPFS" -s C:/scripts
+    Returns (arg_list, error_or_None).
+    """
+    raw = " ".join((extra_cmds or "").strip().splitlines()).strip()
+    if not raw:
+        return [], None
+
+    # Mode 1: Raw Tcl snippet (does not start with a '-' CLI option)
+    if not raw.startswith("-"):
+        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ('"', "'"):
+            raw = raw[1:-1].strip()
+        return (["-c", raw] if raw else []), None
+
+    # Mode 2: Explicit OpenOCD CLI flags (-c / --command / -s / --search / -f / --file / -d)
+    tokens = shlex.split(raw, posix=False)
+    out = []
+    for tok in tokens:
+        if tok.startswith("-") and "=" in tok:
+            flag, val = tok.split("=", 1)
+            if val and val[0] in ('"', "'"):
+                if len(val) < 2 or val[-1] != val[0]:
+                    return None, f"Unclosed quote in Extra OCD Cmds near '{tok}'."
+                val = val[1:-1]
+            out.extend([flag, val])
+            continue
+
+        if tok[0] in ('"', "'"):
+            if len(tok) < 2 or tok[-1] != tok[0]:
+                return None, f"Unclosed quote in Extra OCD Cmds near '{tok}'."
+            tok = tok[1:-1]
+        out.append(tok)
+
+    if out and out[-1] in ("-c", "--command", "-f", "--file", "-s", "--search"):
+        return None, f"Trailing OpenOCD flag '{out[-1]}' in Extra OCD Cmds is missing its value."
+
+    return out, None
+
+
+def build_openocd_command(
+    exe_path: str,
+    cfg_path: str = "",
+    extra_cmds: str = "",
+    jtag_speed_khz=None,
+) -> tuple:
+    """
+    Builds the OpenOCD argv list and working directory:
+      openocd [-s <dirs>...] [extra pre-cfg args] [-f <cfg_file>] [-c "adapter speed <khz>"]
+    Returns (cmd_list, work_dir, error_or_None, notes_list).
+    """
+    exe = (exe_path or "").strip()
+    cfg = (cfg_path or "").strip()
+    notes = []
+
+    if not exe:
+        return None, None, "Must select the OpenOCD executable path.", notes
+
+    extra_args, extra_err = parse_extra_ocd_args(extra_cmds)
+    if extra_err:
+        return None, None, extra_err, notes
+
+    khz, spd_err = parse_jtag_speed_khz(jtag_speed_khz)
+    if spd_err:
+        return None, None, spd_err, notes
+
+    extra_files = [
+        extra_args[i + 1]
+        for i in range(len(extra_args) - 1)
+        if extra_args[i] in ("-f", "--file")
+    ]
+    if not cfg and not extra_files:
+        return (
+            None,
+            None,
+            "Must select an OpenOCD .cfg file (or specify --file in Extra Cmds).",
+            notes,
+        )
+
+    search_dirs = []
+    cfg_file = ""
+    if cfg:
+        cfg_abs = os.path.abspath(cfg)
+        cfg_dir = os.path.dirname(cfg_abs)
+        cfg_file = os.path.basename(cfg_abs)
+        work_dir = cfg_dir
+        if cfg_dir:
+            search_dirs.append(cfg_dir)
+            # If user picked scripts/board/*.cfg, include parent scripts/ root for portable installs
+            if os.path.basename(cfg_dir).lower() in ("board", "target", "interface"):
+                parent_scripts = os.path.dirname(cfg_dir)
+                if parent_scripts and os.path.isdir(parent_scripts) and parent_scripts not in search_dirs:
+                    search_dirs.append(parent_scripts)
+    else:
+        exe_dir = os.path.dirname(os.path.abspath(exe))
+        candidates = [
+            os.path.abspath(os.path.join(exe_dir, "..", "share", "openocd", "scripts")),
+            os.path.abspath(os.path.join(exe_dir, "scripts")),
+            exe_dir,
+        ]
+        work_dir = next((d for d in candidates if d and os.path.isdir(d)), os.getcwd())
+        if os.path.isdir(work_dir):
+            search_dirs.append(work_dir)
+
+    # Deduplicate --file / -f in Extra Cmds if it matches the file already chosen in CFG
+    filtered_extra = []
+    i = 0
+    while i < len(extra_args):
+        if (
+            cfg_file
+            and extra_args[i] in ("-f", "--file")
+            and (i + 1) < len(extra_args)
+            and os.path.basename(extra_args[i + 1].replace("\\", "/")).lower() == cfg_file.lower()
+        ):
+            notes.append(f"Deduplicated '{extra_args[i]} {extra_args[i + 1]}' (already selected in CFG).")
+            i += 2
+            continue
+        filtered_extra.append(extra_args[i])
+        i += 1
+
+    cmd = [exe]
+    for s_dir in search_dirs:
+        cmd.extend(["-s", s_dir])
+    cmd.extend(filtered_extra)
+    if cfg_file:
+        cmd.extend(["-f", cfg_file])
+    if khz is not None:
+        cmd.extend(["-c", f"adapter speed {khz}"])
+
+    return cmd, work_dir, None, notes
+
+
+def start_openocd_console(
+    exe_path: str,
+    cfg_path: str,
+    extra_cmds: str = "",
+    jtag_speed_khz=None,
+):
+    """Spawns OpenOCD in a visible console window with pre-CFG overrides and post-CFG JTAG speed."""
+    cmd_list, work_dir, err, _ = build_openocd_command(
+        exe_path=exe_path,
+        cfg_path=cfg_path,
+        extra_cmds=extra_cmds,
+        jtag_speed_khz=jtag_speed_khz,
+    )
+    if err:
+        raise ValueError(err)
 
     if os.name == "nt":
+        cmdline = subprocess.list2cmdline(cmd_list)
+        ps_cmdline = cmdline.replace("'", "''")
         ps_script = (
             "$host.UI.RawUI.WindowTitle = 'OpenOCD Live Console'; "
-            f"cmd /c '\"\"{exe_path}\" -s \"{cfg_dir}\" -f \"{cfg_file}\" 2>&1\"' | ForEach-Object {{ "
+            f"$cmdLine = '{ps_cmdline}'; "
+            "Write-Host ('[Launch] ' + $cmdLine) -ForegroundColor DarkGray; "
+            "& cmd.exe /d /s /c ('\"' + $cmdLine + ' 2>&1\"') | ForEach-Object { "
             "$line = $_.ToString(); "
             "if ($line -match 'Error') { Write-Host $line -ForegroundColor Red } "
             "elseif ($line -match 'Warn') { Write-Host $line -ForegroundColor Yellow } "
             "elseif ($line -match 'Info') { Write-Host $line -ForegroundColor Cyan } "
             "else { Write-Host $line -ForegroundColor Gray } }"
         )
-        cmd = ["powershell", "-NoLogo", "-NoExit", "-Command", ps_script]
-        return subprocess.Popen(cmd, cwd=cfg_dir, creationflags=subprocess.CREATE_NEW_CONSOLE)
-    else:
-        cmd = [exe_path, "-s", cfg_dir, "-f", cfg_file]
-        return subprocess.Popen(cmd, cwd=cfg_dir)
+        encoded = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
+        ps_cmd = ["powershell", "-NoLogo", "-NoExit", "-EncodedCommand", encoded]
+        return subprocess.Popen(ps_cmd, cwd=work_dir, creationflags=subprocess.CREATE_NEW_CONSOLE)
+
+    return subprocess.Popen(cmd_list, cwd=work_dir)
 
 
 def stop_openocd_console(proc):

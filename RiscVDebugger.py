@@ -17,6 +17,7 @@ matplotlib.use("TkAgg")
 from ocd_backend import (
     AUTO_HART_LABEL,
     OpenOCDSession,
+    build_openocd_command,
     start_openocd_console,
     stop_openocd_console,
     graceful_shutdown_openocd,
@@ -183,6 +184,19 @@ class ModernOpenOCD_GUI(ctk.CTk):
 
         self.ocd_exe_path = ctk.StringVar()
         self.ocd_cfg_path = ctk.StringVar()
+
+        self.JTAG_SPEED_CHOICES = [
+            "Default (.cfg)",
+            "500",
+            "1000",
+            "2000",
+            "3000",
+            "4000",
+            "6000",
+            "10000",
+            "15000",
+        ]
+        self.ocd_jtag_speed = ctk.StringVar(value="Default (.cfg)")
 
         self.DEFAULT_HART_CHOICES = [AUTO_HART_LABEL, "hart0", "hart1", "hart2", "hart3", "hart4"]
         self.target_hart_var = ctk.StringVar(value=AUTO_HART_LABEL)
@@ -367,9 +381,83 @@ class ModernOpenOCD_GUI(ctk.CTk):
 
         self._update_target_mode_ui()
 
-        # Sub-row 1 inside ocd_frame: Global Target Hart Selector & Live Status Indicator
+        # Sub-row 1 inside ocd_frame: Pre-Start OpenOCD Extra Commands & JTAG Clock Override
+        args_bar = ctk.CTkFrame(ocd_frame, fg_color="transparent")
+        args_bar.grid(row=1, column=0, columnspan=next_col + 1, sticky="ew", padx=(10, 8), pady=(0, 3))
+
+        ctk.CTkLabel(
+            args_bar, text="OCD ARGS", font=("Consolas", 10, "bold"), text_color="#80CBC4"
+        ).pack(side="left", padx=(0, 14))
+
+        sep_args = ctk.CTkFrame(args_bar, width=1, height=16, fg_color="#333333")
+        sep_args.pack(side="left", padx=(0, 8), pady=2)
+
+        ctk.CTkLabel(args_bar, text="Extra Cmds:", font=("Consolas", 11)).pack(side="left", padx=(0, 5))
+
+        # Omit textvariable so CustomTkinter renders placeholder_text cleanly when empty
+        self.ent_ocd_extra = ctk.CTkEntry(
+            args_bar,
+            height=24,
+            font=("Consolas", 11),
+            placeholder_text='Optional pre-CFG Tcl / CLI args — e.g.  set DEVICE MPFS  or  --command "set DEVICE MPFS"',
+        )
+        self.ent_ocd_extra.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self.ent_ocd_extra.bind("<Return>", lambda e: self._refresh_cfg_smp_hint(), add="+")
+        self.ent_ocd_extra.bind("<FocusOut>", lambda e: self._refresh_cfg_smp_hint(), add="+")
+        self._tip(
+            self.ent_ocd_extra,
+            "Optional Pre-Start OpenOCD Commands / CLI Overrides (applied BEFORE -f <.cfg>):\n"
+            "• PolarFire SoC (MPFS) with board/microsemi-riscv.cfg:\n"
+            "    set DEVICE MPFS\n"
+            "  (or SoftConsole syntax:  --command \"set DEVICE MPFS\" )\n"
+            "• Multiple Tcl overrides (semicolon-separated):\n"
+            "    set DEVICE MPFS; set ACTEL_FLASHPRO_PORT FP6\n"
+            "• Full OpenOCD CLI flags (-c / --command / -s / --file) are also accepted.\n"
+            "(Pre-start setting: stop OpenOCD first before modifying.)",
+        )
+
+        self.btn_clr_extra = ctk.CTkButton(
+            args_bar,
+            text="✕",
+            width=24,
+            height=24,
+            fg_color="#424242",
+            hover_color="#616161",
+            command=self.clear_ocd_extra_cmds,
+        )
+        self.btn_clr_extra.pack(side="left", padx=(0, 10))
+        self._tip(self.btn_clr_extra, "Clear Extra OpenOCD Commands field")
+
+        sep_spd = ctk.CTkFrame(args_bar, width=1, height=16, fg_color="#333333")
+        sep_spd.pack(side="left", padx=(0, 8), pady=2)
+
+        ctk.CTkLabel(args_bar, text="JTAG Clock:", font=("Consolas", 11)).pack(side="left", padx=(0, 5))
+
+        self.jtag_speed_combo = ctk.CTkComboBox(
+            args_bar,
+            variable=self.ocd_jtag_speed,
+            values=self.JTAG_SPEED_CHOICES,
+            width=124,
+            height=24,
+            font=("Consolas", 11),
+        )
+        self.jtag_speed_combo.pack(side="left", padx=(0, 4))
+        self._tip(
+            self.jtag_speed_combo,
+            "Pre-Start JTAG Clock Override (kHz):\n"
+            "• Default (.cfg): Uses the adapter speed configured inside your .cfg script (typically 6000 kHz on FlashPro).\n"
+            "• Select or type an integer in kHz (e.g. 1000 or 2000): Appends -c \"adapter speed <khz>\" AFTER -f <.cfg> "
+            "so initial JTAG scan-chain discovery runs at your chosen clock.\n"
+            "(Tip: Lower to 500–2000 kHz for long cables, GPIO JTAG headers, or signal-integrity checks.)",
+        )
+
+        ctk.CTkLabel(args_bar, text="kHz", font=("Consolas", 11), text_color="#B0BEC5").pack(
+            side="left", padx=(0, 4)
+        )
+
+        # Sub-row 2 inside ocd_frame: Global Target Hart Selector & Live Status Indicator
         hart_bar = ctk.CTkFrame(ocd_frame, fg_color="transparent")
-        hart_bar.grid(row=1, column=0, columnspan=next_col + 1, sticky="ew", padx=(10, 8), pady=(0, 5))
+        hart_bar.grid(row=2, column=0, columnspan=next_col + 1, sticky="ew", padx=(10, 8), pady=(0, 5))
 
         ctk.CTkLabel(
             hart_bar, text="TARGET HART", font=("Consolas", 10, "bold"), text_color="#80CBC4"
@@ -1932,10 +2020,53 @@ class ModernOpenOCD_GUI(ctk.CTk):
             self.ocd_cfg_path.set(fp)
             self._refresh_cfg_smp_hint()
 
+    def get_ocd_extra_cmds(self) -> str:
+        if hasattr(self, "ent_ocd_extra") and self.ent_ocd_extra.winfo_exists():
+            return self.ent_ocd_extra.get().strip()
+        return ""
+
+    def set_ocd_extra_cmds(self, text: str):
+        if not hasattr(self, "ent_ocd_extra") or not self.ent_ocd_extra.winfo_exists():
+            return
+        prev_state = self.ent_ocd_extra.cget("state")
+        if prev_state == "disabled":
+            self.ent_ocd_extra.configure(state="normal")
+        self.ent_ocd_extra.delete(0, "end")
+        if text:
+            self.ent_ocd_extra.insert(0, text)
+        else:
+            # Trigger placeholder_text restoration when unfocused
+            if self.focus_get() is not self.ent_ocd_extra._entry:
+                try:
+                    self.ent_ocd_extra._activate_placeholder()
+                except Exception:
+                    pass
+        if prev_state == "disabled":
+            self.ent_ocd_extra.configure(state="disabled")
+        self._refresh_cfg_smp_hint()
+
+    def clear_ocd_extra_cmds(self):
+        if getattr(self, "ocd_process", None) is not None or getattr(self, "session_detached", False):
+            return
+        self.set_ocd_extra_cmds("")
+        self.focus_set()
+
+    def _set_prestart_ocd_controls_state(self, enabled: bool):
+        st = "normal" if enabled else "disabled"
+        if hasattr(self, "ent_ocd_extra") and self.ent_ocd_extra.winfo_exists():
+            self.ent_ocd_extra.configure(state=st)
+        if hasattr(self, "btn_clr_extra") and self.btn_clr_extra.winfo_exists():
+            self.btn_clr_extra.configure(state=st)
+        if hasattr(self, "jtag_speed_combo") and self.jtag_speed_combo.winfo_exists():
+            self.jtag_speed_combo.configure(state=st)
+
     def _refresh_cfg_smp_hint(self):
-        """Passively inspects the selected .cfg file for 'target smp' to inform multicore halt expectations."""
+        """Passively inspects .cfg and Extra Cmds for 'target smp' / 'DEVICE MPFS' multicore hints."""
         cfg = self.ocd_cfg_path.get().strip()
+        extra = self.get_ocd_extra_cmds()
         has_smp = False
+        has_mpfs = bool(re.search(r"\bset\s+DEVICE\s+MPFS\b", extra, re.IGNORECASE))
+
         if cfg and os.path.isfile(cfg):
             try:
                 with open(cfg, "r", encoding="utf-8", errors="ignore") as f:
@@ -1946,9 +2077,15 @@ class ModernOpenOCD_GUI(ctk.CTk):
                             break
             except Exception:
                 pass
-        self._cfg_has_smp = has_smp
+
+        self._cfg_has_smp = has_smp or has_mpfs
         if hasattr(self, "hart_hint_lbl") and self.hart_hint_lbl.winfo_exists():
-            if has_smp:
+            if has_mpfs:
+                self.hart_hint_lbl.configure(
+                    text="[MPFS override ready • PolarFire SoC 5-hart SMP]",
+                    text_color="#80CBC4",
+                )
+            elif has_smp:
                 self.hart_hint_lbl.configure(
                     text="[SMP in .cfg: breakpoints halt grouped harts]",
                     text_color="#80CBC4",
@@ -2221,6 +2358,7 @@ class ModernOpenOCD_GUI(ctk.CTk):
             self.btn_rst.configure(state="normal")
             self.hart_combo.configure(state="normal")
             self.btn_probe_harts.configure(state="normal")
+            self._set_prestart_ocd_controls_state(True)
             self._set_hart_badge_offline(connecting=False)
             self._update_target_mode_ui()
             self.log_msg("Detached session aborted. Ready to start a fresh OpenOCD session.")
@@ -2229,21 +2367,47 @@ class ModernOpenOCD_GUI(ctk.CTk):
         if self.ocd_process is None:
             exe = self.ocd_exe_path.get().strip()
             cfg = self.ocd_cfg_path.get().strip()
-            if not exe or not cfg:
-                self.log_msg("ERROR: Must select both OpenOCD exe and a .cfg file.")
+            extra = self.get_ocd_extra_cmds()
+            spd_raw = self.ocd_jtag_speed.get().strip()
+
+            _, _, cmd_err, notes = build_openocd_command(
+                exe_path=exe,
+                cfg_path=cfg,
+                extra_cmds=extra,
+                jtag_speed_khz=spd_raw,
+            )
+            if cmd_err:
+                self.log_msg(f"ERROR: {cmd_err}")
                 return
+
+            for n in notes:
+                self.log_msg(f"[OCD Args] {n}")
+
             try:
                 set_session_detached(False)
                 clear_openocd_target_cache()
                 self._refresh_cfg_smp_hint()
                 self.abort_transfers = False
-                proc = start_openocd_console(exe, cfg)
+                proc = start_openocd_console(
+                    exe,
+                    cfg,
+                    extra_cmds=extra,
+                    jtag_speed_khz=spd_raw,
+                )
                 self.ocd_process = proc
                 self.btn_start_ocd.configure(text="Stop OpenOCD", fg_color="#C62828", hover_color="#b71c1c")
                 self.btn_detach_ocd.configure(text="Detach Session", state="normal")
                 self.btn_resume_ocd.configure(text="Resume Session", state="disabled")
+                self._set_prestart_ocd_controls_state(False)
                 self._set_hart_badge_offline(connecting=True)
-                self.log_msg("OpenOCD started in colorized console window.")
+
+                ovr_parts = []
+                if extra:
+                    ovr_parts.append(f"Extra: {extra}")
+                if spd_raw and spd_raw.lower() not in ("default", "default (.cfg)", "auto", ".cfg", "cfg"):
+                    ovr_parts.append(f"JTAG: {spd_raw} kHz")
+                ovr_tag = f" [{', '.join(ovr_parts)}]" if ovr_parts else ""
+                self.log_msg(f"OpenOCD started in colorized console window{ovr_tag}.")
 
                 def _wait_ready_and_discover():
                     ready, err = wait_for_openocd_ready(proc=proc, timeout=8.0)
@@ -2272,6 +2436,7 @@ class ModernOpenOCD_GUI(ctk.CTk):
 
                 threading.Thread(target=_wait_ready_and_discover, daemon=True).start()
             except Exception as e:
+                self._set_prestart_ocd_controls_state(True)
                 self.log_msg(f"Failed to start OpenOCD: {e}")
         else:
             set_session_detached(False)
@@ -2280,6 +2445,7 @@ class ModernOpenOCD_GUI(ctk.CTk):
             self.ocd_process = None
             clear_openocd_target_cache()
             self._last_hart_evt = None
+            self._set_prestart_ocd_controls_state(True)
             self._set_hart_badge_offline(connecting=False)
             self.btn_start_ocd.configure(text="Start OpenOCD", fg_color="#00695C", hover_color="#004D40")
             self.log_msg("OpenOCD server stopped. All polling and queued reads flushed.")
@@ -2415,6 +2581,7 @@ class ModernOpenOCD_GUI(ctk.CTk):
                 self.btn_rst.configure(state="disabled")
                 self.hart_combo.configure(state="disabled")
                 self.btn_probe_harts.configure(state="disabled")
+                self._set_prestart_ocd_controls_state(False)
                 self.hart_indicator_badge.configure(
                     text=f" 🔌 DETACHED: {snap_hart or 'target'} ",
                     fg_color="#3B1B54",
@@ -2439,6 +2606,8 @@ class ModernOpenOCD_GUI(ctk.CTk):
 
         exe = self.ocd_exe_path.get().strip()
         cfg = self.ocd_cfg_path.get().strip()
+        extra = self.get_ocd_extra_cmds()
+        spd_raw = self.ocd_jtag_speed.get().strip()
 
         self.btn_resume_ocd.configure(text="Reconnecting...", state="disabled")
         self.btn_start_ocd.configure(state="disabled")
@@ -2447,16 +2616,27 @@ class ModernOpenOCD_GUI(ctk.CTk):
             spawned_proc = None
             already_up, _ = wait_for_openocd_ready(proc=None, timeout=0.4)
             if not already_up:
-                if not exe or not cfg:
+                _, _, cmd_err, _ = build_openocd_command(
+                    exe_path=exe,
+                    cfg_path=cfg,
+                    extra_cmds=extra,
+                    jtag_speed_khz=spd_raw,
+                )
+                if cmd_err:
                     self.after(
                         0,
-                        lambda: self._on_resume_failed(
-                            "Select OpenOCD Exe and CFG paths (or start external OpenOCD) before clicking 'Resume Session'."
+                        lambda msg=cmd_err: self._on_resume_failed(
+                            f"{msg} (or start external OpenOCD before clicking 'Resume Session')."
                         ),
                     )
                     return
                 try:
-                    spawned_proc = start_openocd_console(exe, cfg)
+                    spawned_proc = start_openocd_console(
+                        exe,
+                        cfg,
+                        extra_cmds=extra,
+                        jtag_speed_khz=spd_raw,
+                    )
                 except Exception as e:
                     self.after(0, lambda err=str(e): self._on_resume_failed(f"Failed to launch OpenOCD: {err}"))
                     return
@@ -2570,6 +2750,7 @@ class ModernOpenOCD_GUI(ctk.CTk):
         self.btn_rst.configure(state="normal")
         self.hart_combo.configure(state="normal")
         self.btn_probe_harts.configure(state="normal")
+        self._set_prestart_ocd_controls_state(self.ocd_process is None)
         self._update_target_mode_ui()
         if probe_res and probe_res.get("ok"):
             self._apply_hart_event_ui(probe_res)
@@ -3060,7 +3241,6 @@ class ModernOpenOCD_GUI(ctk.CTk):
                 if not res.get("halted"):
                     self.target_halted_at_bp = False
                     self.update_hart_badge_state("running")
-                    self.target_halted_at_bp = True
                     self.log_msg(
                         f"Loaded '{fname}' ({kb:.1f} KB in {dt:.2f}s, {rate_kbs:.1f} KB/s) -> "
                         f"running from entry {entry_hex}."
