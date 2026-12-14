@@ -7,6 +7,11 @@ import shlex
 import socket
 import subprocess
 import time
+import threading
+from collections import deque
+from ocd_logger import debug_logger, spawn_console_viewer_window
+
+debug_logger.register_module("ocd_backend", __file__)
 
 AUTO_HART_LABEL = "Auto (OCD Current)"
 
@@ -388,7 +393,14 @@ class OpenOCDSession:
             self.sock.settimeout(self.timeout)
             if self.apply_hart:
                 _sync_target_hart_on_session(self, force_probe=False, emit_event=True)
-        except Exception:
+        except Exception as exc:
+            if debug_logger.enabled and debug_logger.verbose_tcl:
+                debug_logger.log_event(
+                    "TCL-CONN",
+                    f"Connect {self.host}:{self.port} failed: {exc!r}",
+                    level="DEBUG",
+                    record_when_off=False,
+                )
             self.__exit__(None, None, None)
             raise
         return self
@@ -406,15 +418,28 @@ class OpenOCDSession:
         if command.strip() == "[[target current] curstate]":
             command = "[target current] curstate"
 
-        self.sock.sendall(command.encode("utf-8") + b"\x1a")
-        resp = b""
-        while b"\x1a" not in resp:
-            chunk = self.sock.recv(1024)
-            if not chunk:
-                break
-            resp += chunk
-        return resp.decode("utf-8", errors="ignore").strip("\x1a\r\n")
+        t0 = time.perf_counter()
+        try:
+            self.sock.sendall(command.encode("utf-8") + b"\x1a")
+            resp = b""
+            while b"\x1a" not in resp:
+                chunk = self.sock.recv(1024)
+                if not chunk:
+                    break
+                resp += chunk
+        except Exception as exc:
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            debug_logger.log_tcl_transaction(
+                command, resp=None, elapsed_ms=dt_ms, error=exc, host=self.host, port=self.port
+            )
+            raise
 
+        decoded = resp.decode("utf-8", errors="ignore").strip("\x1a\r\n")
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        debug_logger.log_tcl_transaction(
+            command, resp=decoded, elapsed_ms=dt_ms, host=self.host, port=self.port
+        )
+        return decoded
 
 def parse_jtag_speed_khz(speed_spec) -> tuple:
     """
@@ -457,7 +482,11 @@ def parse_extra_ocd_args(extra_cmds: str) -> tuple:
         return (["-c", raw] if raw else []), None
 
     # Mode 2: Explicit OpenOCD CLI flags (-c / --command / -s / --search / -f / --file / -d)
-    tokens = shlex.split(raw, posix=False)
+    try:
+        tokens = shlex.split(raw, posix=False)
+    except ValueError as exc:
+        return None, f"Quote error in Extra OCD Cmds: {exc}"
+
     out = []
     for tok in tokens:
         if tok.startswith("-") and "=" in tok:
@@ -492,12 +521,15 @@ def build_openocd_command(
       openocd [-s <dirs>...] [extra pre-cfg args] [-f <cfg_file>] [-c "adapter speed <khz>"]
     Returns (cmd_list, work_dir, error_or_None, notes_list).
     """
-    exe = (exe_path or "").strip()
-    cfg = (cfg_path or "").strip()
+    exe = (exe_path or "").strip().strip('"').strip("'")
+    cfg = (cfg_path or "").strip().strip('"').strip("'")
     notes = []
 
     if not exe:
         return None, None, "Must select the OpenOCD executable path.", notes
+
+    if "/" in exe or "\\" in exe:
+        exe = os.path.normpath(exe)
 
     extra_args, extra_err = parse_extra_ocd_args(extra_cmds)
     if extra_err:
@@ -523,7 +555,7 @@ def build_openocd_command(
     search_dirs = []
     cfg_file = ""
     if cfg:
-        cfg_abs = os.path.abspath(cfg)
+        cfg_abs = os.path.normpath(os.path.abspath(cfg))
         cfg_dir = os.path.dirname(cfg_abs)
         cfg_file = os.path.basename(cfg_abs)
         work_dir = cfg_dir
@@ -558,6 +590,10 @@ def build_openocd_command(
             notes.append(f"Deduplicated '{extra_args[i]} {extra_args[i + 1]}' (already selected in CFG).")
             i += 2
             continue
+        if extra_args[i] in ("-s", "--search") and (i + 1) < len(extra_args):
+            filtered_extra.extend([extra_args[i], os.path.normpath(extra_args[i + 1])])
+            i += 2
+            continue
         filtered_extra.append(extra_args[i])
         i += 1
 
@@ -590,39 +626,200 @@ def start_openocd_console(
         raise ValueError(err)
 
     if os.name == "nt":
-        cmdline = subprocess.list2cmdline(cmd_list)
-        ps_cmdline = cmdline.replace("'", "''")
+        def _ps_quote(val: str) -> str:
+            return "'" + val.replace("'", "''") + "'"
+
+        exe_ps = _ps_quote(cmd_list[0])
+        args_ps = ", ".join(_ps_quote(a) for a in cmd_list[1:])
+        disp_cmd = subprocess.list2cmdline(cmd_list).replace("'", "''")
+
         ps_script = (
+            "$ErrorActionPreference = 'Continue'; "
             "$host.UI.RawUI.WindowTitle = 'OpenOCD Live Console'; "
-            f"$cmdLine = '{ps_cmdline}'; "
-            "Write-Host ('[Launch] ' + $cmdLine) -ForegroundColor DarkGray; "
-            "& cmd.exe /d /s /c ('\"' + $cmdLine + ' 2>&1\"') | ForEach-Object { "
-            "$line = $_.ToString(); "
-            "if ($line -match 'Error') { Write-Host $line -ForegroundColor Red } "
+            f"$ocdExe = {exe_ps}; "
+            f"$ocdArgs = @({args_ps}); "
+            f"Write-Host '[Launch] {disp_cmd}' -ForegroundColor DarkGray; "
+            "& $ocdExe @ocdArgs 2>&1 | ForEach-Object { "
+            "if ($_ -is [System.Management.Automation.ErrorRecord]) { "
+            "$line = $_.Exception.Message; "
+            "$isLaunchErr = ($_.FullyQualifiedErrorId -notlike 'NativeCommandError*') "
+            "} else { "
+            "$line = [string]$_; "
+            "$isLaunchErr = $false "
+            "}; "
+            "if ($null -ne $line) { "
+            "if ($isLaunchErr -or ($line -match 'Error')) { Write-Host $line -ForegroundColor Red } "
             "elseif ($line -match 'Warn') { Write-Host $line -ForegroundColor Yellow } "
             "elseif ($line -match 'Info') { Write-Host $line -ForegroundColor Cyan } "
-            "else { Write-Host $line -ForegroundColor Gray } }"
+            "else { Write-Host $line -ForegroundColor Gray } "
+            "} }"
         )
         encoded = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
-        ps_cmd = ["powershell", "-NoLogo", "-NoExit", "-EncodedCommand", encoded]
+        ps_cmd = [
+            "powershell",
+            "-NoLogo",
+            "-NoProfile",
+            "-NoExit",
+            "-EncodedCommand",
+            encoded,
+        ]
         return subprocess.Popen(ps_cmd, cwd=work_dir, creationflags=subprocess.CREATE_NEW_CONSOLE)
 
     return subprocess.Popen(cmd_list, cwd=work_dir)
 
+def start_openocd_console(
+    exe_path: str,
+    cfg_path: str,
+    extra_cmds: str = "",
+    jtag_speed_khz=None,
+    show_console: bool = True,
+):
+    """Spawns openocd.exe directly (no cmd.exe/PowerShell) and streams output to logger + ANSI console."""
+    cmd_list, work_dir, err, notes = build_openocd_command(
+        exe_path=exe_path,
+        cfg_path=cfg_path,
+        extra_cmds=extra_cmds,
+        jtag_speed_khz=jtag_speed_khz,
+    )
+    if err:
+        debug_logger.log_event("PROC", f"OpenOCD command build error: {err}", level="ERROR")
+        raise ValueError(err)
+
+    debug_logger.log_process_launch(
+        cmd_list,
+        work_dir,
+        extra_meta={"extra_cmds": extra_cmds, "jtag_speed_khz": jtag_speed_khz, "notes": notes},
+    )
+
+    no_win_flag = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+    try:
+        proc = subprocess.Popen(
+            cmd_list,
+            cwd=work_dir,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            creationflags=no_win_flag,
+        )
+    except Exception as exc:
+        debug_logger.log_exception("PROC", f"Failed to spawn openocd.exe ({cmd_list[0]!r})", exc)
+        raise
+
+    proc._ocd_last_errors = deque(maxlen=6)
+    viewer = spawn_console_viewer_window() if (show_console and os.name == "nt") else None
+    proc._console_viewer = viewer
+
+    if viewer is not None and viewer.stdin is not None:
+        try:
+            viewer.stdin.write(f"[Backend] {os.path.abspath(__file__)}\n")
+            viewer.stdin.write(f"[CWD]     {work_dir}\n")
+            viewer.stdin.write(f"[Launch]  {subprocess.list2cmdline(cmd_list)}\n")
+            viewer.stdin.flush()
+        except OSError:
+            pass
+
+    def _pump_openocd_stream():
+        viewer_pipe = viewer.stdin if viewer is not None else None
+        try:
+            if proc.stdout is not None:
+                for raw_line in proc.stdout:
+                    line = raw_line.rstrip("\r\n")
+                    debug_logger.log_openocd_output(line)
+                    if "error" in line.lower() and not line.lower().startswith("error: jtag tap:"):
+                        proc._ocd_last_errors.append(line.strip())
+                    if viewer_pipe is not None:
+                        try:
+                            viewer_pipe.write(line + "\n")
+                            viewer_pipe.flush()
+                        except OSError:
+                            viewer_pipe = None
+        except Exception as exc:
+            debug_logger.log_exception("PROC", "OpenOCD output reader error", exc)
+        finally:
+            rc = proc.poll()
+            if rc is None:
+                try:
+                    rc = proc.wait(timeout=0.5)
+                except Exception:
+                    rc = None
+            debug_logger.log_event(
+                "PROC",
+                f"openocd.exe (PID={proc.pid}) exited with return code {rc}",
+                level="ERROR" if rc not in (0, None) else "INFO",
+            )
+            if viewer_pipe is not None:
+                try:
+                    viewer_pipe.write(f"[Exit] openocd.exe terminated (exit code {rc})\n")
+                    viewer_pipe.close()
+                except OSError:
+                    pass
+
+    threading.Thread(target=_pump_openocd_stream, daemon=True).start()
+    return proc
+
 
 def stop_openocd_console(proc):
-    """Cleanly terminates OpenOCD and any wrapper console process."""
+    """Cleanly terminates OpenOCD and any auxiliary console viewer window."""
     if not proc:
         return
+    viewer = getattr(proc, "_console_viewer", None)
+    debug_logger.log_event("PROC", f"Stopping OpenOCD (PID={proc.pid})")
     if os.name == "nt":
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        for p in (proc, viewer):
+            if p is not None:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(p.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
     else:
-        proc.terminate()
-        proc.wait()
+        try:
+            proc.terminate()
+            proc.wait(timeout=2.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+def wait_for_openocd_ready(proc=None, timeout=12.0):
+    """Polls port 6666 until OpenOCD finishes JTAG target examination and reports curstate."""
+    deadline = time.monotonic() + timeout
+    last_err = "Timed out waiting for OpenOCD TCL port 6666"
+    valid_states = ("halted", "running", "reset", "debug-running")
+
+    while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            time.sleep(0.05)  # Let reader thread drain final stderr lines
+            errs = list(getattr(proc, "_ocd_last_errors", ()))
+            detail = f" — {errs[-1]}" if errs else " (check console / USB JTAG driver)."
+            msg = f"OpenOCD exited prematurely (code {proc.returncode}){detail}"
+            debug_logger.log_event("PROC", msg, level="ERROR")
+            return False, msg
+        try:
+            with OpenOCDSession(
+                timeout=1.5, connect_timeout=0.25, ignore_detach=True, apply_hart=False
+            ) as ocd:
+                state = ocd.send("[target current] curstate").strip().lower()
+                if any(s in state for s in valid_states):
+                    debug_logger.log_event("PROC", f"OpenOCD ready on port 6666 (initial state: {state!r})")
+                    return True, state
+                if state:
+                    last_err = f"Unexpected target state: {state}"
+        except Exception as e:
+            last_err = str(e)
+        time.sleep(0.25)
+
+    errs = list(getattr(proc, "_ocd_last_errors", ())) if proc is not None else []
+    if errs:
+        last_err = f"{last_err} | OpenOCD reported: {errs[-1]}"
+    debug_logger.log_event("PROC", f"OpenOCD readiness failed: {last_err}", level="ERROR")
+    return False, last_err
 
 
 def graceful_shutdown_openocd(proc, host="127.0.0.1", port=6666, wait_s=1.5):
@@ -637,31 +834,6 @@ def graceful_shutdown_openocd(proc, host="127.0.0.1", port=6666, wait_s=1.5):
             break
     time.sleep(0.2)
     stop_openocd_console(proc)
-
-
-def wait_for_openocd_ready(proc=None, timeout=8.0):
-    """Polls port 6666 until OpenOCD finishes JTAG target examination and reports curstate."""
-    deadline = time.monotonic() + timeout
-    last_err = "Timed out waiting for OpenOCD TCL port 6666"
-    valid_states = ("halted", "running", "reset", "debug-running")
-
-    while time.monotonic() < deadline:
-        if proc is not None and proc.poll() is not None:
-            return False, "OpenOCD process exited prematurely (check console / USB JTAG driver)."
-        try:
-            with OpenOCDSession(
-                timeout=1.5, connect_timeout=0.25, ignore_detach=True, apply_hart=False
-            ) as ocd:
-                state = ocd.send("[target current] curstate").strip().lower()
-                if any(s in state for s in valid_states):
-                    return True, state
-                if state:
-                    last_err = f"Unexpected target state: {state}"
-        except Exception as e:
-            last_err = str(e)
-        time.sleep(0.25)
-
-    return False, last_err
 
 
 def parse_map_file(filepath: str):
@@ -1614,6 +1786,8 @@ def load_elf_to_target(elf_info: dict, load_mode: str = "soft_run") -> dict:
     dyn_timeout = max(15.0, min(180.0, 10.0 + (total_bytes / 3072.0)))
     tcl_path = os.path.abspath(filepath).replace("\\", "/")
     notes = []
+
+    debug_logger.log_elf_load_plan(elf_info, load_mode)
 
     with OpenOCDSession(timeout=dyn_timeout) as ocd:
         state = (ocd.send("[target current] curstate") or "").strip().lower()

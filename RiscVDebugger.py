@@ -37,6 +37,9 @@ from ocd_backend import (
     load_elf_to_target,
 )
 
+from ocd_logger import debug_logger, open_log_file_external
+debug_logger.register_module("gui", __file__)
+
 from elf_dwarf import parse_elf_file, execute_address_plan
 
 from widgets_telemetry import (
@@ -837,6 +840,62 @@ class ModernOpenOCD_GUI(ctk.CTk):
             anchor="w",
         )
         author_lbl.pack(side="left")
+
+        # Optional Diagnostic Logger Controls (right side of footer, OFF by default)
+        self.btn_open_dbg_log = ctk.CTkButton(
+            footer_frame,
+            text="Open Log",
+            width=68,
+            height=20,
+            font=("Consolas", 10),
+            fg_color="#37474F",
+            hover_color="#455A64",
+            state="normal" if debug_logger.log_filepath else "disabled",
+            command=self._open_debug_log_file,
+        )
+        self.btn_open_dbg_log.pack(side="right", padx=(4, 0))
+        self._tip(self.btn_open_dbg_log, "Open the active diagnostic .log file in your default editor")
+
+        self.dbg_log_level_var = ctk.StringVar(
+            value="Verbose TCL" if debug_logger.verbose_tcl else "Standard"
+        )
+        self.dbg_log_level_menu = ctk.CTkOptionMenu(
+            footer_frame,
+            variable=self.dbg_log_level_var,
+            values=["Standard", "Verbose TCL"],
+            width=104,
+            height=20,
+            font=("Consolas", 10),
+            fg_color="#263238",
+            button_color="#37474F",
+            command=self._on_debug_log_level_changed,
+        )
+        self.dbg_log_level_menu.pack(side="right", padx=(4, 2))
+        self._tip(
+            self.dbg_log_level_menu,
+            "Diagnostic Log Verbosity:\n"
+            "• Standard: OpenOCD launch argv/cwd, console output, ELF segments, control TCL & errors (polls coalesced).\n"
+            "• Verbose TCL: Logs every raw TX/RX packet on port 6666.",
+        )
+
+        self.dbg_log_enabled_var = ctk.BooleanVar(value=debug_logger.enabled)
+        self.sw_dbg_log = ctk.CTkSwitch(
+            footer_frame,
+            text="Debug Log",
+            variable=self.dbg_log_enabled_var,
+            width=86,
+            switch_width=30,
+            switch_height=15,
+            progress_color="#00ACC1",
+            font=("Consolas", 10),
+            text_color="#90A4AE",
+            command=self._toggle_debug_logger,
+        )
+        self.sw_dbg_log.pack(side="right", padx=(0, 4))
+        self._tip(
+            self.sw_dbg_log,
+            "Optional file logger (./logs/ocd_debug_*.log). OFF by default for zero polling overhead.",
+        )
 
     def _cancel_sync_plot_timer(self):
         if self._sync_plot_timer is not None:
@@ -2873,6 +2932,7 @@ class ModernOpenOCD_GUI(ctk.CTk):
             stop_openocd_console(self.ocd_process)
             self.ocd_process = None
         finally:
+            debug_logger.close_on_exit()
             self.destroy()
 
     def _register_and_merge_symbol_source(self, kind: str, src_data: dict):
@@ -3476,10 +3536,31 @@ class ModernOpenOCD_GUI(ctk.CTk):
             self.log_msg(f"ERROR loading layout: {e}\n{traceback.format_exc()}")
 
     def log_msg(self, msg):
-        self.log_text.configure(state="normal")
-        self.log_text.insert("end", msg + "\n")
-        self.log_text.see("end")
-        self.log_text.configure(state="disabled")
+     debug_logger.log_gui_message(msg)
+     self.log_text.configure(state="normal")
+     self.log_text.insert("end", msg + "\n")
+     self.log_text.see("end")
+     self.log_text.configure(state="disabled")
+
+    def _toggle_debug_logger(self):
+     if self.dbg_log_enabled_var.get():
+         verbose = self.dbg_log_level_var.get() == "Verbose TCL"
+         fp = debug_logger.enable(verbose_tcl=verbose)
+         self.btn_open_dbg_log.configure(state="normal")
+         self.log_msg(f"[Debug Log] Recording diagnostics -> {fp}")
+     else:
+         debug_logger.disable()
+         self.log_msg("[Debug Log] Diagnostic file logging paused.")
+
+    def _on_debug_log_level_changed(self, choice: str):
+        debug_logger.set_verbose_tcl(choice == "Verbose TCL")
+        if debug_logger.enabled:
+            self.log_msg(f"[Debug Log] Verbosity set to '{choice}'.")
+
+    def _open_debug_log_file(self):
+        ok, info = open_log_file_external(debug_logger.log_filepath)
+        if not ok:
+            self.log_msg(f"[Debug Log] {info}")
 
 
 if __name__ == "__main__":
