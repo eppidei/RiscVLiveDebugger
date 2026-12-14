@@ -38,6 +38,7 @@ This dashboard bypasses GDB entirely and communicates directly with OpenOCD's li
 - **Low-Intrusion Live Tuning & Batch Telemetry:** For live monitoring and parameter adjustments, the core is halted, read/written, and resumed within microsecond windows—protected by a **4-Layer Refresh-Time Safety Guard** that slices large batches into micro-halts (`<= 45 ms`) and auto-throttles JTAG bus load (`<= 65%`).
 - **All-in-One ELF/DWARF & C Expression Engine:** Parses `.elf` (DWARF v2–v5), `.map`, and `.lst` files with zero external Python packages—unlocking `struct.field`, multi-dimensional arrays (`matrix[1][3]`), and live pointer dereferencing (`*ptr`, `ptr->field`) with `NULL` and alignment fault guards.
 - **Hardware Breakpoints with Visual Stop/Next-Step Inspection:** Uses native RISC-V hardware triggers (`bp` and `wp`) to catch faults at full clock speed, snapshot all RAM variables, preview upcoming branch/call/return destinations, and execute **Step Over** / **Step Into** with visual confirmation.
+- **Global Multi-Core / Hart Selection & Pre-Start OpenOCD Overrides:** Supports global target hart/core selection (`Auto` or pinned hart/index with automatic target discovery and graceful fallback), pre-CFG Tcl/CLI overrides (e.g., `set DEVICE MPFS` for PolarFire SoC), and pre-start JTAG clock speed overrides (`kHz`).
 - **Optional GDB-Free `.elf` Target Loading:** Downloads compiled `.elf` `PT_LOAD` segments straight into target RAM (`load_image`), verifies entry memory, and launches from `_start` or halts cleanly at `main()`—eliminating the need to open SoftConsole just to push a debug build into LSRAM/DDR.
 - **Headless MCP Server for AI-Assisted Verification:** Exposes C source/DWARF correlation, live target telemetry, deterministic waveform/step-response/FFT analysis, and policy-gated supervisor tuning over `stdio` to AI coding assistants (VS Code Copilot, Claude Desktop/Code, Cursor)—while keeping breakpoints, stepping, and write permissions strictly under human control.
 
@@ -72,7 +73,7 @@ Although **`Load .elf`** replaces GDB for day-to-day RAM firmware loading, live 
 4. **Unlimited Software Breakpoints, Complex Hit Conditions & RTOS Thread Awareness:**
    This tool uses **non-intrusive RISC-V hardware triggers (`bp ... hw`, `wp`)**, which are bounded by the core's synthesized trigger registers (`tdata1`/`tdata2`, typically 2–4 on `MIV_RV32`). Use GDB when you need dozens of simultaneous software breakpoints (`ebreak` RAM/flash patching), host-evaluated conditional breakpoints (`break foo if i == 500 && err != 0`), or FreeRTOS/Zephyr task-aware thread switching.
 5. **Deep Trap / Exception Post-Mortem, Arbitrary CSR Editing & Semihosting:**
-   Diagnosing early boot crashes or Synchronous Traps (`mcause`, `mepc`, `mtval`, `mstatus`), editing arbitrary GPR/FPU/CSR registers interactively, invoking target C functions (`call helper()`), Multi-Hart SMP lockstep debugging, and JTAG semihosting (`printf` over JTAG) still require a full GDB session.
+   Diagnosing early boot crashes or Synchronous Traps (`mcause`, `mepc`, `mtval`, `mstatus`), editing arbitrary GPR/FPU/CSR registers interactively, invoking target C functions (`call helper()`), simultaneously monitoring mixed harts across distinct per-widget `.elf` images, and JTAG semihosting (`printf` over JTAG) still require a full GDB session.
 
 ---
 
@@ -82,8 +83,8 @@ The codebase is organized into eight focused Python modules—keeping the intera
 
 ```text
 RiscVLiveDebugger/
-├── RiscVDebugger.py         # Main GUI, capsule toolbars, target loader, Refresh Guard, Read All Auto, layout manager
-├── ocd_backend.py           # OpenOCD TCP client, console launcher, .map/.lst parsers, RV32IMC step & context engine, ELF loader
+├── RiscVDebugger.py         # Main GUI, capsule toolbars, OCD args/hart selector, target loader, Refresh Guard, layout manager
+├── ocd_backend.py           # OpenOCD TCP client, hart sync/fallback, CLI builder, .map/.lst parsers, RV32IMC step & ELF loader
 ├── elf_dwarf.py             # Pure-Python ELF32/ELF64 & DWARF (v2-v5) parser and C struct/array/pointer expression planner
 ├── waveform_analysis.py     # Pure-Python stats, signal health, step-response solver, radix-2 FFT, and spec verifier
 ├── mcp_server.py            # Headless stdio MCP server (11 tools across context, live reads, waveforms & policy-gated writes)
@@ -115,22 +116,23 @@ RiscVLiveDebugger/
                                                v
                   Shared Core (elf_dwarf.py + ocd_backend.py / TCP Port 6666)
   - Thread-safe Mutex Lock & Halted-State Preservation (never resumes human-halted cores)
+  - Global Target Hart / Core Sync with Automatic Discovery & Graceful Fallback
   - 4-Layer Refresh Guard: Micro-Halt Slicing (<=45 ms) & Duty-Cycle Throttle (<=65%)
   - Hardware Triggers -> Stop/Next-Step Context + Step Over / Step Into + Snapshot
   - Optional ELF PT_LOAD Target Loader & Startup-Gated Supervisor Write Rollback
                                                |
 +----------------------------------------------v----------------------------------------------+
 |                                   OpenOCD Server Process                                    |
-|                            (Colorized PowerShell / Console Stream)                          |
+|            (Pre-CFG Extra Cmds + Post-CFG JTAG Speed + Colorized Console Stream)            |
 +----------------------------------------------+----------------------------------------------+
                                                |
                                 JTAG / SWD Hardware Interface
                                 (Microchip FlashPro / FTDI / J-Link)
                                                |
 +----------------------------------------------v----------------------------------------------+
-|                              Target System (PolarFire FPGA)                                 |
+|                        Target System (PolarFire FPGA / PolarFire SoC)                       |
 |  +-----------------------------+                 +---------------------------------------+  |
-|  |       Mi-V RISC-V Core      | <---Bus--->     |     Uncached LSRAM / DDR / ITIM       |  |
+|  |  Mi-V / E51+U54 RISC-V Core | <---Bus--->     |     Uncached LSRAM / DDR / ITIM       |  |
 |  |   (Debug Program Buffer)    |                 |     Mapped via .elf / .map / .lst     |  |
 |  +-----------------------------+                 +---------------------------------------+  |
 +---------------------------------------------------------------------------------------------+
@@ -235,7 +237,10 @@ Add `ENABLE_LIVE_TUNING` under **Project Properties ➔ C/C++ Build ➔ Settings
 ### Grouped 3-Bar Capsule Toolbar
 Controls are organized into seven labeled capsules across three compact bars with hover tooltips on every control:
 
-1. **Bar 1 — `OPENOCD`:** `openocd.exe` and `.cfg` selectors, **Start / Stop OpenOCD**, **Detach / Resume Session** (external JTAG handoff), **Reset CPU**, **Target Mode Dropdown** (`Attach (Running)` / `Load .elf & Run (Soft)` / `Load .elf & Run (Reset)` / `Load .elf & Break @ main`), and **Load**.
+1. **Bar 1 — `OPENOCD` (3 Compact Sub-Rows):**
+   - **Connection Row:** `openocd.exe` and `.cfg` selectors, **Start / Stop OpenOCD**, **Detach / Resume Session** (external JTAG handoff), **Reset CPU**, **Target Mode Dropdown** (`Attach (Running)` / `Load .elf & Run (Soft)` / `Load .elf & Run (Reset)` / `Load .elf & Break @ main`), and **Load**.
+   - **`OCD ARGS` Sub-Row:** Pre-start **Extra Cmds** entry (for Tcl/CLI overrides applied *before* `-f <.cfg>`, such as `set DEVICE MPFS` on PolarFire SoC) + **`✕`** clear button, and pre-start **JTAG Clock (`kHz`)** selector (`Default (.cfg)` or custom integer kHz applied *after* `-f <.cfg>`). Both fields lock automatically while a managed OpenOCD instance is running.
+   - **`TARGET HART` Sub-Row:** Global target hart/core selector (`Auto (OCD Current)`, discovered target names, or hart indices `0..4` / `hart0..hart4`), **`⟳ Probe`** live target discovery button, color-coded **Live Hart Status Badge** (showing active hart, running/halted state, total hart count, and a per-hart state table on hover), and `.cfg` / `MPFS` **`SMP` hint** indicator.
 2. **Bar 2 — `SYMBOLS` | `LIVE SYNC` | `LAYOUT`:**
    - **`SYMBOLS`:** **Load .elf**, **Load .map**, **Load .lst**, and **`✕`** (clear symbols).
    - **`LIVE SYNC`:** **Read All**, **Auto** switch + **`ms`** period, **Sync Target**, and **Align Plots**.
@@ -312,12 +317,13 @@ Across all three monitor widgets (**`+ Read Var`**, **`+ Mem Plotter`**, and **`
 All three breakpoint widgets (`+ Func`, `+ Line`, `+ Var`) use native RISC-V Debug Triggers (`hw`) and share a unified **Execution Inspector & Split-Pane Snapshot** UI:
 
 - **3-Row Visual Execution & Next-Step Inspector (`exec_card`):**
-  - **State Badge & Step Confirmation Header:** Displays live status pills (`● ARMED — WAITING`, `● STOPPED AT BREAKPOINT`, `⏳ STEP OVER...`, `✔ STEP #N CONFIRMED`, `✔ ENTERED <func>`, `✔ RETURNED`, `↻ SAME C LINE`) with exact transition telemetry: `old_PC (old_line) ➔ new_PC (new_line) [+bytes, insts, calls skipped, vars changed]`.
+  - **State Badge & Step Confirmation Header:** Displays live status pills (`● ARMED — WAITING`, `● STOPPED AT BREAKPOINT [<active_hart>]`, `⏳ STEP OVER...`, `✔ STEP #N CONFIRMED`, `✔ ENTERED <func>`, `✔ RETURNED`, `↻ SAME C LINE`) with exact transition telemetry: `old_PC (old_line) ➔ new_PC (new_line) [+bytes, insts, calls skipped, vars changed]`.
   - **`STOPPED ▶` Row:** Shows halted `PC`, enclosing `[function+0xOffset]`, `file.c:line`, C source statement snippet (from `.elf` local source files or `.lst`), and the exact RISC-V instruction mnemonic (from `.lst` or live RV32IMC hardware instruction decoding). On **`+ Var`** watchpoints, this immediately pinpoints the exact function and C statement that accessed the watched variable.
   - **`NEXT ⏭` Preview Row:** Predicts the upcoming execution path *before* you step—displaying both post-call return line (`Step Over`) and callee entry (`Step Into`) on function calls, fall-through vs. jump targets on conditional branches, loop back-edges, or live caller destinations via `reg ra` on `ret`.
 - **`Step Over` & `Step Into` Engine:**
   - When `.elf` (DWARF) or `.lst` line tables are loaded, steps across complete multi-instruction C statements; otherwise steps single RV32IMC (`16`/`32`-bit) instructions.
   - **`Step Over`** executes `call` / `jal` / `jalr` subroutines at full CPU speed using a temporary hardware breakpoint at `PC + insn_len` (with a `3.0 s` safety timeout halt if a callee blocks).
+- **Multi-Core / Hart Switch Awareness:** When debugging an SMP-grouped multi-core target (such as PolarFire SoC where OpenOCD stops all grouped harts together on a breakpoint), switching the global **`TARGET HART`** selector automatically re-reads the newly selected halted hart's `PC`, C line, next-step preview, and variable snapshot (or safely parks step/resume controls if switching to a running AMP core).
 - **Visual Border Flash, Cursor Walk & Changed-Variable Highlighting:**
   - The halted breakpoint tile highlights in coral-red (`#FF5252`), flashes emerald-green (`#00E676`) for `850 ms` on every confirmed step, walks a crimson `▶` cursor automatically through the left function/line list, refreshes all workspace monitors, and highlights any RAM snapshot variables whose value changed during that step in gold (`#FFD740`).
 
@@ -331,16 +337,30 @@ All three breakpoint widgets (`+ Func`, `+ Line`, `+ Var`) use native RISC-V Deb
 
 ## 6. OpenOCD Integration & External JTAG Handoff
 
-### Colorized Live Console & Clean Reset
-- **Start OpenOCD:** Spawns `openocd -s <config_dir> -f <main_cfg>` in a colorized live console (`Error` in Red, `Warn` in Yellow, `Info` in Cyan) and waits until target JTAG examination completes on `port 6666`.
+### Colorized Live Console, Pre-Start CLI Overrides & JTAG Clock Control
+- **Start OpenOCD:** Spawns OpenOCD in a colorized live console (`[Launch]` command preview in DarkGray, `Error` in Red, `Warn` in Yellow, `Info` in Cyan) and waits until target JTAG examination completes on `port 6666`:
+  ```bash
+  openocd -s <search_dirs> [extra_pre_cfg_args] -f <main_cfg> [-c "adapter speed <khz>"]
+  ```
+- **Pre-Start `Extra Cmds` (`OCD ARGS` Sub-Row):** Injects Tcl variable overrides or extra OpenOCD CLI flags **before** `-f <main_cfg>` so board scripts see them during initialization:
+  - **PolarFire SoC (`MPFS`) with `board/microsemi-riscv.cfg`:** Enter `set DEVICE MPFS` (automatically wrapped as `-c "set DEVICE MPFS"`) or paste SoftConsole-style CLI flags (`--command "set DEVICE MPFS"`). Multiple Tcl statements can be separated with semicolons (e.g., `set DEVICE MPFS; set ACTEL_FLASHPRO_PORT FP6`). If `--file` repeats the `.cfg` already selected in `CFG:`, it is deduplicated automatically.
+- **Pre-Start `JTAG Clock` Override (`kHz`):** Selecting or typing a speed in `kHz` (e.g., `1000` or `2000`) appends `-c "adapter speed <khz>"` **after** `-f <main_cfg>` so it overrides any hardcoded `adapter speed` inside the `.cfg` script before initial JTAG scan-chain interrogation. Leave at **`Default (.cfg)`** to keep the script's native speed. *(Both pre-start fields lock automatically while OpenOCD is running and are preserved across `Detach` / `Resume Session` restarts.)*
 - **Reset CPU:** Dispatches `rbp all; rwp all; reset run`, clearing active hardware triggers before rebooting into free-running execution.
+
+### Global Target Hart / Core Selector & Graceful Fallback (`TARGET HART` Sub-Row)
+- **Live Target Discovery (`⟳ Probe` & Auto-Discovery on Connect):** Queries OpenOCD (`target names`, `target current`, and `targets`) to populate the dropdown with all discovered cores/harts (e.g., `MPFS.e51`, `MPFS.u54_1`..`u54_4`, `riscv.cpu0`, or ARM `chip.cpu0`/`cpu1`) and displays a color-coded status pill (`● HART: <name> [running|HALTED] • N harts`) with a full per-hart state table in its hover tooltip.
+- **Flexible Selection (`Auto` vs. Pinned Hart):**
+  - **`Auto (OCD Current)` *(Default)*:** Uses OpenOCD's active target with zero per-transaction switching overhead—keeping single-core sessions completely transparent.
+  - **Pinned Hart / Core:** Select any discovered target name, short alias (`e51`, `u54_1`), or numeric index (`0`..`4`, `hart1`, `cpu0`). Every OpenOCD socket transaction automatically targets that hart.
+- **Graceful Fallback Protection:** If you pre-select or type a hart name/index that does not exist on the connected hardware (for example, `hart3` when connecting to a single-core `MIV_RV32` FPGA), the backend never crashes or fails reads/writes—it falls back cleanly to OpenOCD's active target (`Auto`), flashes an amber `⚠ FALLBACK ➔ <active_target>` indicator badge, and logs a clear recovery notice.
+- **SMP vs. AMP Halt Visibility:** Passively inspects the `.cfg` file and `Extra Cmds` (`target smp` / `set DEVICE MPFS`) to display an `[SMP in .cfg: breakpoints halt grouped harts]` or `[MPFS override ready • PolarFire SoC 5-hart SMP]` hint so multi-core all-stop breakpoint behavior is immediately clear even on bare-metal AMP firmware.
 
 ### External JTAG Handoff (`Detach Session` / `Resume Session`)
 Because a single USB JTAG cable (e.g., FlashPro6) cannot be shared simultaneously between OpenOCD and FPGA fabric logic analyzers (such as **Synopsys Identify** or **Microchip SmartDebug**):
 1. Halt at a hardware breakpoint (or leave the target running) and click **`Detach Session`**.
-2. The GUI freezes polling/step controls (purple border cue), records `PC` and armed triggers, and shuts down OpenOCD cleanly so Windows/Linux releases the USB JTAG handle—while the RISC-V hart **remains frozen in Debug Mode (`dcsr`) in hardware**.
+2. The GUI freezes polling/step controls (purple border cue), snapshots the active target hart, `PC`/`SP`/`RA`, and armed triggers, and shuts down OpenOCD cleanly so Windows/Linux releases the USB JTAG handle—while the RISC-V hart **remains frozen in Debug Mode (`dcsr`) in hardware**.
 3. Perform your FPGA signal inspection in Identify/SmartDebug (avoid issuing a board/core reset if you want to preserve the halted CPU state), close the external tool's JTAG connection, and click **`Resume Session`**.
-4. The GUI restarts OpenOCD in passive mode, verifies that `reg pc` still matches the pre-detach halt address, and re-enables **`Step Over`**, **`Step Into`**, and **`Resume Code`** seamlessly.
+4. The GUI restarts OpenOCD (re-applying your `Extra Cmds` and `JTAG Clock` overrides automatically), re-selects the snapshotted hart, verifies that `reg pc` (and `sp`/`ra`) still matches the pre-detach halt state, and restores armed hardware triggers and **`Step Over` / `Step Into` / `Resume Code`** controls seamlessly.
 
 ---
 
@@ -484,9 +504,11 @@ python RiscVDebugger.py
 ```
 
 ### Workflow A: Passive Live Attach to an Already-Running Board (Default)
-1. Leave the Target Mode dropdown in **`Attach (Running)`**, select `openocd.exe` and your `.cfg`, and click **Start OpenOCD**.
-2. Click **Load .elf** (recommended all-in-one) *or* **Load .map** (+ optional **Load .lst**).
-3. Spawn monitors, writers, or breakpoints; click **Sync Target** if restoring a saved `layout.json` against a running board; use **Read All** (or **Read All + Auto** at `1000 ms`) for coordinated telemetry.
+1. Leave the Target Mode dropdown in **`Attach (Running)`**, select `openocd.exe` and your `.cfg`.
+2. *(Optional — PolarFire SoC / Long Cables)* Enter pre-CFG overrides in **`Extra Cmds`** (e.g., `set DEVICE MPFS` for `board/microsemi-riscv.cfg`), optionally lower **`JTAG Clock`** (e.g., `2000` kHz), and optionally select a specific **`TARGET HART`** (or leave on `Auto (OCD Current)`).
+3. Click **Start OpenOCD** (or click **`⟳ Probe`** if attaching to an already-running external OpenOCD server).
+4. Click **Load .elf** (recommended all-in-one) *or* **Load .map** (+ optional **Load .lst**).
+5. Spawn monitors, writers, or breakpoints; click **Sync Target** if restoring a saved `layout.json` against a running board; use **Read All** (or **Read All + Auto** at `1000 ms`) for coordinated telemetry.
 
 ### Workflow B: Loading & Starting a Compiled `.elf` on Target RAM (GDB-Free)
 1. Click **Load .elf** in the **`SYMBOLS`** capsule and select your compiled firmware `.elf` (un-greys the Target Mode dropdown).
@@ -505,10 +527,11 @@ python RiscVDebugger.py
 
 1. **Hardware Watchdog Timers (WDT):** Halting a CPU at a breakpoint—or polling too aggressively with `Read All Auto` / `capture_time_series`—pauses software WDT service loops. Ensure WDT timeouts have ample margin for micro-halts, and disable WDTs during interactive breakpoint stepping.
 2. **CPU Micro-Stutters & Peripheral Read Side-Effects:** On non-SBA cores like `MIV_RV32`, every memory read halts the core briefly via the Debug Program Buffer. Keep global `Read All Auto` at conservative rates (`500–1000+ ms`) on hard real-time control loops, and **never** auto-poll hardware FIFO data registers or clear-on-read interrupt status registers.
-3. **Concurrent GUI + MCP Socket Contention:** Because OpenOCD's TCL server (`port 6666`) executes commands sequentially, avoid leaving high-rate GUI `Auto` polling active at the exact same moment the MCP server is executing a `capture_time_series` sweep. When the target is halted at a GUI breakpoint, GUI auto-polling disables automatically and MCP tools safely inspect the halted state without resuming the CPU.
-4. **Non-SBA `.elf` Download Speed & Pre-Initialized RAM:** Downloading an `.elf` via the Debug Program Buffer transfers at roughly `15–60 KB/s` depending on JTAG `adapter speed`. Small `32–64 KB` LSRAM builds load in `1–3 s`; multi-hundred-kilobyte DDR builds take longer (timeouts scale automatically up to `180 s`), and target DDR must already be clocked/initialized prior to `load_image`.
-5. **RISC-V Hardware Trigger Slot Limit:** `MIV_RV32` cores typically synthesize `2` to `4` hardware trigger registers (`tdata1`/`tdata2`). Note that **`Step Over`** temporarily borrows `1` free hardware trigger slot when skipping over a function call (`jal`/`jalr`)—if all hardware slots are already armed, disarm one trigger or use **`Step Into`**.
-6. **Zombie OpenOCD Processes:** Closing the GUI window terminates OpenOCD automatically. If Python is force-killed externally, free `port 6666` via `taskkill /F /IM openocd.exe` (Windows) or `pkill openocd` (Linux).
+3. **Multi-Core OpenOCD `target smp` All-Stop Behavior:** On multi-core devices like PolarFire SoC (`E51` + `U54_1..U54_4`), vendor `.cfg` scripts frequently group harts under `target smp`. Even when running bare-metal AMP firmware (independent code per hart), OpenOCD's `target smp` coordinates halts across the grouped harts—so hitting a breakpoint or performing a Program Buffer read halts the SMP group together unless a custom non-SMP `.cfg` is used. Also note that flat symbol lookup in a single `.elf` resolves global variables uniquely, whereas identically named file-scope `static` variables across separate per-hart `.c` files share a flat name unless given distinct identifiers or raw addresses.
+4. **Concurrent GUI + MCP Socket Contention:** Because OpenOCD's TCL server (`port 6666`) executes commands sequentially, avoid leaving high-rate GUI `Auto` polling active at the exact same moment the MCP server is executing a `capture_time_series` sweep. When the target is halted at a GUI breakpoint, GUI auto-polling disables automatically and MCP tools safely inspect the halted state without resuming the CPU.
+5. **Non-SBA `.elf` Download Speed & Pre-Initialized RAM:** Downloading an `.elf` via the Debug Program Buffer transfers at roughly `15–60 KB/s` depending on JTAG `adapter speed`. Small `32–64 KB` LSRAM builds load in `1–3 s`; multi-hundred-kilobyte DDR builds take longer (timeouts scale automatically up to `180 s`), and target DDR must already be clocked/initialized prior to `load_image`.
+6. **RISC-V Hardware Trigger Slot Limit:** `MIV_RV32` cores typically synthesize `2` to `4` hardware trigger registers (`tdata1`/`tdata2`). Note that **`Step Over`** temporarily borrows `1` free hardware trigger slot when skipping over a function call (`jal`/`jalr`)—if all hardware slots are already armed, disarm one trigger or use **`Step Into`**.
+7. **Zombie OpenOCD Processes:** Closing the GUI window terminates OpenOCD automatically. If Python is force-killed externally, free `port 6666` via `taskkill /F /IM openocd.exe` (Windows) or `pkill openocd` (Linux).
 
 ---
 
@@ -527,8 +550,10 @@ In the **RISC-V External Debug Support Specification**, a Debug Module can acces
 
 Adding an optional **"Non-Halting (SBA) Mode"** toggle is planned for third-party RISC-V cores that implement SBA and ARM Cortex-M targets using AHB-AP/AXI-AP.
 
-### 2. Multi-Core GUI Target Selector (PolarFire SoC MSS)
-While `mcp_server.py` already supports per-call and per-session `target_hart` selection (`targets riscv.cpuX`), adding a per-widget or global **Core Target Selector (`targets riscv.cpu0` – `riscv.cpu4`)** and multi-`.elf`/`.map` association in the GUI is planned for Asymmetric Multiprocessing (AMP) and Symmetric Multiprocessing (SMP) clusters on the 5-core PolarFire SoC.
+### 2. Per-Widget Multi-Core Pinning, Multi-ELF Association & OpenOCD Session Profiles
+While both the GUI (`TARGET HART` selector with automatic discovery and graceful fallback) and `mcp_server.py` (`target_hart`) now support **global target hart/core selection**, future enhancements include:
+- Persisting OpenOCD startup profiles (`Extra Cmds`, `JTAG Clock`, and preferred `TARGET HART`) inside workspace `.json` files or named board presets.
+- Optional per-widget hart pinning and multi-`.elf`/`.map` association for simultaneous mixed-core AMP monitoring across separate firmware binaries.
 
 ---
 
