@@ -4,8 +4,14 @@ Headless MCP (Model Context Protocol) server entry point for the RISC-V Live Tun
 
 Exposes the 11 v1 tools over `stdio` transport (official Python `mcp`/`fastmcp` SDK if installed,
 with automatic fallback to a zero-dependency stdlib JSON-RPC 2.0 `stdio` server).
-Supports global target hart discovery/fallback (`--target-hart`), pre-CFG OpenOCD arguments
-(`--extra-ocd-cmds`, e.g. `set DEVICE MPFS`), and pre-start JTAG clock speed overrides (`--jtag-speed-khz`).
+
+Supports:
+  - JSON server configuration file (`--config <path>`, `RISCV_MCP_CONFIG`, or auto-discovered
+    `mcp_server_config.json` in CWD / script directory) with named board `--profile` presets
+    and inline `write_policy` blocks
+  - Global target hart discovery & graceful fallback (`--target-hart`)
+  - Pre-CFG OpenOCD arguments (`--extra-ocd-cmds`, e.g. `set DEVICE MPFS`)
+  - Pre-start JTAG clock speed overrides (`--jtag-speed-khz`)
 """
 from __future__ import annotations
 
@@ -14,7 +20,7 @@ import inspect
 import json
 import os
 import sys
-from typing import Any, Dict, List, Literal, Optional, Sequence, Union
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union
 
 from mcp_core import HeadlessDebuggerCore
 from mcp_support import (
@@ -27,6 +33,7 @@ from mcp_support import (
 )
 
 __all__ = [
+    "DEFAULT_CONFIG_FILENAME",
     "SERVER_NAME",
     "SERVER_VERSION",
     "WritePolicy",
@@ -34,9 +41,392 @@ __all__ = [
     "StdlibStdioMCPServer",
     "build_tool_registry",
     "create_core_from_args",
+    "load_server_config_file",
     "main",
 ]
 
+DEFAULT_CONFIG_FILENAME = "mcp_server_config.json"
+
+_KNOWN_CONFIG_KEYS = {
+    "$schema",
+    "_comment",
+    "description",
+    "active_profile",
+    "profiles",
+    "ocd_host",
+    "ocd_port",
+    "target_hart",
+    "ocd_exe",
+    "ocd_exe_path",
+    "ocd_cfg",
+    "ocd_cfg_path",
+    "extra_ocd_cmds",
+    "jtag_speed_khz",
+    "jtag_speed",
+    "elf",
+    "elf_path",
+    "map",
+    "map_path",
+    "lst",
+    "lst_path",
+    "source_roots",
+    "source_root",
+    "allow_writes",
+    "read_only",
+    "policy",
+    "policy_path",
+    "write_policy",
+    "context_snapshot",
+    "context_snapshot_path",
+    "stdlib_stdio",
+}
+
+
+# =========================================================================
+# SERVER CONFIGURATION FILE LOADER & PRECEDENCE RESOLVER
+# =========================================================================
+
+def _parse_env_bool(var_name: str) -> Optional[bool]:
+    raw = os.environ.get(var_name)
+    if raw is None or not raw.strip():
+        return None
+    low = raw.strip().lower()
+    if low in ("1", "true", "yes", "on"):
+        return True
+    if low in ("0", "false", "no", "off"):
+        return False
+    log_stderr(f"WARNING: Ignoring invalid boolean env {var_name}={raw!r} (expected 1/0/true/false).")
+    return None
+
+
+def _resolve_cfg_path_value(
+    raw_val: Optional[str],
+    base_dir: str,
+    is_exe: bool = False,
+) -> Optional[str]:
+    if raw_val is None:
+        return None
+    expanded = os.path.expandvars(os.path.expanduser(str(raw_val).strip()))
+    if not expanded:
+        return None
+    if os.path.isabs(expanded):
+        return os.path.abspath(expanded)
+    if is_exe and ("/" not in expanded) and ("\\" not in expanded):
+        local_cand = os.path.join(base_dir, expanded)
+        if os.path.isfile(local_cand):
+            return os.path.abspath(local_cand)
+        return expanded  # Preserve bare executable name (e.g. 'openocd') for PATH lookup
+    return os.path.abspath(os.path.join(base_dir, expanded))
+
+
+def _apply_inline_write_policy(
+    policy: WritePolicy,
+    wp_cfg: Dict[str, Any],
+    allow_writes_flag: bool,
+    source_label: str,
+) -> None:
+    """Populates a WritePolicy instance from an inline `write_policy` block in mcp_server_config.json."""
+    policy.policy_path = source_label
+    policy.load_error = None
+    policy.writes_enabled = bool(allow_writes_flag)
+    policy.require_allowlist = False
+    policy.allowed_symbols = []
+    policy.denied_symbols = []
+    policy.allowed_address_ranges = []
+    policy.clamps = {}
+
+    try:
+        if not isinstance(wp_cfg, dict):
+            raise ValueError("write_policy must be a JSON object.")
+
+        if "writes_enabled" in wp_cfg:
+            policy.writes_enabled = bool(allow_writes_flag or wp_cfg["writes_enabled"])
+        policy.require_allowlist = bool(wp_cfg.get("require_allowlist", False))
+        policy.allowed_symbols = [str(s).strip() for s in wp_cfg.get("allowed_symbols", []) if str(s).strip()]
+        policy.denied_symbols = [str(s).strip() for s in wp_cfg.get("denied_symbols", []) if str(s).strip()]
+
+        for rng in wp_cfg.get("allowed_address_ranges", []):
+            if isinstance(rng, (list, tuple)) and len(rng) == 2:
+                lo, hi = int(str(rng[0]), 0), int(str(rng[1]), 0)
+                policy.allowed_address_ranges.append((min(lo, hi), max(lo, hi)))
+            elif isinstance(rng, dict) and "start" in rng and "end" in rng:
+                lo, hi = int(str(rng["start"]), 0), int(str(rng["end"]), 0)
+                policy.allowed_address_ranges.append((min(lo, hi), max(lo, hi)))
+
+        raw_clamps = wp_cfg.get("clamps", {})
+        if isinstance(raw_clamps, dict):
+            for pat, rule in raw_clamps.items():
+                if isinstance(rule, (list, tuple)) and len(rule) == 2:
+                    policy.clamps[str(pat)] = {
+                        "min": float(rule[0]) if rule[0] is not None else None,
+                        "max": float(rule[1]) if rule[1] is not None else None,
+                        "action": "clamp",
+                    }
+                elif isinstance(rule, dict):
+                    policy.clamps[str(pat)] = {
+                        "min": float(rule["min"]) if rule.get("min") is not None else None,
+                        "max": float(rule["max"]) if rule.get("max") is not None else None,
+                        "action": str(rule.get("action", "clamp")).lower(),
+                    }
+    except Exception as e:
+        policy.load_error = f"Failed to parse inline write_policy in '{source_label}': {e}"
+        policy.writes_enabled = False
+
+
+def _discover_config_file(
+    cli_config: Optional[str],
+    no_config: bool = False,
+) -> Tuple[Optional[str], str, Optional[str]]:
+    """
+    Locates the server config JSON file.
+    Returns (abs_path_or_None, discovery_mode, error_or_None).
+    """
+    if no_config:
+        return None, "disabled", None
+
+    if cli_config is not None and str(cli_config).strip():
+        expanded = os.path.abspath(os.path.expandvars(os.path.expanduser(str(cli_config).strip())))
+        if not os.path.isfile(expanded):
+            return expanded, "cli", f"Config file specified via --config not found: {expanded!r}"
+        return expanded, "cli", None
+
+    env_cfg = os.environ.get("RISCV_MCP_CONFIG")
+    if env_cfg and env_cfg.strip():
+        expanded = os.path.abspath(os.path.expandvars(os.path.expanduser(env_cfg.strip())))
+        if not os.path.isfile(expanded):
+            return expanded, "env", f"Config file specified via RISCV_MCP_CONFIG not found: {expanded!r}"
+        return expanded, "env", None
+
+    cwd_cand = os.path.abspath(os.path.join(os.getcwd(), DEFAULT_CONFIG_FILENAME))
+    if os.path.isfile(cwd_cand):
+        return cwd_cand, "auto_cwd", None
+
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    script_cand = os.path.abspath(os.path.join(script_dir, DEFAULT_CONFIG_FILENAME))
+    if os.path.isfile(script_cand):
+        return script_cand, "auto_script_dir", None
+
+    return None, "none", None
+
+
+def load_server_config_file(
+    config_path: str,
+    requested_profile: Optional[str] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """
+    Loads and validates a JSON MCP server configuration file (including optional `profiles`).
+    Returns (normalized_cfg_dict, config_meta_dict).
+    """
+    abs_cfg = os.path.abspath(config_path)
+    base_dir = os.path.dirname(abs_cfg)
+    meta: Dict[str, Any] = {
+        "loaded": False,
+        "config_path": abs_cfg,
+        "active_profile": None,
+        "available_profiles": [],
+        "warnings": [],
+        "error": None,
+    }
+
+    try:
+        with open(abs_cfg, "r", encoding="utf-8") as f:
+            raw_root = json.load(f)
+        if not isinstance(raw_root, dict):
+            raise ValueError("Root of server config JSON must be an object.")
+    except Exception as e:
+        meta["error"] = f"Failed to parse server config '{abs_cfg}': {e}"
+        return {}, meta
+
+    unknown_top = sorted(k for k in raw_root.keys() if not k.startswith("_") and k not in _KNOWN_CONFIG_KEYS)
+    if unknown_top:
+        meta["warnings"].append(f"Unknown config key(s) ignored in '{os.path.basename(abs_cfg)}': {unknown_top}")
+
+    profiles_map = raw_root.get("profiles")
+    avail_profiles: List[str] = []
+    if profiles_map is not None:
+        if not isinstance(profiles_map, dict):
+            meta["error"] = f"'profiles' in '{abs_cfg}' must be a JSON object mapping profile names to settings."
+            return {}, meta
+        avail_profiles = sorted(str(k) for k in profiles_map.keys())
+    meta["available_profiles"] = avail_profiles
+
+    merged: Dict[str, Any] = {
+        k: v for k, v in raw_root.items() if k not in ("profiles", "active_profile", "$schema", "description") and not k.startswith("_")
+    }
+
+    chosen_prof = (requested_profile or "").strip() or str(raw_root.get("active_profile") or "").strip() or None
+    if chosen_prof:
+        if not profiles_map or chosen_prof not in profiles_map:
+            meta["error"] = (
+                f"Profile '{chosen_prof}' not found in '{abs_cfg}'. "
+                f"Available profiles: {avail_profiles or 'none'}"
+            )
+            return {}, meta
+        prof_obj = profiles_map[chosen_prof]
+        if not isinstance(prof_obj, dict):
+            meta["error"] = f"Profile '{chosen_prof}' in '{abs_cfg}' must be a JSON object."
+            return {}, meta
+        unknown_prof = sorted(
+            k for k in prof_obj.keys()
+            if not k.startswith("_") and (k not in _KNOWN_CONFIG_KEYS or k in ("profiles", "active_profile"))
+        )
+        if unknown_prof:
+            meta["warnings"].append(f"Unknown key(s) ignored in profile '{chosen_prof}': {unknown_prof}")
+        for pk, pv in prof_obj.items():
+            if not pk.startswith("_") and pk not in ("profiles", "active_profile", "$schema", "description"):
+                merged[pk] = pv
+        meta["active_profile"] = chosen_prof
+
+    def _pick(*keys: str) -> Any:
+        for k in keys:
+            if k in merged and merged[k] is not None:
+                return merged[k]
+        return None
+
+    raw_roots: List[str] = []
+    if isinstance(merged.get("source_roots"), list):
+        raw_roots.extend(str(x) for x in merged["source_roots"] if str(x).strip())
+    elif isinstance(merged.get("source_roots"), str) and merged["source_roots"].strip():
+        raw_roots.append(merged["source_roots"].strip())
+    if isinstance(merged.get("source_root"), str) and merged["source_root"].strip():
+        raw_roots.append(merged["source_root"].strip())
+
+    resolved_roots = [
+        rp for rp in (_resolve_cfg_path_value(r, base_dir) for r in raw_roots) if rp
+    ]
+
+    norm: Dict[str, Any] = {
+        "ocd_host": str(merged["ocd_host"]).strip() if merged.get("ocd_host") is not None else None,
+        "ocd_port": int(merged["ocd_port"]) if merged.get("ocd_port") is not None else None,
+        "target_hart": str(merged["target_hart"]).strip() if merged.get("target_hart") is not None else None,
+        "ocd_exe": _resolve_cfg_path_value(_pick("ocd_exe", "ocd_exe_path"), base_dir, is_exe=True),
+        "ocd_cfg": _resolve_cfg_path_value(_pick("ocd_cfg", "ocd_cfg_path"), base_dir),
+        "extra_ocd_cmds": str(merged["extra_ocd_cmds"]).strip() if merged.get("extra_ocd_cmds") is not None else None,
+        "jtag_speed_khz": _pick("jtag_speed_khz", "jtag_speed"),
+        "elf": _resolve_cfg_path_value(_pick("elf", "elf_path"), base_dir),
+        "map": _resolve_cfg_path_value(_pick("map", "map_path"), base_dir),
+        "lst": _resolve_cfg_path_value(_pick("lst", "lst_path"), base_dir),
+        "source_roots": resolved_roots,
+        "allow_writes": bool(merged["allow_writes"]) if merged.get("allow_writes") is not None else None,
+        "read_only": bool(merged["read_only"]) if merged.get("read_only") is not None else None,
+        "policy": _resolve_cfg_path_value(_pick("policy", "policy_path"), base_dir),
+        "write_policy": merged.get("write_policy"),
+        "context_snapshot": _resolve_cfg_path_value(_pick("context_snapshot", "context_snapshot_path"), base_dir),
+        "stdlib_stdio": bool(merged["stdlib_stdio"]) if merged.get("stdlib_stdio") is not None else None,
+    }
+
+    meta["loaded"] = True
+    return norm, meta
+
+
+def _resolve_startup_settings(args: argparse.Namespace) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """
+    Merges CLI args > Environment variables > JSON config file > Built-in defaults.
+    """
+    cli_cfg = getattr(args, "config", None)
+    no_cfg = bool(getattr(args, "no_config", False))
+    cli_prof = getattr(args, "profile", None) or (os.environ.get("RISCV_MCP_PROFILE") or "").strip() or None
+
+    cfg_path, disc_mode, disc_err = _discover_config_file(cli_cfg, no_config=no_cfg)
+    cfg_vals: Dict[str, Any] = {}
+    cfg_meta: Dict[str, Any] = {
+        "loaded": False,
+        "config_path": cfg_path,
+        "discovery_mode": disc_mode,
+        "active_profile": None,
+        "available_profiles": [],
+        "warnings": [],
+        "error": disc_err,
+    }
+
+    if cfg_path and not disc_err:
+        cfg_vals, loaded_meta = load_server_config_file(cfg_path, requested_profile=cli_prof)
+        loaded_meta["discovery_mode"] = disc_mode
+        cfg_meta = loaded_meta
+    elif cli_prof and not cfg_path:
+        cfg_meta["error"] = f"--profile '{cli_prof}' was requested, but no server config file was found."
+
+    def _first_not_none(*vals: Any, default: Any = None) -> Any:
+        for v in vals:
+            if v is not None:
+                return v
+        return default
+
+    def _env_str(name: str) -> Optional[str]:
+        val = os.environ.get(name)
+        return val.strip() if (val is not None and val.strip()) else None
+
+    env_port_s = _env_str("RISCV_MCP_OCD_PORT")
+    try:
+        env_port = int(env_port_s) if env_port_s is not None else None
+    except ValueError:
+        cfg_meta["warnings"].append(f"Invalid integer RISCV_MCP_OCD_PORT={env_port_s!r}; ignoring.")
+        env_port = None
+
+    # Deduplicate source roots in priority order: CLI -> ENV -> Config JSON
+    cli_roots = [os.path.abspath(os.path.expandvars(os.path.expanduser(r))) for r in (getattr(args, "source_root", None) or []) if str(r).strip()]
+    env_roots = [
+        os.path.abspath(os.path.expandvars(os.path.expanduser(r)))
+        for r in os.environ.get("RISCV_MCP_SOURCE_ROOTS", "").split(os.pathsep)
+        if r.strip()
+    ]
+    cfg_roots = list(cfg_vals.get("source_roots") or [])
+    merged_roots: List[str] = []
+    for r in cli_roots + env_roots + cfg_roots:
+        if r not in merged_roots:
+            merged_roots.append(r)
+
+    cli_allow = True if getattr(args, "allow_writes", False) else None
+    env_allow = _parse_env_bool("RISCV_MCP_ALLOW_WRITES")
+    eff_allow_writes = bool(_first_not_none(cli_allow, env_allow, cfg_vals.get("allow_writes"), default=False))
+
+    cli_ro = True if getattr(args, "read_only", False) else None
+    env_ro = _parse_env_bool("RISCV_MCP_READ_ONLY")
+    eff_read_only = bool(_first_not_none(cli_ro, env_ro, cfg_vals.get("read_only"), default=False))
+    if env_allow is False:
+        eff_read_only = True
+
+    cli_stdlib = True if getattr(args, "stdlib_stdio", False) else None
+    env_stdlib = _parse_env_bool("RISCV_MCP_STDLIB_STDIO")
+    eff_stdlib = bool(_first_not_none(cli_stdlib, env_stdlib, cfg_vals.get("stdlib_stdio"), default=False))
+
+    eff_policy_path = _first_not_none(
+        getattr(args, "policy", None),
+        _env_str("RISCV_MCP_WRITE_POLICY"),
+        cfg_vals.get("policy"),
+    )
+    inline_wp = cfg_vals.get("write_policy")
+    if eff_policy_path and inline_wp is not None:
+        cfg_meta["warnings"].append(
+            f"External policy '{eff_policy_path}' overrides inline 'write_policy' block from config JSON."
+        )
+        inline_wp = None
+
+    resolved = {
+        "ocd_host": _first_not_none(getattr(args, "ocd_host", None), _env_str("RISCV_MCP_OCD_HOST"), cfg_vals.get("ocd_host"), default="127.0.0.1"),
+        "ocd_port": int(_first_not_none(getattr(args, "ocd_port", None), env_port, cfg_vals.get("ocd_port"), default=6666)),
+        "target_hart": _first_not_none(getattr(args, "target_hart", None), _env_str("RISCV_MCP_TARGET_HART"), cfg_vals.get("target_hart")),
+        "ocd_exe": _first_not_none(getattr(args, "ocd_exe", None), _env_str("RISCV_MCP_OCD_EXE"), cfg_vals.get("ocd_exe")),
+        "ocd_cfg": _first_not_none(getattr(args, "ocd_cfg", None), _env_str("RISCV_MCP_OCD_CFG"), cfg_vals.get("ocd_cfg")),
+        "extra_ocd_cmds": _first_not_none(getattr(args, "extra_ocd_cmds", None), _env_str("RISCV_MCP_EXTRA_OCD_CMDS"), cfg_vals.get("extra_ocd_cmds"), default=""),
+        "jtag_speed_khz": _first_not_none(getattr(args, "jtag_speed_khz", None), _env_str("RISCV_MCP_JTAG_SPEED_KHZ"), cfg_vals.get("jtag_speed_khz")),
+        "elf": _first_not_none(getattr(args, "elf", None), _env_str("RISCV_MCP_ELF"), cfg_vals.get("elf")),
+        "map": _first_not_none(getattr(args, "map", None), _env_str("RISCV_MCP_MAP"), cfg_vals.get("map")),
+        "lst": _first_not_none(getattr(args, "lst", None), _env_str("RISCV_MCP_LST"), cfg_vals.get("lst")),
+        "source_roots": merged_roots,
+        "allow_writes": eff_allow_writes,
+        "read_only": eff_read_only,
+        "policy_path": eff_policy_path,
+        "inline_write_policy": inline_wp,
+        "context_snapshot": _first_not_none(getattr(args, "context_snapshot", None), _env_str("RISCV_MCP_CONTEXT_SNAPSHOT"), cfg_vals.get("context_snapshot")),
+        "stdlib_stdio": eff_stdlib,
+    }
+    return resolved, cfg_meta
+
+
+# =========================================================================
+# MCP TOOL SCHEMAS & REGISTRY
+# =========================================================================
 
 _READ_ITEM_SCHEMA: Dict[str, Any] = {
     "type": "object",
@@ -464,6 +854,10 @@ def build_tool_registry(core: HeadlessDebuggerCore) -> List[Dict[str, Any]]:
     ]
 
 
+# =========================================================================
+# STDIO JSON-RPC FALLBACK & OFFICIAL MCP SDK ADAPTER
+# =========================================================================
+
 class StdlibStdioMCPServer:
     """Zero-dependency MCP JSON-RPC 2.0 `stdio` server (newline-delimited & Content-Length framing)."""
 
@@ -664,94 +1058,159 @@ def _try_build_sdk_server(tools: List[Dict[str, Any]]):
     return srv, sdk_label
 
 
+# =========================================================================
+# CLI & STARTUP ORCHESTRATION
+# =========================================================================
+
 def _parse_cli_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Headless MCP server (stdio) for the RISC-V Live Tuner & Telemetry Debugger."
+        description=(
+            "Headless MCP server (stdio) for the RISC-V Live Tuner & Telemetry Debugger. "
+            "Settings resolve in order: CLI flags > RISCV_MCP_* env vars > mcp_server_config.json > defaults."
+        )
     )
-    p.add_argument("--ocd-host", default=os.environ.get("RISCV_MCP_OCD_HOST", "127.0.0.1"))
-    p.add_argument("--ocd-port", type=int, default=int(os.environ.get("RISCV_MCP_OCD_PORT", "6666")))
+    p.add_argument(
+        "--config",
+        default=None,
+        help=(
+            f"Path to JSON server config file (or set RISCV_MCP_CONFIG; "
+            f"auto-loads '{DEFAULT_CONFIG_FILENAME}' from CWD or server folder if present)"
+        ),
+    )
+    p.add_argument(
+        "--profile",
+        default=None,
+        help="Optional named profile inside the JSON config's 'profiles' section (or set RISCV_MCP_PROFILE)",
+    )
+    p.add_argument(
+        "--no-config",
+        action="store_true",
+        help=f"Ignore any auto-discovered '{DEFAULT_CONFIG_FILENAME}' file",
+    )
+    p.add_argument("--ocd-host", default=None, help="OpenOCD TCL host (default: 127.0.0.1)")
+    p.add_argument("--ocd-port", type=int, default=None, help="OpenOCD TCL port (default: 6666)")
     p.add_argument(
         "--target-hart",
-        default=os.environ.get("RISCV_MCP_TARGET_HART") or None,
+        default=None,
         help="Global target hart/core ('auto', discovered target name, or hart index e.g. '0', 'hart1', 'u54_1')",
     )
-    p.add_argument("--ocd-exe", default=os.environ.get("RISCV_MCP_OCD_EXE") or None, help="Optional OpenOCD binary path")
-    p.add_argument("--ocd-cfg", default=os.environ.get("RISCV_MCP_OCD_CFG") or None, help="Optional OpenOCD .cfg path")
+    p.add_argument("--ocd-exe", default=None, help="Optional OpenOCD binary path")
+    p.add_argument("--ocd-cfg", default=None, help="Optional OpenOCD .cfg path")
     p.add_argument(
         "--extra-ocd-cmds",
-        default=os.environ.get("RISCV_MCP_EXTRA_OCD_CMDS") or "",
+        default=None,
         help="Optional pre-CFG OpenOCD Tcl/CLI overrides (e.g. 'set DEVICE MPFS' or '--command \"set DEVICE MPFS\"')",
     )
     p.add_argument(
         "--jtag-speed-khz",
-        default=os.environ.get("RISCV_MCP_JTAG_SPEED_KHZ") or None,
+        default=None,
         help="Optional pre-start JTAG clock speed override in kHz (e.g. 2000) or 'Default (.cfg)'",
     )
-    p.add_argument("--elf", default=os.environ.get("RISCV_MCP_ELF") or None, help="Optional initial .elf path")
-    p.add_argument("--map", default=os.environ.get("RISCV_MCP_MAP") or None, help="Optional initial .map path")
-    p.add_argument("--lst", default=os.environ.get("RISCV_MCP_LST") or None, help="Optional initial .lst path")
+    p.add_argument("--elf", default=None, help="Optional initial .elf path")
+    p.add_argument("--map", default=None, help="Optional initial .map path")
+    p.add_argument("--lst", default=None, help="Optional initial .lst path")
     p.add_argument("--source-root", action="append", default=[], help="C source root directory (repeatable)")
     p.add_argument(
         "--allow-writes",
         action="store_true",
-        default=(os.environ.get("RISCV_MCP_ALLOW_WRITES", "").strip().lower() in ("1", "true", "yes")),
+        default=False,
         help="Enable supervisor RAM writes (controlled strictly at server launch)",
     )
     p.add_argument(
+        "--read-only",
+        action="store_true",
+        default=False,
+        help="Force writes_enabled=False even if config JSON or policy file enables writes",
+    )
+    p.add_argument(
         "--policy",
-        default=os.environ.get("RISCV_MCP_WRITE_POLICY") or None,
+        default=None,
         help="Optional JSON write-policy file (allowed_symbols, allowed_address_ranges, clamps)",
     )
     p.add_argument(
         "--context-snapshot",
-        default=os.environ.get("RISCV_MCP_CONTEXT_SNAPSHOT") or None,
+        default=None,
         help="Optional JSON snapshot file from an active human session",
     )
     p.add_argument(
         "--stdlib-stdio",
         action="store_true",
+        default=False,
         help="Force built-in zero-dependency stdio JSON-RPC server even if `mcp` package is installed",
     )
     p.add_argument(
         "--self-test",
         action="store_true",
-        help="Print registered tool summary, hart indicator, OpenOCD launch overrides & write policy to stdout and exit",
+        help="Print registered tool summary, config status, hart indicator, OCD launch overrides & write policy to stdout and exit",
     )
     return p.parse_args(argv)
 
 
 def create_core_from_args(args: argparse.Namespace) -> HeadlessDebuggerCore:
-    env_roots = [r for r in os.environ.get("RISCV_MCP_SOURCE_ROOTS", "").split(os.pathsep) if r.strip()]
-    all_roots = list(args.source_root or []) + env_roots
+    resolved, cfg_meta = _resolve_startup_settings(args)
 
-    policy = WritePolicy(allow_writes_flag=args.allow_writes, policy_path=args.policy)
+    for w_msg in cfg_meta.get("warnings", []):
+        log_stderr(f"Config warning: {w_msg}")
+    if cfg_meta.get("error"):
+        log_stderr(f"ERROR: {cfg_meta['error']}")
+
+    policy = WritePolicy(
+        allow_writes_flag=resolved["allow_writes"],
+        policy_path=resolved["policy_path"],
+    )
+    if resolved["inline_write_policy"] is not None:
+        src_lbl = f"{cfg_meta.get('config_path') or 'config'}#write_policy"
+        _apply_inline_write_policy(
+            policy,
+            wp_cfg=resolved["inline_write_policy"],
+            allow_writes_flag=resolved["allow_writes"],
+            source_label=src_lbl,
+        )
+
+    # Fail-closed safety: any config error or explicit --read-only locks down target RAM writes
+    if cfg_meta.get("error") or resolved["read_only"]:
+        policy.writes_enabled = False
     if policy.load_error:
         log_stderr(f"WARNING: {policy.load_error}")
 
     core = HeadlessDebuggerCore(
         write_policy=policy,
-        ocd_host=args.ocd_host,
-        ocd_port=args.ocd_port,
-        target_hart=args.target_hart,
-        extra_ocd_cmds=args.extra_ocd_cmds,
-        jtag_speed_khz=args.jtag_speed_khz,
-        ocd_exe_path=args.ocd_exe,
-        context_snapshot_path=args.context_snapshot,
+        ocd_host=resolved["ocd_host"],
+        ocd_port=resolved["ocd_port"],
+        target_hart=resolved["target_hart"],
+        extra_ocd_cmds=resolved["extra_ocd_cmds"],
+        jtag_speed_khz=resolved["jtag_speed_khz"],
+        ocd_exe_path=resolved["ocd_exe"],
+        context_snapshot_path=resolved["context_snapshot"],
     )
+    setattr(core, "server_config_meta", cfg_meta)
+    setattr(core, "force_stdlib_stdio", bool(resolved["stdlib_stdio"]))
 
-    if any([args.elf, args.map, args.lst, args.ocd_cfg, all_roots, args.target_hart, args.extra_ocd_cmds, args.jtag_speed_khz]):
+    if any(
+        [
+            resolved["elf"],
+            resolved["map"],
+            resolved["lst"],
+            resolved["ocd_cfg"],
+            resolved["source_roots"],
+            resolved["target_hart"],
+            resolved["extra_ocd_cmds"],
+            resolved["jtag_speed_khz"],
+            resolved["ocd_exe"],
+        ]
+    ):
         res = core.load_firmware_context(
-            elf_path=args.elf,
-            map_path=args.map,
-            lst_path=args.lst,
-            ocd_cfg_path=args.ocd_cfg,
-            source_roots=all_roots or None,
-            ocd_host=args.ocd_host,
-            ocd_port=args.ocd_port,
-            target_hart=args.target_hart,
-            extra_ocd_cmds=args.extra_ocd_cmds if args.extra_ocd_cmds else None,
-            jtag_speed_khz=args.jtag_speed_khz,
-            ocd_exe_path=args.ocd_exe,
+            elf_path=resolved["elf"],
+            map_path=resolved["map"],
+            lst_path=resolved["lst"],
+            ocd_cfg_path=resolved["ocd_cfg"],
+            source_roots=resolved["source_roots"] or None,
+            ocd_host=resolved["ocd_host"],
+            ocd_port=resolved["ocd_port"],
+            target_hart=resolved["target_hart"],
+            extra_ocd_cmds=resolved["extra_ocd_cmds"] if resolved["extra_ocd_cmds"] else None,
+            jtag_speed_khz=resolved["jtag_speed_khz"],
+            ocd_exe_path=resolved["ocd_exe"],
         )
         if not res.get("ok"):
             log_stderr(f"Initial context warning: {res.get('error')}")
@@ -762,32 +1221,46 @@ def create_core_from_args(args: argparse.Namespace) -> HeadlessDebuggerCore:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _parse_cli_args(argv)
     core = create_core_from_args(args)
+    cfg_meta: Dict[str, Any] = getattr(core, "server_config_meta", {})
+    use_stdlib: bool = bool(getattr(core, "force_stdlib_stdio", False) or args.stdlib_stdio)
     tools = build_tool_registry(core)
 
     if args.self_test:
-        _, sdk_lbl = (None, None) if args.stdlib_stdio else _try_build_sdk_server(tools)
+        _, sdk_lbl = (None, None) if use_stdlib else _try_build_sdk_server(tools)
+        cfg_ok = not bool(cfg_meta.get("error"))
         report = {
-            "ok": True,
+            "ok": cfg_ok,
             "server": SERVER_NAME,
             "version": SERVER_VERSION,
             "transport_backend": sdk_lbl or "stdlib_stdio_jsonrpc",
             "tool_count": len(tools),
             "tools": [t["name"] for t in tools],
+            "server_config": cfg_meta,
             "ocd_endpoint": f"{core.ocd_host}:{core.ocd_port}",
             "hart_indicator": core.get_hart_indicator_status(),
             "openocd_launch_config": core.get_openocd_launch_config(),
             "write_policy": core.write_policy.to_summary_dict(),
         }
         print(json.dumps(report, indent=2))
-        return 0
+        return 0 if cfg_ok else 2
 
-    if not args.stdlib_stdio:
+    if cfg_meta.get("error"):
+        return 2
+
+    cfg_note = (
+        f", config={os.path.basename(cfg_meta['config_path'])}"
+        + (f"[{cfg_meta['active_profile']}]" if cfg_meta.get("active_profile") else "")
+        if cfg_meta.get("loaded") and cfg_meta.get("config_path")
+        else ""
+    )
+
+    if not use_stdlib:
         sdk_srv, sdk_lbl = _try_build_sdk_server(tools)
         if sdk_srv is not None:
             log_stderr(
                 f"Starting {SERVER_NAME} v{SERVER_VERSION} via {sdk_lbl} "
                 f"(OCD {core.ocd_host}:{core.ocd_port}, hart={core.target_hart or 'auto'}, "
-                f"writes_enabled={core.write_policy.writes_enabled})"
+                f"writes_enabled={core.write_policy.writes_enabled}{cfg_note})"
             )
             run_sig = inspect.signature(sdk_srv.run)
             if "transport" in run_sig.parameters:
@@ -799,7 +1272,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     log_stderr(
         f"Starting {SERVER_NAME} v{SERVER_VERSION} via built-in stdlib stdio JSON-RPC "
         f"(OCD {core.ocd_host}:{core.ocd_port}, hart={core.target_hart or 'auto'}, "
-        f"writes_enabled={core.write_policy.writes_enabled})"
+        f"writes_enabled={core.write_policy.writes_enabled}{cfg_note})"
     )
     StdlibStdioMCPServer(tools).run_stdio()
     return 0
