@@ -1,452 +1,42 @@
 # gui_autocomplete.py
+"""
+Floating dark-mode autocomplete dropdown with per-row volatile/cache color coding,
+embedded 4-color legend bar, hover safety explanations, and invalid-input border locking.
+"""
 import re
 import tkinter as tk
 import customtkinter as ctk
 
-from elf_dwarf import (
-    _ExprParser,
-    _tokenize_c_expr,
-    dwarf_type_to_widget_type,
-    find_struct_member,
-    plan_c_expression,
-    unwrap_dwarf_type,
-)
+from elf_expr_planner import _ExprParser, _tokenize_c_expr, inspect_dwarf_qualifiers, unwrap_dwarf_type
 from ocd_logger import debug_logger
+from symbol_safety import (
+    COLOR_ADVISORY,
+    COLOR_SAFE,
+    COLOR_UNVERIFIED,
+    SAFETY_LEGEND_ITEMS,
+    SAFETY_LEGEND_TEXT,
+    _RAW_HEX_RE,
+    _describe_dwarf_type,
+    _get_allowed_var_tables,
+    _iter_struct_members,
+    classify_symbol_safety,
+    infer_widget_access_role,
+    resolve_ast_type_and_quals,
+    validate_symbol_input,
+)
 
 debug_logger.register_module("gui_autocomplete", __file__)
 
-_RAW_HEX_RE = re.compile(r"^0[xX]([0-9a-fA-F]{1,16})$")
-_BARE_NUMBER_OR_HEX_RE = re.compile(r"^[0-9][0-9a-fA-F]*$|^[0-9a-fA-F]{8,}$")
 _MEMBER_ACCESS_SPLIT_RE = re.compile(r"^(.*?)(\.|->)([a-zA-Z_]\w*)?$")
 _OPEN_INDEX_RE = re.compile(r"^([a-zA-Z_][\w.\->\[\]]*)\[(\d*)$")
 
 _ACTIVE_POPUP_CTRL = None
 
 
-def _get_allowed_var_tables(app):
-    """Returns (allowed_vars, func_only_syms) excluding .text functions from RAM variable lookup."""
-    func_syms = getattr(app, "func_symbols", None) or {}
-    var_syms = getattr(app, "var_symbols", None) or {}
-    sym_tbl = getattr(app, "symbol_table", None) or {}
-
-    if var_syms:
-        allowed_vars = dict(var_syms)
-        for k, v in sym_tbl.items():
-            if k not in func_syms and k not in allowed_vars:
-                allowed_vars[k] = v
-    else:
-        allowed_vars = {k: v for k, v in sym_tbl.items() if k not in func_syms}
-
-    func_only = {k: v for k, v in func_syms.items() if k not in allowed_vars}
-    return allowed_vars, func_only
-
-
-def _describe_dwarf_type(types: dict, type_ref, depth: int = 0) -> str:
-    if depth > 8 or not types or type_ref is None:
-        return ""
-    t, disp = unwrap_dwarf_type(types, type_ref)
-    if not t:
-        return ""
-    kind = t["kind"]
-    if kind == "base":
-        if t.get("is_float"):
-            sz = t.get("byte_size", 4)
-            return "float" if sz == 4 else ("double" if sz == 8 else f"float{sz * 8}")
-        sz = t.get("byte_size", 4)
-        if sz in (1, 2, 4, 8):
-            return f"{'int' if t.get('signed') else 'uint'}{sz * 8}"
-        return disp or "int"
-    if kind == "pointer":
-        target_str = _describe_dwarf_type(types, t.get("target"), depth + 1) or "void"
-        return f"{target_str}*"
-    if kind == "array":
-        elem_str = _describe_dwarf_type(types, t.get("target"), depth + 1) or "word"
-        dims_str = "".join(f"[{d if isinstance(d, int) else ''}]" for d in t.get("dims", []))
-        return f"{elem_str}{dims_str}"
-    if kind in ("struct", "union"):
-        if disp and disp not in ("struct", "union"):
-            return f"{kind} {disp}" if disp == t.get("name") else disp
-        return f"{kind} {t.get('name') or 'anon'}"
-    return disp or kind
-
-
-def _iter_struct_members(types: dict, struct_type: dict, depth: int = 0):
-    """Yields (member_name, byte_offset, member_type_ref, bit_size), flattening anonymous structs/unions."""
-    if not struct_type or depth > 6:
-        return
-    seen = set()
-    for m_name, m_off, m_tref, m_bits in struct_type.get("members", []):
-        if m_name:
-            if m_name not in seen:
-                seen.add(m_name)
-                yield m_name, m_off, m_tref, m_bits
-        elif m_tref is not None:
-            sub_t, _ = unwrap_dwarf_type(types, m_tref)
-            if sub_t and sub_t["kind"] in ("struct", "union"):
-                for sub_name, sub_off, sub_tref, sub_bits in _iter_struct_members(types, sub_t, depth + 1):
-                    if sub_name not in seen:
-                        seen.add(sub_name)
-                        yield sub_name, m_off + sub_off, sub_tref, sub_bits
-
-
-def _has_unprefixed_lvalue_int(node) -> bool:
-    """Rejects bare decimal numbers used as base memory addresses (requires 0x prefix)."""
-    if not node:
-        return False
-    kind = node[0]
-    if kind == "int":
-        raw_tok = node[2] if len(node) > 2 else ""
-        return not raw_tok.lower().startswith("0x")
-    if kind in ("deref", "index", "member"):
-        return _has_unprefixed_lvalue_int(node[1])
-    if kind == "binop":
-        return _has_unprefixed_lvalue_int(node[2])
-    return False
-
-
-def _resolve_ast_dwarf_type(node, types: dict, var_types: dict):
-    """Walks a parsed C expression AST and returns (type_ref_or_None, unwrapped_type_dict_or_None)."""
-    if not node or not types or not var_types:
-        return None, None
-
-    kind = node[0]
-    if kind == "ident":
-        t_ref = var_types.get(node[1])
-        t_unw, _ = unwrap_dwarf_type(types, t_ref)
-        return t_ref, t_unw
-
-    if kind == "int":
-        return None, None
-
-    if kind == "deref":
-        sub = node[1]
-        if sub[0] == "binop":
-            return _resolve_ast_dwarf_type(sub, types, var_types)
-        _, t_unw = _resolve_ast_dwarf_type(sub, types, var_types)
-        if not t_unw:
-            return None, None
-        if t_unw["kind"] == "pointer":
-            t_ref = t_unw.get("target")
-            uw, _ = unwrap_dwarf_type(types, t_ref)
-            return t_ref, uw
-        if t_unw["kind"] == "array":
-            rem = t_unw.get("dims", [])[1:]
-            if rem:
-                return None, {"kind": "array", "target": t_unw.get("target"), "dims": rem}
-            t_ref = t_unw.get("target")
-            uw, _ = unwrap_dwarf_type(types, t_ref)
-            return t_ref, uw
-        return None, None
-
-    if kind == "binop":
-        _, _, lhs, _ = node
-        _, t_unw = _resolve_ast_dwarf_type(lhs, types, var_types)
-        if t_unw and t_unw["kind"] in ("pointer", "array"):
-            t_ref = t_unw.get("target")
-            uw, _ = unwrap_dwarf_type(types, t_ref)
-            return t_ref, uw
-        return None, None
-
-    if kind == "index":
-        _, sub, _ = node
-        _, t_unw = _resolve_ast_dwarf_type(sub, types, var_types)
-        if not t_unw:
-            return None, None
-        if t_unw["kind"] == "array":
-            rem = t_unw.get("dims", [])[1:]
-            if rem:
-                return None, {"kind": "array", "target": t_unw.get("target"), "dims": rem}
-            t_ref = t_unw.get("target")
-            uw, _ = unwrap_dwarf_type(types, t_ref)
-            return t_ref, uw
-        if t_unw["kind"] == "pointer":
-            t_ref = t_unw.get("target")
-            uw, _ = unwrap_dwarf_type(types, t_ref)
-            return t_ref, uw
-        return None, None
-
-    if kind == "member":
-        _, sub, fld, via_arrow = node
-        _, t_unw = _resolve_ast_dwarf_type(sub, types, var_types)
-        if not t_unw:
-            return None, None
-        if via_arrow:
-            if t_unw["kind"] != "pointer":
-                return None, None
-            t_unw, _ = unwrap_dwarf_type(types, t_unw.get("target"))
-            if not t_unw:
-                return None, None
-        elif t_unw["kind"] == "pointer":
-            return None, None
-        if t_unw["kind"] not in ("struct", "union"):
-            return None, None
-        hit = find_struct_member(types, t_unw, fld)
-        if not hit:
-            return None, None
-        m_tref = hit[1]
-        uw, _ = unwrap_dwarf_type(types, m_tref)
-        return m_tref, uw
-
-    return None, None
-
-
-def _extract_type_suggestions(types: dict, t_ref, t_unw: dict) -> dict:
-    """Computes widget Type/Fmt/Count metadata from a resolved DWARF type."""
-    meta = {
-        "suggested_type": None,
-        "suggested_monitor_type": None,
-        "is_float": False,
-        "suggested_elem_bits": None,
-        "array_len": None,
-    }
-    if not t_unw:
-        return meta
-
-    kind = t_unw["kind"]
-    if kind == "array":
-        total_elems = 1
-        valid_len = True
-        for d in t_unw.get("dims", []):
-            if isinstance(d, int) and d > 0:
-                total_elems *= d
-            else:
-                valid_len = False
-        if valid_len and total_elems > 0:
-            meta["array_len"] = total_elems
-
-        # Unwrap leaf element type for block plotters/loaders
-        cur_ref = t_unw.get("target")
-        cur_uw, _ = unwrap_dwarf_type(types, cur_ref)
-        depth = 0
-        while cur_uw and cur_uw["kind"] == "array" and depth < 6:
-            cur_ref = cur_uw.get("target")
-            cur_uw, _ = unwrap_dwarf_type(types, cur_ref)
-            depth += 1
-        leaf_meta = _extract_type_suggestions(types, cur_ref, cur_uw)
-        meta["suggested_type"] = leaf_meta["suggested_type"]
-        meta["suggested_monitor_type"] = leaf_meta["suggested_monitor_type"]
-        meta["is_float"] = leaf_meta["is_float"]
-        meta["suggested_elem_bits"] = leaf_meta["suggested_elem_bits"]
-        return meta
-
-    if kind == "base":
-        sz = t_unw.get("byte_size", 4)
-        if sz in (1, 2, 4):
-            meta["suggested_elem_bits"] = str(sz * 8)
-        if t_unw.get("is_float") and sz == 4:
-            meta["is_float"] = True
-            meta["suggested_type"] = "float"
-            meta["suggested_monitor_type"] = "uint32"
-        elif sz in (1, 2, 4):
-            wt = f"{'int' if t_unw.get('signed') else 'uint'}{sz * 8}"
-            meta["suggested_type"] = wt
-            meta["suggested_monitor_type"] = wt
-        return meta
-
-    if kind == "pointer":
-        wt = dwarf_type_to_widget_type(types, t_ref) or "uint32"
-        meta["suggested_type"] = wt
-        meta["suggested_monitor_type"] = wt
-        meta["suggested_elem_bits"] = "32"
-        return meta
-
-    if kind == "union":
-        sz = t_unw.get("byte_size", 0)
-        if sz in (1, 2, 4):
-            wt = f"uint{sz * 8}"
-            meta["suggested_type"] = wt
-            meta["suggested_monitor_type"] = wt
-            meta["suggested_elem_bits"] = str(sz * 8)
-
-    return meta
-
-
-def validate_symbol_input(
-    expr: str,
-    app,
-    mode: str = "var_static",
-    allow_raw_hex: bool = True,
-    allow_aggregate_base: bool = False,
-    allow_empty: bool = False,
-    elem_bytes: int = 4,
-):
-    """
-    Validates a widget symbol/expression against loaded symbols and raw 0x hex rules.
-    mode:
-      - 'var_static': Loaded RAM variables & static struct/array offsets + optional raw 0x hex
-      - 'var_any':    Same as 'var_static' plus dynamic pointer dereferences (*ptr, ptr->field)
-      - 'func':       Loaded C functions (.elf/.map) + optional raw 0x hex
-      - 'line':       Loaded C source lines (file.c:line in .elf/.lst) + optional raw 0x hex
-    Returns (is_valid: bool, reason: str, info: dict | None).
-    """
-    raw = (expr or "").strip()
-    if not raw:
-        if allow_empty:
-            return True, "Optional unused slot (empty).", {"expr": "", "is_empty": True}
-        return False, "Empty target — select a loaded symbol (press ↓) or enter a 0x hex address.", None
-
-    # 1. Explicit Raw Hex Address (e.g. 0x60000000)
-    m_hex = _RAW_HEX_RE.match(raw)
-    if m_hex:
-        if not allow_raw_hex:
-            return False, "Raw hex addresses are disabled for this field.", None
-        addr_int = int(m_hex.group(1), 16)
-        norm_hex = f"0x{addr_int:08X}"
-        return (
-            True,
-            f"Raw Hex Address: {norm_hex} (direct memory access enabled)",
-            {
-                "expr": raw,
-                "is_raw_hex": True,
-                "is_static": True,
-                "static_addr": norm_hex,
-                "suggested_type": None,
-                "suggested_monitor_type": None,
-                "is_float": False,
-                "suggested_elem_bits": None,
-                "array_len": None,
-                "type_display": "raw hex",
-            },
-        )
-
-    if raw.lower() == "0x":
-        return False, "Incomplete hex address '0x' — append hex digits (e.g. 0x60000000).", None
-
-    # 2. Function Breakpoint Mode
-    if mode == "func":
-        func_syms = getattr(app, "func_symbols", None) or {}
-        if raw in func_syms:
-            addr = func_syms[raw]
-            return (
-                True,
-                f"Resolved Function: {raw} -> {addr}",
-                {"expr": raw, "is_raw_hex": False, "is_static": True, "static_addr": addr},
-            )
-        if not func_syms:
-            return False, f"Cannot resolve '{raw}' — load a .elf or .map file first (or enter 0x hex).", None
-        return False, f"Function '{raw}' is not in loaded .elf/.map symbols (or enter 0x hex).", None
-
-    # 3. Source Line Breakpoint Mode
-    if mode == "line":
-        lst_tbl = getattr(app, "lst_table", None) or {}
-        addr = lst_tbl.get(raw)
-        matched_key = raw
-        if not addr and lst_tbl:
-            low = raw.lower()
-            for k, v in lst_tbl.items():
-                if k.lower() == low:
-                    addr = v
-                    matched_key = k
-                    break
-        if addr:
-            return (
-                True,
-                f"Resolved Source Line: {matched_key} -> {addr}",
-                {"expr": matched_key, "is_raw_hex": False, "is_static": True, "static_addr": addr},
-            )
-        if not lst_tbl:
-            return False, f"Cannot resolve '{raw}' — load a .elf (with -g) or .lst file (or enter 0x hex).", None
-        return False, f"Source line '{raw}' not found in loaded .elf/.lst line table (or enter 0x hex).", None
-
-    # 4. Variable Modes ('var_static' & 'var_any')
-    allowed_vars, func_only = _get_allowed_var_tables(app)
-    elf_info = getattr(app, "elf_info", None) or {}
-    types = elf_info.get("types") or {}
-    var_types = elf_info.get("var_types") or {}
-
-    if raw in func_only:
-        return (
-            False,
-            f"'{raw}' is a code function in .text ({func_only[raw]}), not a RAM variable "
-            "(enter raw 0x hex if intentional).",
-            None,
-        )
-
-    if raw not in allowed_vars and _BARE_NUMBER_OR_HEX_RE.match(raw):
-        return (
-            False,
-            f"'{raw}' looks like an unprefixed number — add '0x' for raw hex addresses (e.g. 0x{raw}).",
-            None,
-        )
-
-    try:
-        toks = _tokenize_c_expr(raw)
-        parser = _ExprParser(toks)
-        ast_root = parser.parse_additive()
-        if parser.peek() is not None:
-            return False, f"Syntax error near '{parser.peek()}' in '{raw}'.", None
-    except ValueError as e:
-        return False, f"Invalid C expression: {e}", None
-
-    if _has_unprefixed_lvalue_int(ast_root):
-        return False, f"Raw memory addresses in '{raw}' must start with '0x'.", None
-
-    plan, err_msg = plan_c_expression(
-        raw,
-        symbol_table=allowed_vars,
-        var_symbols=allowed_vars,
-        func_symbols={},
-        elem_bytes=max(1, int(elem_bytes)),
-        lst_table=getattr(app, "lst_table", None),
-        elf_info=elf_info,
-    )
-    if not plan:
-        return False, err_msg or f"'{raw}' is not a loaded RAM variable or valid 0x hex address.", None
-
-    if mode == "var_static" and not plan["is_static"]:
-        return (
-            False,
-            f"'{raw}' dereferences a runtime pointer — dynamic pointer chains are only supported in Read Var.",
-            None,
-        )
-
-    t_ref, t_unw = _resolve_ast_dwarf_type(ast_root, types, var_types)
-    t_disp = _describe_dwarf_type(types, t_ref) if t_ref is not None else (t_unw.get("kind", "") if t_unw else "")
-
-    # Block bare struct/array names in scalar widgets when DWARF confirms an aggregate layout
-    if t_unw and not allow_aggregate_base:
-        if t_unw["kind"] == "struct":
-            return (
-                False,
-                f"'{raw}' is a {t_disp or 'struct'} — type '{raw}.' to select a scalar member field.",
-                None,
-            )
-        if t_unw["kind"] == "array":
-            return (
-                False,
-                f"'{raw}' is an array ({t_disp or 'array'}) — specify an element index like '{raw}[0]'.",
-                None,
-            )
-        if t_unw["kind"] == "union" and int(t_unw.get("byte_size") or 0) > 8:
-            return (
-                False,
-                f"'{raw}' is a {t_unw.get('byte_size')}B union — type '{raw}.' to select a scalar member.",
-                None,
-            )
-
-    type_meta = _extract_type_suggestions(types, t_ref, t_unw)
-    if not type_meta["suggested_type"] and plan.get("suggested_type"):
-        type_meta["suggested_type"] = plan["suggested_type"]
-        type_meta["suggested_monitor_type"] = plan["suggested_type"]
-
-    info = dict(plan)
-    info.update(type_meta)
-    info["is_raw_hex"] = False
-    info["type_display"] = t_disp
-
-    type_tag = f" [{t_disp}]" if t_disp else (f" [{info['suggested_type']}]" if info.get("suggested_type") else "")
-    if plan["is_static"]:
-        reason = f"Resolved: {raw} -> {plan['static_addr']}{type_tag}"
-    else:
-        reason = f"Dynamic Pointer Expression: {raw} (base 0x{plan['base_addr']:08X}){type_tag}"
-
-    return True, reason, info
-
-
 class SymbolAutocomplete:
     """
-    Attaches a floating dark-mode autocomplete popup and live red-border symbol validator
-    to any CustomTkinter CTkEntry inside a dashboard widget.
+    Attaches a floating colorized autocomplete popup (with built-in cache/volatile legend)
+    and live red-border symbol validator to any CustomTkinter CTkEntry.
     """
 
     MAX_POPUP_ITEMS = 180
@@ -463,6 +53,7 @@ class SymbolAutocomplete:
         allow_aggregate_base: bool = False,
         allow_empty_when=None,
         elem_bytes_getter=None,
+        access_role: str = None,
         on_validation_changed=None,
         on_commit=None,
     ):
@@ -476,6 +67,7 @@ class SymbolAutocomplete:
         self.allow_aggregate_base = allow_aggregate_base
         self.allow_empty_when = allow_empty_when
         self.elem_bytes_getter = elem_bytes_getter
+        self.access_role = infer_widget_access_role(owner_widget, access_role)
         self.on_validation_changed = on_validation_changed
         self.on_commit = on_commit
 
@@ -491,7 +83,7 @@ class SymbolAutocomplete:
         self._popup_win = None
         self._popup_header = None
         self._listbox = None
-        self._candidates = []  # list of dicts: {"insert", "display", "keep_open", "select_index_zero"}
+        self._candidates = []
         self._user_navigated = False
         self._suppress_popup_once = False
         self._focus_out_job = None
@@ -500,7 +92,6 @@ class SymbolAutocomplete:
         self._cleaned_up = False
 
         self._tip_obj = app._tip(entry, "") if hasattr(app, "_tip") else None
-
         self._trace_id = textvariable.trace_add("write", self._on_var_write)
 
         self.inner_entry.bind("<KeyRelease>", self._on_key_release, add="+")
@@ -537,7 +128,7 @@ class SymbolAutocomplete:
         self.app.bind_all("<ButtonPress-1>", _on_global_press, add="+")
         self.app.bind("<Unmap>", lambda e: _ACTIVE_POPUP_CTRL and _ACTIVE_POPUP_CTRL.hide_popup(), add="+")
 
-    # --- VALIDATION & VISUAL BORDER LOCKING ---
+    # --- VALIDATION, ADVISORY ENTRY STYLING & LOCKING ---
     def _get_elem_bytes(self) -> int:
         if callable(self.elem_bytes_getter):
             try:
@@ -563,44 +154,51 @@ class SymbolAutocomplete:
         if self._cleaned_up or not self.entry.winfo_exists():
             return False
 
-        allow_empty = self._is_empty_allowed()
         ok, reason, info = validate_symbol_input(
             self.textvariable.get(),
             self.app,
             mode=self.mode,
             allow_raw_hex=self.allow_raw_hex,
             allow_aggregate_base=self.allow_aggregate_base,
-            allow_empty=allow_empty,
+            allow_empty=self._is_empty_allowed(),
             elem_bytes=self._get_elem_bytes(),
+            access_role=self.access_role,
         )
         self.is_valid = ok
         self.validation_reason = reason
         self.last_plan = info
 
-        # 1. Style the entry border
+        safety = (info or {}).get("safety") if ok else None
+
+        # 1. Style entry border: Red when locked/invalid; Green/Amber/Cyan/Slate advisory when valid
         if not ok:
             self.entry.configure(border_color="#FF5252", border_width=2)
         elif info and info.get("is_empty"):
             self.entry.configure(border_color=self._orig_border_color, border_width=self._orig_border_width)
-        elif info and info.get("is_raw_hex"):
-            self.entry.configure(border_color="#00ACC1", border_width=2)
+        elif safety:
+            self.entry.configure(border_color=safety["border_color"], border_width=2)
         else:
             self.entry.configure(border_color="#2E7D32", border_width=2)
 
-        # 2. Update hover tooltip with resolution details or lock explanation
+        # 2. Rich tooltip with good-to-know volatile/cache explanation + color legend
         if self._tip_obj is not None:
             if ok:
-                self._tip_obj.text = f"✔ {reason}\n(Click or press ↓ to browse loaded symbols)"
+                adv_line = f"\n● {safety['advisory']}" if safety and safety.get("advisory") else ""
+                self._tip_obj.text = (
+                    f"✔ {reason}{adv_line}\n"
+                    f"{SAFETY_LEGEND_TEXT}\n"
+                    "(Click or press ↓ to browse color-coded symbols)"
+                )
             else:
                 self._tip_obj.text = (
                     f"✖ LOCKED — {reason}\n"
+                    f"{SAFETY_LEGEND_TEXT}\n"
                     "Select a loaded symbol from autocomplete (press ↓) or enter a 0x hex address."
                 )
 
-        # 3. Synchronize owner widget outer tile border across all registered controllers
+        # 3. Outer widget tile border turns red ONLY on invalid/locked entries
         self._refresh_owner_tile_border()
 
-        # 4. Notify widget so it can lock/unlock JTAG controls
         if callable(self.on_validation_changed):
             self.on_validation_changed(ok, reason, info)
 
@@ -610,7 +208,6 @@ class SymbolAutocomplete:
         owner = self.owner_widget
         if owner is None or not owner.winfo_exists():
             return
-        # Respect active breakpoint halt or detached purple state on breakpoint tiles
         if getattr(owner, "is_halted_here", False) or getattr(self.app, "session_detached", False):
             return
 
@@ -620,11 +217,36 @@ class SymbolAutocomplete:
         owner.configure(border_color="#FF5252" if any_invalid else base_col)
 
     def _on_var_write(self, *_args):
-        if self._cleaned_up:
-            return
-        self.revalidate()
+        if not self._cleaned_up:
+            self.revalidate()
 
-    # --- SUGGESTION GENERATION (SYMBOLS, DWARF MEMBERS & ARRAY HINTS) ---
+    # --- COLORIZED CANDIDATE GENERATION ---
+    def _inspect_struct_folder_safety(self, sym: str, addr: str, t_ref, t_unw: dict, types: dict) -> tuple:
+        """Determines folder color & tag for expandable 'struct.' entries before a field is chosen."""
+        outer_q = inspect_dwarf_qualifiers(types, t_ref, check_array_elems=False)
+        base_safety = classify_symbol_safety(
+            self.app,
+            access_role=self.access_role,
+            mode=self.mode,
+            addr_hex=addr,
+            base_sym=sym,
+            is_volatile=outer_q["is_volatile"],
+            is_const=outer_q["is_const"],
+            has_dwarf=True,
+        )
+        if outer_q["is_volatile"] or base_safety["tier"] == "safe":
+            return COLOR_SAFE, base_safety["short_tag"]
+
+        member_vols = [
+            inspect_dwarf_qualifiers(types, m_tref, check_array_elems=True)["is_volatile"]
+            for _, _, m_tref, _ in _iter_struct_members(types, t_unw)
+        ]
+        if member_vols and all(member_vols):
+            return COLOR_SAFE, "volatile fields"
+        if any(member_vols):
+            return COLOR_UNVERIFIED, "mixed fields"
+        return COLOR_ADVISORY, base_safety["short_tag"]
+
     def _build_candidates(self, show_all_fallback: bool = False):
         raw = self.textvariable.get().strip()
 
@@ -648,25 +270,26 @@ class SymbolAutocomplete:
         elf_info = getattr(self.app, "elf_info", None) or {}
         types = elf_info.get("types") or {}
         var_types = elf_info.get("var_types") or {}
+        has_dwarf = bool(types and var_types)
         allow_ptr = self.mode == "var_any"
 
-        # Context A: Struct / Union / Pointer Member Completion ('base.part' or 'ptr->part')
+        # A: Struct / Union / Pointer Member Completion ('cfg.' or 'ptr->')
         m_mem = _MEMBER_ACCESS_SPLIT_RE.match(raw)
-        if m_mem and types and var_types:
+        if m_mem and has_dwarf:
             base_expr, op_str, fld_query = m_mem.group(1).strip(), m_mem.group(2), (m_mem.group(3) or "")
             member_res = self._build_member_candidates(base_expr, op_str, fld_query, types, var_types, allow_ptr)
             if member_res[1]:
                 return member_res
 
-        # Context B: Array Open Bracket Hint ('arr[' or 'arr[0')
+        # B: Open Array Bracket Indexing ('arr[')
         m_idx = _OPEN_INDEX_RE.match(raw)
         if m_idx:
             base_expr, idx_part = m_idx.group(1), m_idx.group(2)
-            idx_cands = self._build_array_index_candidates(base_expr, idx_part, allowed_vars, types, var_types)
-            if idx_cands[1]:
-                return idx_cands
+            idx_res = self._build_array_index_candidates(base_expr, idx_part, allowed_vars, types, var_types)
+            if idx_res[1]:
+                return idx_res
 
-        # Context C: Top-Level RAM Variable Completion
+        # C: Top-Level RAM Variable Completion
         if not allowed_vars:
             return "No .elf/.map symbols loaded (raw 0x hex allowed)", []
 
@@ -679,7 +302,9 @@ class SymbolAutocomplete:
             t_unw, _ = unwrap_dwarf_type(types, t_ref) if (types and t_ref is not None) else (None, None)
             t_disp = _describe_dwarf_type(types, t_ref) if (types and t_ref is not None) else ""
 
-            cand_entries = self._format_var_candidate_entries(sym, addr, t_unw, t_disp, allow_ptr)
+            cand_entries = self._format_var_candidate_entries(
+                sym, addr, t_ref, t_unw, t_disp, types, has_dwarf, allow_ptr
+            )
             for entry_item in cand_entries:
                 all_items.append((sym.lower(), entry_item))
                 if not ql:
@@ -719,13 +344,33 @@ class SymbolAutocomplete:
         hdr = f"RAM Variables ({len(scored)} match{'es' if len(scored) != 1 else ''}) — ↑↓ • Tab/Enter"
         return hdr, cands
 
-    def _format_var_candidate_entries(self, sym: str, addr: str, t_unw: dict, t_disp: str, allow_ptr: bool):
-        tag_type = f"{t_disp} @ {addr}" if t_disp else addr
+    def _format_var_candidate_entries(
+        self, sym: str, addr: str, t_ref, t_unw: dict, t_disp: str, types: dict, has_dwarf: bool, allow_ptr: bool
+    ):
+        quals = inspect_dwarf_qualifiers(types, t_ref, check_array_elems=True) if t_ref is not None else {
+            "is_volatile": False,
+            "is_const": False,
+        }
+        safety = classify_symbol_safety(
+            self.app,
+            access_role=self.access_role,
+            mode=self.mode,
+            addr_hex=addr,
+            base_sym=sym,
+            is_volatile=quals["is_volatile"],
+            is_const=quals["is_const"],
+            has_dwarf=bool(has_dwarf and t_ref is not None),
+        )
+        row_col = safety["color"]
+        stag = safety["short_tag"]
+        meta_str = f"{t_disp} • {stag} @ {addr}" if t_disp else f"{addr} • {stag}"
+
         if not t_unw:
             return [
                 {
                     "insert": sym,
-                    "display": f"{sym:<28} [{tag_type}]",
+                    "display": f"{sym:<26} [{meta_str}]",
+                    "color": row_col,
                     "keep_open": False,
                     "select_index_zero": False,
                 }
@@ -734,10 +379,12 @@ class SymbolAutocomplete:
         kind = t_unw["kind"]
         if kind == "struct" and not self.allow_aggregate_base:
             ins = f"{sym}."
+            f_col, f_tag = self._inspect_struct_folder_safety(sym, addr, t_ref, t_unw, types)
             return [
                 {
                     "insert": ins,
-                    "display": f"{ins:<28} [{t_disp or 'struct'} ▸ members]",
+                    "display": f"{ins:<26} [{t_disp or 'struct'} • {f_tag} ▸]",
+                    "color": f_col,
                     "keep_open": True,
                     "select_index_zero": False,
                 }
@@ -750,7 +397,8 @@ class SymbolAutocomplete:
             return [
                 {
                     "insert": ins,
-                    "display": f"{ins:<28} [{tag_type}]",
+                    "display": f"{ins:<26} [{meta_str}]",
+                    "color": row_col,
                     "keep_open": False,
                     "select_index_zero": True,
                 }
@@ -759,21 +407,26 @@ class SymbolAutocomplete:
         entries = [
             {
                 "insert": sym,
-                "display": f"{sym:<28} [{tag_type}]",
+                "display": f"{sym:<26} [{meta_str}]",
+                "color": row_col,
                 "keep_open": False,
                 "select_index_zero": False,
             }
         ]
         if kind == "pointer" and allow_ptr:
-            types = (getattr(self.app, "elf_info", None) or {}).get("types") or {}
-            tgt_uw, _ = unwrap_dwarf_type(types, t_unw.get("target"))
+            ptr_target = t_unw.get("target")
+            tgt_uw, _ = unwrap_dwarf_type(types, ptr_target)
             if tgt_uw and tgt_uw["kind"] in ("struct", "union"):
                 ins_arrow = f"{sym}->"
+                pq = inspect_dwarf_qualifiers(types, ptr_target, check_array_elems=False)
+                p_col = COLOR_SAFE if pq["is_volatile"] else COLOR_UNVERIFIED
+                p_tag = "volatile*" if pq["is_volatile"] else "deref fields"
                 entries.insert(
                     0,
                     {
                         "insert": ins_arrow,
-                        "display": f"{ins_arrow:<28} [{t_disp} ▸ deref fields]",
+                        "display": f"{ins_arrow:<26} [{t_disp} • {p_tag} ▸]",
+                        "color": p_col,
                         "keep_open": True,
                         "select_index_zero": False,
                     },
@@ -791,7 +444,7 @@ class SymbolAutocomplete:
         except ValueError:
             return "", []
 
-        t_ref, t_unw = _resolve_ast_dwarf_type(ast_base, types, var_types)
+        t_ref, t_unw, b_vol, b_cst, b_sym = resolve_ast_type_and_quals(ast_base, types, var_types)
         if not t_unw:
             return "", []
 
@@ -801,13 +454,18 @@ class SymbolAutocomplete:
             if not allow_ptr:
                 return "", []
             eff_op = "->"
-            st_type, _ = unwrap_dwarf_type(types, t_unw.get("target"))
+            ptr_target = t_unw.get("target")
+            pq = inspect_dwarf_qualifiers(types, ptr_target, check_array_elems=False)
+            b_vol, b_cst, b_sym = pq["is_volatile"], pq["is_const"], None
+            st_type, _ = unwrap_dwarf_type(types, ptr_target)
         elif op_str == "." and t_unw["kind"] in ("struct", "union"):
             st_type = t_unw
 
         if not st_type or st_type["kind"] not in ("struct", "union"):
             return "", []
 
+        allowed_vars, _ = _get_allowed_var_tables(self.app)
+        base_addr = allowed_vars.get(b_sym) if b_sym else None
         st_label = _describe_dwarf_type(types, t_ref) or st_type.get("name") or st_type["kind"]
         ql = fld_query.lower()
         cands = []
@@ -817,33 +475,63 @@ class SymbolAutocomplete:
                 continue
             m_uw, _ = unwrap_dwarf_type(types, m_tref)
             m_disp = _describe_dwarf_type(types, m_tref) or "field"
+            mq = inspect_dwarf_qualifiers(types, m_tref, check_array_elems=True)
+            eff_vol = b_vol or mq["is_volatile"]
+            eff_cst = b_cst or mq["is_const"]
+
+            m_safety = classify_symbol_safety(
+                self.app,
+                access_role=self.access_role,
+                mode=self.mode,
+                addr_hex=base_addr,
+                base_sym=b_sym,
+                is_volatile=eff_vol,
+                is_const=eff_cst,
+                has_dwarf=True,
+            )
             full_base = f"{base_expr}{eff_op}{m_name}"
+            stag = m_safety["short_tag"]
+            col = m_safety["color"]
 
             if m_uw and m_uw["kind"] == "struct" and not self.allow_aggregate_base:
                 ins = f"{full_base}."
-                disp = f"{ins:<30} [{m_disp} (+0x{m_off:X}) ▸]"
-                keep_open = True
-                sel_zero = False
+                if not eff_vol:
+                    col, stag = self._inspect_struct_folder_safety(b_sym or "", base_addr or "", m_tref, m_uw, types)
+                disp = f"{ins:<28} [{m_disp} • {stag} (+0x{m_off:X}) ▸]"
+                keep_open, sel_zero = True, False
             elif m_uw and m_uw["kind"] == "array" and not self.allow_aggregate_base:
                 zeros = "".join("[0]" for _ in range(max(1, len(m_uw.get("dims", [])))))
                 ins = f"{full_base}{zeros}"
-                disp = f"{ins:<30} [{m_disp} (+0x{m_off:X})]"
-                keep_open = False
-                sel_zero = True
+                disp = f"{ins:<28} [{m_disp} • {stag} (+0x{m_off:X})]"
+                keep_open, sel_zero = False, True
             else:
                 ins = full_base
-                disp = f"{ins:<30} [{m_disp} (+0x{m_off:X})]"
-                keep_open = False
-                sel_zero = False
+                disp = f"{ins:<28} [{m_disp} • {stag} (+0x{m_off:X})]"
+                keep_open, sel_zero = False, False
 
             rank = 0 if m_name.lower().startswith(ql) else 1
-            cands.append((rank, m_off, m_name, {"insert": ins, "display": disp, "keep_open": keep_open, "select_index_zero": sel_zero}))
+            cands.append(
+                (
+                    rank,
+                    m_off,
+                    m_name,
+                    {
+                        "insert": ins,
+                        "display": disp,
+                        "color": col,
+                        "keep_open": keep_open,
+                        "select_index_zero": sel_zero,
+                    },
+                )
+            )
 
         cands.sort(key=lambda x: (x[0], x[1], x[2]))
         items = [it for _, _, _, it in cands[: self.MAX_POPUP_ITEMS]]
         return f"Members of {st_label} — ↑↓ • Tab/Enter", items
 
-    def _build_array_index_candidates(self, base_expr: str, idx_part: str, allowed_vars: dict, types: dict, var_types: dict):
+    def _build_array_index_candidates(
+        self, base_expr: str, idx_part: str, allowed_vars: dict, types: dict, var_types: dict
+    ):
         try:
             toks = _tokenize_c_expr(base_expr)
             ast_base = _ExprParser(toks).parse_additive()
@@ -853,7 +541,24 @@ class SymbolAutocomplete:
         if ast_base[0] == "ident" and ast_base[1] not in allowed_vars:
             return "", []
 
-        t_ref, t_unw = _resolve_ast_dwarf_type(ast_base, types, var_types) if (types and var_types) else (None, None)
+        has_dwarf = bool(types and var_types)
+        t_ref, t_unw, b_vol, b_cst, b_sym = (
+            resolve_ast_type_and_quals(ast_base, types, var_types)
+            if has_dwarf
+            else (None, None, False, False, ast_base[1] if ast_base[0] == "ident" else None)
+        )
+        base_addr = allowed_vars.get(b_sym) if b_sym else None
+        safety = classify_symbol_safety(
+            self.app,
+            access_role=self.access_role,
+            mode=self.mode,
+            addr_hex=base_addr,
+            base_sym=b_sym,
+            is_volatile=b_vol,
+            is_const=b_cst,
+            has_dwarf=bool(has_dwarf and (t_ref is not None or t_unw is not None)),
+        )
+
         idx_str = idx_part or "0"
         dim_cap = None
         t_disp = _describe_dwarf_type(types, t_ref) if t_ref is not None else "array"
@@ -862,11 +567,11 @@ class SymbolAutocomplete:
             if dims and isinstance(dims[0], int) and dims[0] > 0:
                 dim_cap = dims[0]
 
-        cands = []
         sample_indices = [int(idx_str)] if idx_part.isdigit() else [0]
         if dim_cap and not idx_part:
             sample_indices = list(range(min(dim_cap, 8)))
 
+        cands = []
         for i in sample_indices:
             if dim_cap is not None and i >= dim_cap:
                 continue
@@ -875,7 +580,8 @@ class SymbolAutocomplete:
             cands.append(
                 {
                     "insert": ins,
-                    "display": f"{ins:<28} [{t_disp} ({bound_note})]",
+                    "display": f"{ins:<26} [{t_disp} • {safety['short_tag']} ({bound_note})]",
+                    "color": safety["color"],
                     "keep_open": False,
                     "select_index_zero": False,
                 }
@@ -892,6 +598,7 @@ class SymbolAutocomplete:
             item = {
                 "insert": k,
                 "display": f"{k:<30} [{addr}]",
+                "color": COLOR_UNVERIFIED,
                 "keep_open": False,
                 "select_index_zero": False,
             }
@@ -915,6 +622,7 @@ class SymbolAutocomplete:
                         {
                             "insert": k,
                             "display": f"{k:<30} [{src_dict[k]}]",
+                            "color": COLOR_UNVERIFIED,
                             "keep_open": False,
                             "select_index_zero": False,
                         },
@@ -924,7 +632,7 @@ class SymbolAutocomplete:
         scored.sort(key=lambda x: (x[0], x[1]))
         return f"{header} ({len(scored)}) — ↑↓ • Tab/Enter", [it for _, _, it in scored[: self.MAX_POPUP_ITEMS]]
 
-    # --- FLOATING POPUP WINDOW MANAGEMENT ---
+    # --- FLOATING POPUP WITH EMBEDDED 4-COLOR LEGEND FOOTER ---
     def _ensure_popup_created(self):
         if self._popup_win is not None and self._popup_win.winfo_exists():
             return
@@ -956,7 +664,7 @@ class SymbolAutocomplete:
             list_frame,
             bg="#181E24",
             fg="#E0E6ED",
-            selectbackground="#0277BD",
+            selectbackground="#22384E",
             selectforeground="#FFFFFF",
             font=("Consolas", 10),
             activestyle="none",
@@ -970,6 +678,20 @@ class SymbolAutocomplete:
 
         lb.pack(side="left", fill="both", expand=True, padx=(4, 0), pady=2)
         sb.pack(side="right", fill="y", padx=2, pady=2)
+
+        # Embedded 4-Color Advisory Legend Footer
+        leg_bar = tk.Frame(outer, bg="#0E1318", bd=0, highlightthickness=0)
+        leg_bar.pack(fill="x")
+        for lbl_txt, swatch_col in SAFETY_LEGEND_ITEMS:
+            tk.Label(
+                leg_bar,
+                text=lbl_txt,
+                bg="#0E1318",
+                fg=swatch_col,
+                font=("Consolas", 8, "bold"),
+                padx=5,
+                pady=3,
+            ).pack(side="left")
 
         lb.bind("<ButtonPress-1>", self._on_listbox_click)
         lb.bind("<Motion>", self._on_listbox_hover)
@@ -992,7 +714,6 @@ class SymbolAutocomplete:
             self.hide_popup()
             return
 
-        # Don't pop open a single-item box that merely echoes an already-valid symbol unless requested
         cur_txt = self.textvariable.get().strip()
         if (
             not show_all_fallback
@@ -1017,8 +738,18 @@ class SymbolAutocomplete:
 
         self._popup_header.configure(text=header_txt)
         self._listbox.delete(0, "end")
-        for item in cands:
+        for idx, item in enumerate(cands):
             self._listbox.insert("end", f" {item['display']}")
+            row_col = item.get("color", COLOR_UNVERIFIED)
+            try:
+                self._listbox.itemconfig(
+                    idx,
+                    fg=row_col,
+                    selectforeground=row_col,
+                    selectbackground="#22384E",
+                )
+            except tk.TclError:
+                self._listbox.itemconfig(idx, fg=row_col)
 
         rows = min(self.VISIBLE_ROWS, max(1, len(cands)))
         self._listbox.configure(height=rows)
@@ -1042,7 +773,8 @@ class SymbolAutocomplete:
         eh = self.entry.winfo_height()
 
         req_h = self._popup_win.winfo_reqheight()
-        pop_w = max(ew, 400)
+        req_w = self._popup_win.winfo_reqwidth()
+        pop_w = max(ew, req_w, 540)
         screen_w = self.entry.winfo_screenwidth()
         screen_h = self.entry.winfo_screenheight()
 
@@ -1191,8 +923,9 @@ class SymbolAutocomplete:
         if self.is_popup_visible() and self._candidates:
             sel = self._listbox.curselection()
             idx = sel[0] if sel else 0
-            # Keep raw 0x hex or already-valid exact input if user didn't arrow into the list
-            if self.is_valid and not self._user_navigated and (_RAW_HEX_RE.match(cur) or self._candidates[idx]["insert"] == cur):
+            if self.is_valid and not self._user_navigated and (
+                _RAW_HEX_RE.match(cur) or self._candidates[idx]["insert"] == cur
+            ):
                 self.hide_popup()
                 if callable(self.on_commit):
                     self.on_commit(cur, self.last_plan, "return")
@@ -1275,3 +1008,6 @@ class SymbolAutocomplete:
             except Exception:
                 pass
             self._popup_win = None
+
+
+__all__ = ["SymbolAutocomplete", "validate_symbol_input"]
