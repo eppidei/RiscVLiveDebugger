@@ -37,8 +37,9 @@ This dashboard bypasses GDB entirely and communicates directly with OpenOCD's li
 
 - **Low-Intrusion Live Tuning & Batch Telemetry:** For live monitoring and parameter adjustments, the core is halted, read/written, and resumed within microsecond windows—protected by a **4-Layer Refresh-Time Safety Guard** that slices large batches into micro-halts (`<= 45 ms`) and auto-throttles JTAG bus load (`<= 65%`).
 - **All-in-One ELF/DWARF & C Expression Engine:** Parses `ELF32` and `ELF64` binaries (DWARF v2–v5), `.map`, and `.lst` files with zero external Python packages—unlocking `struct.field`, multi-dimensional arrays (`matrix[1][3]`), and live pointer dereferencing (`*ptr`, `ptr->field`) with `NULL` and alignment fault guards.
+- **Live Symbol Autocomplete, 4-Color `volatile`/Cache Safety Advisor & Red-Border Input Lock:** Floating dark-mode autocomplete dropdown (`gui_autocomplete.py` + `symbol_safety.py`) suggests loaded variables, functions, source lines, and DWARF `.member` / `->member` fields, color-codes symbols with an embedded 4-color `volatile`/cache-coherency legend, keeps raw `0x...` hex addresses open for direct hardware register hacking, and locks invalid/unsupported inputs with a red border (`#FF5252`) and disabled JTAG controls until fixed.
 - **Hardware Breakpoints with Visual Stop/Next-Step Inspection:** Uses native RISC-V hardware triggers (`bp` and `wp`) to catch faults at full clock speed, snapshot all RAM variables, preview upcoming branch/call/return destinations, and execute **Step Over** / **Step Into** with visual confirmation.
-- **Global Multi-Core / Hart Selection & Pre-Start OpenOCD Overrides:** Supports global target hart/core selection (`Auto` or pinned hart/index with automatic target discovery and graceful fallback), pre-CFG Tcl/CLI overrides (e.g., `set DEVICE MPFS` for PolarFire SoC), and pre-start JTAG clock speed overrides (`kHz`).
+- **Global Multi-Core / Hart Selection & Pre-Start OpenOCD Overrides:** Supports global target hart/core selection (`Auto` or pinned hart/index with automatic target discovery and graceful fallback), pre-CFG Tcl/CLI overrides (e.g., `set DEVICE MPFS` for PolarFire SoC), and pre-start JTAG clock speed overrides (`adapter_khz <khz>` compatible with Microchip SoftConsole OpenOCD builds).
 - **Optional GDB-Free `.elf` Target Loading (`ELF32` & `ELF64`):** Downloads compiled 32-bit `.elf` `PT_LOAD` segments natively (`load_image`)—or optionally converts 64-bit `RV64` (`ELF64`) builds via RISC-V GNU `objcopy` into a `Base LMA`-anchored flat `.bin` to work around SoftConsole OpenOCD's 32-bit ELF parser restriction—verifies entry RAM, and launches from `_start` or halts cleanly at `main()`.
 - **Optional Zero-Overhead Diagnostic File Logger:** Built-in session logger (`ocd_logger.py`, `OFF` by default) records OpenOCD launch arguments, console streams, ELF load plans, JimTcl responses, and optional raw `port 6666` TX/RX packets to `./logs/ocd_debug_*.log` on demand.
 - **Modular Headless MCP Server & Board Config Profiles:** Exposes C source/DWARF correlation, live target telemetry, deterministic waveform/step-response/FFT analysis, and policy-gated supervisor tuning over `stdio` to AI coding assistants (VS Code Copilot, Claude Desktop/Code, Cursor), backed by single-file JSON profiles (`mcp_server_config.json`) while keeping breakpoints, stepping, and write permissions strictly under human control.
@@ -120,7 +121,7 @@ Although **`Load .elf`** (native `ELF32` and optional `ELF64 (.bin)`) replaces G
 
 ## 3. Modular Architecture & Symbol Files (.elf, .map, .lst)
 
-The codebase is organized into **sixteen focused Python modules**—splitting the interactive GUI (`customtkinter` + `matplotlib`) into a slim entry point plus four single-responsibility mixin modules (~220–635 lines each), backed by a zero-GUI-dependency shared core (`elf_dwarf.py`, `ocd_backend.py`, `ocd_logger.py`, `waveform_analysis.py`), three widget modules, and the 4-layer headless MCP server (`mcp_server.py`, `mcp_core.py`, `mcp_context.py`, `mcp_support.py`):
+The codebase is organized into **twenty-three focused Python modules**—splitting the interactive GUI (`customtkinter` + `matplotlib`) into a slim entry point, four GUI mixins, a floating symbol autocomplete/legend controller, and six modular widget files (~400–650 lines each), backed by a zero-GUI-dependency shared core (`elf_dwarf.py`, `dwarf_lines.py`, `elf_expr_planner.py`, `symbol_safety.py`, `ocd_backend.py`, `ocd_logger.py`, `waveform_analysis.py`) and the 4-layer headless MCP server (`mcp_server.py`, `mcp_core.py`, `mcp_context.py`, `mcp_support.py`):
 
 ```text
 RiscVLiveDebugger/
@@ -129,15 +130,22 @@ RiscVLiveDebugger/
 ├── gui_symbols_loader.py    # SymbolsLoaderMixin: .elf/.map/.lst merging, Target Mode gating, ELF64 objcopy UI & target loader
 ├── gui_polling_sync.py      # PollingSyncMixin: Read All / Auto micro-halt engine, 4-Layer Refresh Guard, Align Plots & Sync Target
 ├── gui_workspace.py         # WorkspaceMixin: 2D grid Arrange, Delete All (with hw trigger cleanup), Save/Load JSON layouts
+├── gui_autocomplete.py      # Floating dark-mode autocomplete popup, 4-color safety legend footer & red-border input lock
+├── symbol_safety.py         # Headless symbol validator, ISO-C volatile/const propagation & ELF section cacheability advisor
 ├── ocd_backend.py           # OpenOCD TCP client, checked load_image, trigger cleanup, hart sync, .map/.lst, RV32IMC step & ELF32/64 loader
 ├── ocd_logger.py            # Optional zero-overhead thread-safe diagnostic logger (./logs/ocd_debug_*.log, Standard & Verbose TCL)
-├── elf_dwarf.py             # Pure-Python ELF32/ELF64 & DWARF (v2-v5) parser and C struct/array/pointer expression planner
+├── elf_dwarf.py             # Pure-Python ELF32/ELF64 section/symtab + DWARF (v2-v5) .debug_info parser & unified re-exports
+├── dwarf_lines.py           # LEB128/string binary readers & DWARF (v2-v5) .debug_line state-machine parser
+├── elf_expr_planner.py      # DWARF qualifier/type graph queries & C struct/array/pointer static/dynamic expression planner
 ├── waveform_analysis.py     # Pure-Python stats, signal health, step-response solver, radix-2 FFT, and spec verifier
 ├── mcp_server.py            # Headless stdio MCP entry point, 4-tier JSON/CLI config loader, 11-tool schemas & transport
 ├── mcp_core.py              # HeadlessDebuggerCore: live JTAG status/reads, waveform capture store & write/rollback (Tools #5-#11)
 ├── mcp_context.py           # DebuggerContextBase: symbols/source correlation, hart indicator & OCD launch config (Tools #1-#4)
 ├── mcp_support.py           # Offline DWARF qualifier/type introspection, word/Q-format/bitfield codecs & startup WritePolicy
-├── widgets_telemetry.py     # BaseWidget (2D grid/scroll/orient), ReadMonitor, VarSlider, EnumSelector, Plotter, Loader, AliveLight
+├── widgets_base.py          # BaseWidget (2D grid snap, drag/resize, scrollbars, symbol-controller lifecycle) & word/format codecs
+├── widgets_read_monitor.py  # ReadMonitor (independent Type/Fmt, Q-format Frac, dynamic 1..32 bitfields, plot & portrait reflow)
+├── widgets_writers.py       # Active RAM writers: VarSlider, EnumSelectorWidget & MemFileLoader
+├── widgets_telemetry.py     # Passive monitors (MemBlockPlotter, AliveLightWidget) & backwards-compatible widget re-exports
 ├── widgets_breakpoints.py   # BaseBreakpointWidget (STOPPED/NEXT inspector, Step Over/Into), BreakOnFunc, BreakOnLine, BreakOnVar
 ├── widgets_roi.py           # RoiCropWidget (2D rectangular region selector, linear formula evaluator & 4x4 target sync)
 ├── mcp_server_config.json   # (Optional) MCP startup config with multi-board profiles & inline supervisor write_policy
@@ -154,20 +162,20 @@ RiscVLiveDebugger/
 |   Modular GUI (RiscVDebugger.py + Mixins)   |   |   AI Client (VS Code / Claude / Cursor)       |
 |   gui_session_hart   | gui_symbols_loader   |   |   "Verify loop vs spec" / "Analyze buffer"    |
 |   gui_polling_sync   | gui_workspace        |   +-----------------------+-----------------------+
-|   [Monitors] [Tuners/ROI] [Breakpoints]     |                           | stdio (JSON-RPC 2.0)
-+----------------------+----------------------+                           v
-                       |                          +-----------------------------------------------+
+|   gui_autocomplete   | symbol_safety        |                           | stdio (JSON-RPC 2.0)
+|   [Monitors] [Writers/ROI] [Breakpoints]    |                           v
++----------------------+----------------------+   +-----------------------------------------------+
                        |                          |   Modular Headless MCP Server                 |
                        |                          |   mcp_server.py  + mcp_server_config.json     |
                        |                          |   mcp_core.py    + waveform_analysis.py       |
                        |                          |   mcp_context.py + mcp_support.py (Policy)    |
                        |                          +-----------------------+-----------------------+
-                       |                                                  |
                        +------------------------+-------------------------+
                                                 |
                                                 v
-          Shared Core (elf_dwarf.py + ocd_backend.py + ocd_logger.py / TCP Port 6666)
+    Shared Core (elf_dwarf / dwarf_lines / elf_expr_planner + ocd_backend + ocd_logger / Port 6666)
   - Thread-safe Mutex Lock & Halted-State Preservation (never resumes human-halted cores)
+  - Live Autocomplete, Red-Border Invalid Lock & 4-Color Volatile / Cache Coherency Advisor
   - Global Target Hart / Core Sync with Automatic Discovery & Graceful Fallback
   - 4-Layer Refresh Guard: Micro-Halt Slicing (<=45 ms) & Duty-Cycle Throttle (<=65%)
   - Hardware Triggers + Watchpoint-Aware Cleanup -> Stop/Next-Step + Step Over / Step Into
@@ -176,7 +184,7 @@ RiscVLiveDebugger/
                                                 |
 +-----------------------------------------------v-----------------------------------------------+
 |                                    OpenOCD Server Process                                     |
-|             (Pre-CFG Extra Cmds + Post-CFG JTAG Speed + Colorized Console Stream)             |
+|        (Pre-CFG Extra Cmds + Post-CFG adapter_khz Clock + Colorized Console Stream)           |
 +-----------------------------------------------+-----------------------------------------------+
                                                 |
                                  JTAG / SWD Hardware Interface
@@ -197,10 +205,10 @@ The **`SYMBOLS`** capsule (and `load_firmware_context` in MCP) supports three co
 
 | File Button | Role & What It Unlocks | Redundancy When `.elf` (with `-g`) Is Loaded |
 | :--- | :--- | :--- |
-| **`Load .elf`** *(Recommended)* | **All-in-One:** Extracts `.symtab` RAM variables & functions, DWARF `.debug_line` C source lines (plus local `.c`/`.h` snippets), DWARF `.debug_info` struct/union/array/pointer layouts, and `ELF32`/`ELF64` `PT_LOAD` layout metadata (`Base LMA`, `Entry PC`, flat `.bin` span) for target loading. | **Makes `.map` and `.lst` optional.** Status labels automatically display `(via .elf)` and `(lines via .elf)` in cyan. |
-| **`Load .map`** | **Classic Standalone Mode:** Parses GNU Linker `.map` files for global RAM variable addresses, 1D arrays (`arr[3]`), raw pointer dereferences (`*ptr`), and function entry points. | Redundant for symbol addresses once `.elf` is loaded (still supported standalone for stripped builds). |
+| **`Load .elf`** *(Recommended)* | **All-in-One:** Extracts `.symtab` RAM variables/functions + ELF data section metadata, DWARF `.debug_line` C source lines (plus local `.c`/`.h` snippets), DWARF `.debug_info` struct/union/array/pointer layouts & `volatile`/`const` qualifiers, and `ELF32`/`ELF64` `PT_LOAD` layout metadata (`Base LMA`, `Entry PC`, flat `.bin` span) for target loading. | **Makes `.map` and `.lst` optional.** Status labels automatically display `(via .elf)` and `(lines via .elf)` in cyan, and unlocks 4-color `volatile`/cache advisories in widget autocomplete. |
+| **`Load .map`** | **Classic Standalone Mode:** Parses GNU Linker `.map` files for global RAM variable addresses, 1D arrays (`arr[3]`), raw pointer dereferences (`*ptr`), and function entry points. | Redundant for symbol addresses once `.elf` is loaded (still supported standalone for stripped builds; symbols show in neutral gray as unverified for `volatile`). |
 | **`Load .lst`** | **Optional Disassembly Text:** Parses `objdump -S` listing files for interleaved human-readable assembly mnemonics and `file.c:line` addresses. | Optional once `.elf` is loaded; adds exact `objdump` mnemonic text alongside live RV32IMC instruction decoding. |
-| **`✕` (Clear)** | Clears all loaded symbol tables and snaps Target Mode back to safe `Attach (Running)`. | — |
+| **`✕` (Clear)** | Clears all loaded symbol tables, re-validates all open widget entries, and snaps Target Mode back to safe `Attach (Running)`. | — |
 
 - **Priority Merging & Build-Mismatch Guard:** When multiple files are loaded, symbols merge deterministically (**`.elf` > `.map` / `.lst`**). Both the GUI and MCP server cross-check file modification timestamps (`> 5 min` skew warning) and shared symbol addresses—warning or prompting immediately if two files belong to different firmware builds, and auto-reloading when `.elf` is recompiled on disk.
 
@@ -214,7 +222,7 @@ The **`SYMBOLS`** capsule (and `load_firmware_context` in MCP) supports three co
 | `*ptr`, `*(ptr + 2)` | GUI `Read Var` & MCP `read_target_values` / `capture_*` / `write_target_values` | `.map` or **`.elf`** (live two-stage RAM pointer dereference) |
 | `ptr->field`, `ptr[2].gain`, `sys.p_cfg->limit` | GUI `Read Var` & MCP `read_target_values` / `capture_*` / `write_target_values` | **`.elf`** compiled with `-g` (live pointer chain with `NULL` & `ALIGN` guards) |
 
-*Pressing `<Return>` after typing a DWARF-backed expression in `Read Var` (or leaving `var_type="auto"` in MCP tools) automatically selects its exact C primitive type (`uint8`..`int32`, plus `float` in MCP). Uninitialized (`0x00000000`) or misaligned pointers safely report `NULL` or `ALIGN`/`UNALIGNED` without faulting the Mi-V Debug Program Buffer.*
+*Selecting a DWARF-backed symbol from autocomplete or pressing `<Return>` automatically selects its exact C primitive `Type` (`uint8`..`int32`, `Fmt="Float"` for 32-bit floats, array `Count` in `Mem Plotter`, and byte width `1`/`2`/`4` in `Break on Var`). Uninitialized (`0x00000000`) or misaligned pointers safely report `NULL` or `ALIGN`/`UNALIGNED` without faulting the Mi-V Debug Program Buffer.*
 
 ---
 
@@ -223,13 +231,13 @@ The **`SYMBOLS`** capsule (and `load_firmware_context` in MCP) supports three co
 To enable live parameter modification, telemetry acquisition, target `.elf` loading, and hardware breakpoints without unexpected optimization or linker side effects, follow five core rules:
 
 ### 1. Always Declare Monitored & Tuned Variables as `volatile` (Compiler Barrier)
-If a variable is not marked `volatile`, GCC's optimization passes (`-O1`, `-O2`, `-O3`, `-Os`) cache the value inside CPU registers (`s0`–`s11`, `a0`–`a7`) across loop iterations and omit physical memory loads or stores. *(Tip: MCP's `query_symbols_and_types` automatically audits DWARF `DW_TAG_volatile_type` qualifiers and C declarations to catch missing `volatile` bugs!)*
+If a variable is not marked `volatile`, GCC's optimization passes (`-O1`, `-O2`, `-O3`, `-Os`) cache the value inside CPU registers (`s0`–`s11`, `a0`–`a7`) across loop iterations and omit physical memory loads or stores. *(Tip: Both the GUI's colorized autocomplete popup and MCP's `query_symbols_and_types` automatically audit DWARF `DW_TAG_volatile_type` qualifiers to highlight `volatile` variables in **Green** and non-`volatile` variables in **Amber**!)*
 
 ```c
-/* INCORRECT: Compiler may keep value in a CPU register forever */
+/* INCORRECT: Compiler may keep value in a CPU register forever (shown in Amber in GUI) */
 uint32_t motor_target_rpm = 1000;
 
-/* CORRECT: Forces CPU to emit actual lw/sw instructions on every access */
+/* CORRECT: Forces CPU to emit actual lw/sw instructions on every access (shown in Green in GUI) */
 volatile uint32_t motor_target_rpm = 1000;
 ```
 
@@ -293,7 +301,7 @@ Controls are organized into seven labeled capsules across three compact top bars
 
 1. **Bar 1 — `OPENOCD` (3 Compact Sub-Rows + 1 Collapsible `ELF64 BIN` Row):**
    - **Connection Row:** `openocd.exe` and `.cfg` selectors, **Start / Stop OpenOCD**, **Detach / Resume Session** (external JTAG handoff), **Reset CPU**, **Target Mode Dropdown** (`Attach (Running)` / `Load .elf & Run (Soft)` / `Load .elf & Run (Reset)` / `Load .elf & Break @ main`), and **Load**.
-   - **`OCD ARGS` Sub-Row:** Pre-start **Extra Cmds** entry (for Tcl/CLI overrides applied *before* `-f <.cfg>`, such as `set DEVICE MPFS` on PolarFire SoC) + **`✕`** clear button, pre-start **JTAG Clock (`kHz`)** selector (`Default (.cfg)` or custom integer kHz applied *after* `-f <.cfg>`), and the optional **`ELF64 (.bin)`** switch (`OFF` by default). Pre-start fields lock automatically while a managed OpenOCD instance is running.
+   - **`OCD ARGS` Sub-Row:** Pre-start **Extra Cmds** entry (for Tcl/CLI overrides applied *before* `-f <.cfg>`, such as `set DEVICE MPFS` on PolarFire SoC) + **`✕`** clear button, pre-start **JTAG Clock (`kHz`)** selector (`Default (.cfg)` or custom integer kHz applied *after* `-f <.cfg>` via `adapter_khz <khz>`), and the optional **`ELF64 (.bin)`** switch (`OFF` by default). Pre-start fields lock automatically while a managed OpenOCD instance is running.
    - **`TARGET HART` Sub-Row:** Global target hart/core selector (`Auto (OCD Current)`, discovered target names such as `mpfs.hart0_e51`, or hart indices `0..4` / `hart0..hart4`), **`⟳ Probe`** live target discovery button, color-coded **Live Hart Status Badge** (showing active hart, running/halted state, total hart count, and a per-hart state table on hover), and `.cfg` / `MPFS` **`SMP` hint** indicator.
    - **`ELF64 BIN` Sub-Row *(Collapsible — visible only when `ELF64 (.bin)` is `ON`)*:** **`Objcopy / Bin`** path entry (accepts either a toolchain `bin/` directory like `C:\Microchip\SoftConsole-v2022.2-RISC-V-747\riscv-unknown-elf-gcc\bin` or a direct `*objcopy.exe` path), **`Auto`** discovery button, **`Browse`** button, and a live **`✔ <objcopy.exe>` / `⚠ Objcopy Missing`** resolution badge.
 2. **Bar 2 — `SYMBOLS` | `LIVE SYNC` | `LAYOUT`:**
@@ -304,19 +312,38 @@ Controls are organized into seven labeled capsules across three compact top bars
 4. **Footer — Optional Diagnostic Logger (`Debug Log` | `Standard` / `Verbose TCL` | `Open Log`):** Right-aligned footer controls (`OFF` by default for zero polling overhead) to toggle timestamped session logging into `./logs/ocd_debug_*.log`, switch verbosity on the fly, and open the active `.log` file in your system editor.
 
 ### Free-Form 2D Tile Workspace & Layout Controls
-Every widget is a movable, resizable 2D tile snapped to a `20 px` grid:
+Every widget is a movable, resizable 2D tile snapped to a `20 px` grid (`widgets_base.py`):
 - **Move (`⠿`) & Resize (`◢`):** Drag the top-left `⠿` handle to position tiles side-by-side; drag the bottom-right `◢` grip to resize. Automatic viewport scrollbars appear whenever a tile is resized smaller than its natural content.
 - **Portrait / Landscape Auto-Reflow (`ReadMonitor`):** Resizing a `Read Var` tile taller than wide automatically reflows controls vertically and rotates its time-series plot into a vertical strip chart (`Auto-X`, `X-Min`, `X-Max`).
 - **Arrange (`Arrange`):** Packs scattered or overlapping tiles neatly into open 2D grid gaps while preserving visual row/column order and custom tile sizes.
-- **Save / Load (`layout.json`):** Persists all widgets, data types, independent display formats, dynamic bitfields, and `(x, y, w, h)` geometry. *(Global `Read All Auto` and `ELF64 (.bin)` always start safely as `OFF`.)*
+- **Save / Load (`layout.json`):** Persists all widgets, data types, independent display formats, dynamic bitfields, and `(x, y, w, h)` geometry. *(If a `layout.json` is loaded before `.elf`/`.map`, saved symbol names stay intact in a red-locked state and unlock automatically the moment symbol files are loaded. Global `Read All Auto` and `ELF64 (.bin)` always start safely as `OFF`.)*
 - **Clear Workspace (`Delete All`):** Prompts for confirmation, cancels all active polling/debounce timers and Matplotlib figures, destroys all tiles, and automatically runs `clear_all_ocd_triggers()` (`rbp all` plus per-address `rwp <addr>` watchpoint removal) on OpenOCD if any hardware triggers were armed so the target never halts on an orphaned trigger (with an option to resume the CPU if currently halted).
+
+---
+
+### Live Symbol Autocomplete, Red-Border Lock & 4-Color Safety Advisor (`gui_autocomplete.py` & `symbol_safety.py`)
+
+Every target/variable entry across all 10 widgets attaches a **`SymbolAutocomplete`** controller:
+
+- **Floating Scrollable Dropdown & DWARF Member Completion:** Click an empty/locked entry, type any prefix/substring, or press **`↓`** to open a dark-mode `Toplevel` suggestion list that floats above compact resized tiles without clipping. Navigate with **`↑`/`↓`**, commit with **`Tab`/`Enter`** or mouse click, and dismiss with **`Esc`**. When an `.elf` with `-g` is loaded, selecting or typing `struct_var.` or `ptr->` automatically expands into that struct/union's member fields with byte offsets (`+0x14`), and array picks insert `[0]` with `0` pre-selected for quick index editing.
+- **Raw `0x...` Hex Pass-Through & Red-Border Control Lock:**
+  - **Raw `0x...` Hex Allowed:** Direct memory addresses (e.g., `0x60000010`) are always accepted so you can hack on memory-mapped FPGA fabric or peripheral registers absent from `.symtab`.
+  - **Strict Invalid-Input Lock (`#FF5252` Red):** Unknown names, typos, unprefixed decimal numbers, `.text` function names typed into RAM variable slots, or bare struct/array names in scalar widgets **turn both the entry border and outer widget tile border bright red (`#FF5252`)** and lock that widget's JTAG controls (`Read Now`, `Auto`, slider drag, enum buttons, `Upload`, `Write Now`, `Arm Breakpoint`) until resolved. *(On `RoiCropWidget`, unchecking an unused row's `On` checkbox cleanly bypasses that row without locking the tile.)*
+- **Non-Blocking 4-Color `volatile` & Cache-Safety Legend:** Every dropdown includes an embedded **4-color Legend Footer** and hover tooltip giving quick, non-blocking "good-to-know" guidance tailored to the widget's role (scalar reader/writer vs. block DMA/buffer tool):
+
+| Color | Legend Tier | Good-to-Know Meaning |
+| :--- | :--- | :--- |
+| **Green (`#69F0AE`)** | **Guideline-Safe** | Declared `volatile` in C (safe for CPU JTAG tuning/monitoring), or placed in uncached/MMIO/FPGA fabric memory (`.uncached`, `nocache`, `.dma`, `0x4000_0000..0x7FFF_FFFF`, `0xA000_0000+`) for block dump/loader tools. |
+| **Amber (`#FFD740`)** | **Check `volatile` / Cache** | Non-`volatile` variable in DWARF (GCC `-O1`/`-O2` may cache in a register), `const`/`.rodata` target in a write widget, or standard cached RAM/DDR (`0x8000_0000+`, `.data`/`.bss`) in a block buffer tool where DMA/FPGA sharing would require uncached RAM. |
+| **Cyan (`#4DD0E1`)** | **Raw `0x` Hex** | Manual `0x...` hex address override (unverified against C symbol table). |
+| **Gray (`#CFD8DC`)** | **`.map` (No DWARF) / Code** | Address resolved from a `.map` file or stripped `.elf` without DWARF `-g` qualifier info, or hardware execution breakpoint target (`Func` / `Line`). |
 
 ---
 
 ### Global Batch Polling & Refresh-Time Safety Guard (`LIVE SYNC`)
 
 #### 1. One-Shot Batch Snapshot (`Read All`)
-Collects every active **`Read Var`**, **`Alive Light`**, and **`Mem Plotter`** widget on the workspace, deduplicates identical `(address, command, count)` reads, evaluates dynamic pointer chains, and updates all monitors in one coordinated JTAG transaction. *(Also runs automatically in halted-only mode whenever a breakpoint hits or steps.)*
+Collects every active, valid **`Read Var`**, **`Alive Light`**, and **`Mem Plotter`** widget on the workspace, deduplicates identical `(address, command, count)` reads, evaluates dynamic pointer chains, and updates all monitors in one coordinated JTAG transaction. *(Also runs automatically in halted-only mode whenever a breakpoint hits or steps.)*
 
 #### 2. Periodic Global Polling (`Read All + Auto`) & 4-Layer Refresh Guard
 Toggling **`Auto`** next to **`Read All`** polls all workspace monitors inside a single unified timer loop:
@@ -328,49 +355,50 @@ Toggling **`Auto`** next to **`Read All`** polls all workspace monitors inside a
   4. **3-Strike Failure Circuit Breaker:** Automatically pauses `Auto` polling after 3 consecutive JTAG communication errors.
 
 #### 3. Write Widget Pull (`Sync Target`) & Lockstep Tracing (`Align Plots`)
-- **`Sync Target`:** Reads live target RAM once and silently updates `VarSlider`, `EnumSelectorWidget`, and `RoiCropWidget` controls to match current firmware state without echoing writes back to RAM.
+- **`Sync Target`:** Reads live target RAM once and silently updates valid `VarSlider`, `EnumSelectorWidget`, and `RoiCropWidget` controls to match current firmware state without echoing writes back to RAM.
 - **`Align Plots`:** Locks multiple `Auto`-polling `Read Var` plots onto the longest-running master trace's X axis (`NaN` pre-padded) and samples them together in one halt cycle.
 
 ---
 
-### Live Telemetry & Control Widgets (`widgets_telemetry.py` & `widgets_roi.py`)
+### Live Telemetry & Control Widgets (`widgets_read_monitor.py`, `widgets_telemetry.py`, `widgets_writers.py` & `widgets_roi.py`)
 
 #### Independent Hardware `Type` vs. Display `Fmt`
 Across all three monitor widgets (**`+ Read Var`**, **`+ Mem Plotter`**, and **`+ Alive Light`**), **memory access type (`Type`)** and **visual display base (`Fmt`)** are completely independent:
 - **`Type` (`uint8`, `uint16`, `uint32`, `int8`, `int16`, `int32`):** Controls JTAG access width (`mdb` / `mdh` / `mdw`), array stride, two's-complement sign extension, and progress-bar bounds.
 - **`Fmt` (`Dec`, `Hex`, `Bin`, `Oct`, `Float`):** Re-renders cached raw words and plot axes **instantly with zero JTAG traffic**—including zero-padded hex (`0x00FF`), nibble-grouped binary (`0b1010_0101`), octal (`0o377`), and IEEE-754 16/32-bit float decoding.
 
-#### 1. Variable Read Monitor (`+ Read Var`)
+#### 1. Variable Read Monitor (`+ Read Var` / `widgets_read_monitor.py`)
+- **Static, Struct, Array & Dynamic Pointer Expressions:** Supports loaded RAM symbols, static DWARF struct/array expressions, runtime pointer chains (`*ptr`, `ptr->field`), and raw `0x` hex addresses.
 - **Independent `Type` & `Fmt`:** Auto-scales readout font sizes so full 16/32-bit grouped binary and octal strings stay legible without clipping, and formats plot Y-axis (or portrait X-axis) ticks to match `Fmt`.
 - **Fixed-Point Scaling (`Frac`):** Converts raw integers ($Q$-format) in `Dec` mode into engineering units:
   $$\text{Displayed Value} = \frac{\text{Raw Integer}}{2^{\text{Frac Bits}}}$$
 - **Dynamic Bitfield Inspector (`Bitfields`, `1 .. Data Width`):** Configurable **`Num Bitfields`** (`-` / `+` buttons or direct entry) scaling dynamically up to **`8`** (`uint8`/`int8`), **`16`** (`uint16`/`int16`), or **`32`** (`uint32`/`int32`) rows. Includes automatic `Type`-change clamping with non-destructive field backup, a one-click **`Fill 0..N-1`** sequential bit populator, and an independent **`BF Fmt`** selector (`Dec+Hex`, `Dec`, `Hex`, `Bin`).
 - **Live Time-Series Plot (`Plot`):** Configurable buffer depth, `Auto-Y` (or portrait `Auto-X`) scaling, and manual axis bounds.
 
-#### 2. Memory Block Plotter (`+ Mem Plotter`)
-- Dumps contiguous arrays (`uint8`..`int32`) with automatic `128`-word micro-halt slicing when the CPU is running, rendering **Bar (Histogram)** or **Line (Waveform)** plots.
+#### 2. Memory Block Plotter (`+ Mem Plotter` / `widgets_telemetry.py`)
+- Dumps contiguous arrays (`uint8`..`int32`) with automatic `128`-word micro-halt slicing when the CPU is running, rendering **Bar (Histogram)** or **Line (Waveform)** plots. Accepts bare array/buffer symbol names (auto-filling `Type` and array `Count` from DWARF) or raw `0x` hex base addresses.
 - Supports independent **`Fmt`** (`Dec`, `Hex`, `Bin`, `Oct`, `Float` buffer decoding) on Y-axis ticks plus a live mouse-hover inspector (`[index | +0xOffset] = formatted_value`).
 
-#### 3. Alive Light Indicator (`+ Alive Light`)
-- Displays **Green (`TRUE (<formatted_val>)`)** when non-zero, **Gray (`FALSE (<formatted_val>)`)** when zero, and **Red** on JTAG/address errors, with independent **`Type`** and **`Fmt`** selectors.
+#### 3. Alive Light Indicator (`+ Alive Light` / `widgets_telemetry.py`)
+- Displays **Green (`TRUE (<formatted_val>)`)** when non-zero, **Gray (`FALSE (<formatted_val>)`)** when zero, and **Red** on JTAG/locked errors, with independent **`Type`** and **`Fmt`** selectors.
 
-#### 4. Variable Write Slider (`+ Slider`)
-- Continuous parameter tuning (`uint8`..`int32`) debounced by `200 ms` while dragging.
+#### 4. Variable Write Slider (`+ Slider` / `widgets_writers.py`)
+- Continuous parameter tuning (`uint8`..`int32`) debounced by `200 ms` while dragging, with live autocomplete and red-border slider locking on invalid targets.
 
-#### 5. Discrete Choice / Enum Switcher (`+ Enum`)
+#### 5. Discrete Choice / Enum Switcher (`+ Enum` / `widgets_writers.py`)
 - Single-click state switcher supporting `uint8`..`int32` and IEEE-754 `float` via `Label1:Val1, Label2:Val2` pairs (e.g., `IDLE:0, CLOSED_LOOP:1, FAULT_TEST:2`).
 
 #### 6. 2D Rectangular Region Selector (`+ ROI` / `widgets_roi.py`)
-- Interactive 2D virtual frame (`Frame W` × `Frame H`) with mouse pan/corner/edge resize, manual vertex entries (`UL_X`, `UL_Y`, `LR_X`, `LR_Y`), linear expression evaluation (`UL_X..LR_Y`, `FW`, `FH`) mapped to up to 4 RAM outputs in one batch write, and $4 \times 4$ inverse **`Sync Target`** reconstruction.
+- Interactive 2D virtual frame (`Frame W` × `Frame H`) with mouse pan/corner/edge resize, manual vertex entries (`UL_X`, `UL_Y`, `LR_X`, `LR_Y`), linear expression evaluation (`UL_X..LR_Y`, `FW`, `FH`) mapped to up to 4 RAM outputs (each with checkbox-gated autocomplete validation) in one batch write, and $4 \times 4$ inverse **`Sync Target`** reconstruction.
 
-#### 7. Memory File Loader (`+ Mem Loader`)
-- Batch-uploads raw `.hex`, `.dat`, or `.txt` word sequences into target RAM in 30-word chunks for LUTs, filter coefficients, or test vectors.
+#### 7. Memory File Loader (`+ Mem Loader` / `widgets_writers.py`)
+- Batch-uploads raw `.hex`, `.dat`, or `.txt` word sequences into target RAM or FPGA BRAM in 30-word chunks for LUTs, filter coefficients, or test vectors.
 
 ---
 
 ### Hardware Breakpoint, Stepping & Execution Inspector Widgets (`widgets_breakpoints.py`)
 
-All three breakpoint widgets (`+ Func`, `+ Line`, `+ Var`) use native RISC-V Debug Triggers (`hw`) and share a unified **Execution Inspector & Split-Pane Snapshot** UI:
+All three breakpoint widgets (`+ Func`, `+ Line`, `+ Var`) use native RISC-V Debug Triggers (`hw`), include live target autocomplete with `-> 0xXXXXXXXX` address preview and red-border `Arm Breakpoint` locking on invalid targets (plus automatic input locking while armed), and share a unified **Execution Inspector & Split-Pane Snapshot** UI:
 
 - **3-Row Visual Execution & Next-Step Inspector (`exec_card`):**
   - **State Badge & Step Confirmation Header:** Displays live status pills (`● ARMED — WAITING`, `● STOPPED AT BREAKPOINT [<active_hart>]`, `⏳ STEP OVER...`, `✔ STEP #N CONFIRMED`, `✔ ENTERED <func>`, `✔ RETURNED`, `↻ SAME C LINE`) with exact transition telemetry: `old_PC (old_line) ➔ new_PC (new_line) [+bytes, insts, calls skipped, vars changed]`.
@@ -385,9 +413,9 @@ All three breakpoint widgets (`+ Func`, `+ Line`, `+ Var`) use native RISC-V Deb
 
 | Widget | Trigger Command | Target Source |
 | :--- | :--- | :--- |
-| **`+ Func`** | `bp <addr> 2 hw` | Scroll & click any function from `.elf` or `.map` (or enter a hex address). |
-| **`+ Line`** | `bp <addr> 2 hw` | Scroll & click any `file.c:line` from `.elf` DWARF `.debug_line` or `.lst` (or enter a hex address). |
-| **`+ Var`** | `wp <addr> <len> <r\|w\|a>` | Scroll & click any variable (or enter `struct.field` / `arr[i]`) to halt on **Write (`w`)**, **Read (`r`)**, or **Access (`a`)**. |
+| **`+ Func`** | `bp <addr> 2 hw` | Autocomplete or scroll & click any function from `.elf` or `.map` (or enter a `0x` hex address). |
+| **`+ Line`** | `bp <addr> 2 hw` | Autocomplete or scroll & click any `file.c:line` from `.elf` DWARF `.debug_line` or `.lst` (or enter a `0x` hex address). |
+| **`+ Var`** | `wp <addr> <len> <r\|w\|a>` | Autocomplete or scroll & click any variable (or enter `struct.field` / `arr[i]` / `0x` hex) to halt on **Write (`w`)**, **Read (`r`)**, or **Access (`a`)**. |
 
 ---
 
@@ -396,11 +424,11 @@ All three breakpoint widgets (`+ Func`, `+ Line`, `+ Var`) use native RISC-V Deb
 ### Colorized Live Console, Pre-Start CLI Overrides & JTAG Clock Control
 - **Start OpenOCD:** Spawns OpenOCD in a colorized live console (`[Launch]` command preview in DarkGray, `Error` in Red, `Warn` in Yellow, `Info` in Cyan) and waits until target JTAG examination completes on `port 6666`:
   ```bash
-  openocd -s <search_dirs> [extra_pre_cfg_args] -f <main_cfg> [-c "adapter speed <khz>"]
+  openocd -s <search_dirs> [extra_pre_cfg_args] -f <main_cfg> [-c "adapter_khz <khz>"]
   ```
 - **Pre-Start `Extra Cmds` (`OCD ARGS` Sub-Row):** Injects Tcl variable overrides or extra OpenOCD CLI flags **before** `-f <main_cfg>` so board scripts see them during initialization:
   - **PolarFire SoC (`MPFS`) with `board/microsemi-riscv.cfg`:** Enter `set DEVICE MPFS` (automatically wrapped as `-c "set DEVICE MPFS"`) or paste SoftConsole-style CLI flags (`--command "set DEVICE MPFS"`). Multiple Tcl statements can be separated with semicolons (e.g., `set DEVICE MPFS; set ACTEL_FLASHPRO_PORT FP6`). If `--file` repeats the `.cfg` already selected in `CFG:`, it is deduplicated automatically.
-- **Pre-Start `JTAG Clock` Override (`kHz`):** Selecting or typing a speed in `kHz` (e.g., `1000` or `2000`) appends `-c "adapter speed <khz>"` **after** `-f <main_cfg>` so it overrides any hardcoded `adapter speed` inside the `.cfg` script before initial JTAG scan-chain interrogation. Leave at **`Default (.cfg)`** to keep the script's native speed. *(Both pre-start fields lock automatically while OpenOCD is running and are preserved across `Detach` / `Resume Session` restarts.)*
+- **Pre-Start `JTAG Clock` Override (`kHz`):** Selecting or typing a speed in `kHz` (e.g., `1000` or `2000`) appends `-c "adapter_khz <khz>"` **after** `-f <main_cfg>`—supporting both Microchip SoftConsole OpenOCD (`0.10.0+dev`, which rejects `adapter speed`) and modern upstream OpenOCD—so it overrides any hardcoded clock inside the `.cfg` script before initial JTAG scan-chain interrogation. Leave at **`Default (.cfg)`** to keep the script's native speed. *(Both pre-start fields lock automatically while OpenOCD is running and are preserved across `Detach` / `Resume Session` restarts.)*
 - **Reset CPU & Watchpoint-Aware Trigger Cleanup:** Because OpenOCD's `rwp` command requires an explicit watchpoint address rather than `all`, `clear_all_ocd_triggers()` issues `rbp all`, queries active watchpoints via `wp`, and removes each watchpoint address individually (`rwp <addr>`) before `Reset CPU` dispatches `reset run` (or before `Load`, `Delete All`, or `Detach Session` modifies target state).
 
 ### Optional Diagnostic File Logger (`ocd_logger.py`) & Checked TCL Execution
@@ -438,7 +466,7 @@ The headless MCP stack (`mcp_server.py`, `mcp_core.py`, `mcp_context.py`, `mcp_s
   - **`mcp_context.py` (`DebuggerContextBase`):** Symbol/source correlation, OpenOCD pre-start CLI/JTAG speed validation (`openocd_launch_config`), live `ocd_backend.py` **Global Hart Indicator** & graceful fallback synchronization, and Group A tools (`#1`–`#4`).
   - **`mcp_core.py` (`HeadlessDebuggerCore`):** Thread-safe live JTAG status & micro-halt sliced reads, server-side `capture_id` waveform store, and atomic supervisor writes with in-halt readback verification & rollback (`#5`–`#11`).
   - **`mcp_server.py`:** CLI & JSON configuration loader (`mcp_server_config.json`), 11-tool schema registry, and dual `stdio` transport (automatically uses the official Python `mcp` / `fastmcp` SDK if installed, or falls back transparently to a built-in zero-dependency Python `stdlib` JSON-RPC 2.0 `stdio` server).
-- **Shared Global Hart Indicator, Extra OCD Args & JTAG Clock Sync:** Uses the exact same `ocd_backend.py` hart discovery, alias/index matching (`auto`, `mpfs.hart0_e51`, `hart1`, `0`), and graceful fallback engine as the GUI. Every live tool returns a `hart_indicator` block (`requested_hart`, `active_hart`, `mode`, `state`, `known_targets`, `target_states`, `smp_hint`, `mpfs_override`, `fallback`) and accepts an optional per-call `target_hart` override without disturbing the persistent global hart. `get_riscv_config` also compares `.cfg` JTAG speed, pre-start `jtag_speed_khz` overrides, and live `adapter speed` on OpenOCD.
+- **Shared Global Hart Indicator, Extra OCD Args & JTAG Clock Sync:** Uses the exact same `ocd_backend.py` hart discovery, alias/index matching (`auto`, `mpfs.hart0_e51`, `hart1`, `0`), and graceful fallback engine as the GUI. Every live tool returns a `hart_indicator` block (`requested_hart`, `active_hart`, `mode`, `state`, `known_targets`, `target_states`, `smp_hint`, `mpfs_override`, `fallback`) and accepts an optional per-call `target_hart` override without disturbing the persistent global hart. `get_riscv_config` also compares `.cfg` JTAG speed, pre-start `jtag_speed_khz` overrides, and live adapter clock speed on OpenOCD.
 - **Human Keeps Control of Breakpoints & Stepping:** Setting hardware triggers, stepping instructions, and resuming execution remain strictly under human control. When you pause the target at a GUI breakpoint and ask the AI for help, `get_target_status` and `read_target_values` inspect `PC`, `RA`, `SP`, C source windows, and RAM variables **in place without ever resuming the halted core**, returning structured `advisory_only` break correlation objects.
 - **Non-SBA Micro-Halt Slicing & Server-Side Waveform Store (`capture_id`):** Running non-SBA targets use micro-halt slicing (`<= 16` scalar reads or `<= 128` block words per `<= 45 ms` halt with a `3 ms` breather) and `<= 65%` JTAG duty-cycle auto-throttling. Raw waveform arrays (up to `16,384` samples) remain server-side under a `capture_id` (with optional `.csv` export), returning summary stats + a 32-point extrema-preserving preview while `analyze_waveform` runs deterministic step-response and radix-2 FFT math.
 - **Fail-Closed Startup Write Gate (AI Cannot Self-Unlock):** Target RAM writes default to **disabled** (`writes_enabled=False`) and can only be unlocked at server launch via `--allow-writes`, an external `--policy` JSON, or an inline `write_policy` block inside `mcp_server_config.json` (and can always be forced off via `--read-only`). Even when writes are disabled, `write_target_values(..., dry_run=True)` works at any time to validate expressions and preview exact OpenOCD `mwb`/`mwh`/`mww` commands.
@@ -532,7 +560,7 @@ Place `mcp_server_config.json` next to `mcp_server.py` (for zero-argument auto-d
 | `--target-hart <spec>` | `target_hart` | `RISCV_MCP_TARGET_HART` | Global target hart/core (`"auto"`, target name like `"mpfs.hart0_e51"`, or index `"0"` / `"hart1"`). |
 | `--ocd-exe` / `--ocd-cfg` | `ocd_exe` / `ocd_cfg` | `RISCV_MCP_OCD_EXE` / `_CFG` | Optional OpenOCD binary and target `.cfg` script paths. |
 | `--extra-ocd-cmds <str>` | `extra_ocd_cmds` | `RISCV_MCP_EXTRA_OCD_CMDS` | Pre-CFG OpenOCD Tcl/CLI args (e.g., `"set DEVICE MPFS"`). |
-| `--jtag-speed-khz <val>` | `jtag_speed_khz` | `RISCV_MCP_JTAG_SPEED_KHZ` | Pre-start JTAG clock override in kHz (`1..100000`) or `"Default (.cfg)"`. |
+| `--jtag-speed-khz <val>` | `jtag_speed_khz` | `RISCV_MCP_JTAG_SPEED_KHZ` | Pre-start JTAG clock override in kHz (`1..100000` via `adapter_khz`) or `"Default (.cfg)"`. |
 | `--elf` / `--map` / `--lst` | `elf` / `map` / `lst` | `RISCV_MCP_ELF` / `_MAP` / `_LST` | Optional initial firmware symbol/debug files. |
 | `--source-root <dir>` | `source_roots` | `RISCV_MCP_SOURCE_ROOTS` | C/H source root directories (repeatable on CLI; list in JSON). |
 | `--allow-writes` | `allow_writes` | `RISCV_MCP_ALLOW_WRITES` | Unlocks supervisor RAM writes at startup (subject to any allowlist/clamps). |
@@ -626,7 +654,7 @@ python RiscVDebugger.py
 2. *(Optional — PolarFire SoC / Long Cables)* Enter pre-CFG overrides in **`Extra Cmds`** (e.g., `set DEVICE MPFS` for `board/microsemi-riscv.cfg`), optionally lower **`JTAG Clock`** (e.g., `2000` kHz), and select your **`TARGET HART`** (e.g., `mpfs.hart0_e51` on PolarFire SoC, or `Auto (OCD Current)` on single-core targets).
 3. Click **Start OpenOCD** (or click **`⟳ Probe`** if attaching to an already-running external OpenOCD server).
 4. Click **Load .elf** (recommended all-in-one; works identically for `ELF32` and `ELF64`) *or* **Load .map** (+ optional **Load .lst**).
-5. Spawn monitors, writers, or breakpoints; click **Sync Target** if restoring a saved `layout.json` against a running board; use **Read All** (or **Read All + Auto** at `1000 ms`) for coordinated telemetry.
+5. Spawn monitors, writers, or breakpoints; click inside any widget's symbol box (or press **`↓`**) to pick from color-coded loaded symbols (or enter a raw `0x...` hex address); click **Sync Target** if restoring a saved `layout.json` against a running board; use **Read All** (or **Read All + Auto** at `1000 ms`) for coordinated telemetry.
 
 ### Workflow B: Loading & Starting a Compiled `.elf` (`ELF32` or `ELF64`) on Target RAM (GDB-Free)
 1. Click **Load .elf** in the **`SYMBOLS`** capsule and select your compiled firmware `.elf`. The GUI log reports whether the image is **`[ELF32 / 32-bit]`** or **`[ELF64 / 64-bit]`** (along with `[ELF64 Info]` `Entry PC`, `Base LMA`, and flat `.bin` span for 64-bit builds).
@@ -655,7 +683,7 @@ python RiscVDebugger.py
    - *`RAM verify mismatch at entry 0x08000000`:* Target RAM is unclocked, write-protected, or (on PolarFire SoC LIM) allocated to locked L2 cache ways instead of LIM ways.
    - *Stale `.bss` globals after reload:* Ensure `_start` executes from `Entry PC` to zero `.bss`, as flat `.bin` images do not include `NOBITS` zero-fill segments.
 6. **Concurrent GUI + MCP Socket Contention:** Because OpenOCD's TCL server (`port 6666`) executes commands sequentially, avoid leaving high-rate GUI `Auto` polling active at the exact same moment the MCP server is executing a `capture_time_series` sweep. When the target is halted at a GUI breakpoint, GUI auto-polling disables automatically and MCP tools safely inspect the halted state without resuming the CPU.
-7. **Non-SBA Download Speed & Pre-Initialized RAM:** Downloading an `.elf` or flat `.bin` via the Debug Program Buffer transfers at roughly `15–60 KB/s` depending on JTAG `adapter speed`. Small `32–64 KB` LIM/LSRAM builds load in `1–3 s`; multi-hundred-kilobyte DDR builds take longer (socket timeouts scale automatically up to `180 s`), and target DDR must already be clocked/initialized prior to `load_image`.
+7. **Non-SBA Download Speed & Pre-Initialized RAM:** Downloading an `.elf` or flat `.bin` via the Debug Program Buffer transfers at roughly `15–60 KB/s` depending on JTAG clock (`adapter_khz`). Small `32–64 KB` LIM/LSRAM builds load in `1–3 s`; multi-hundred-kilobyte DDR builds take longer (socket timeouts scale automatically up to `180 s`), and target DDR must already be clocked/initialized prior to `load_image`.
 8. **RISC-V Hardware Trigger Slot Limit:** `MIV_RV32` cores typically synthesize `2` to `4` hardware trigger registers (`tdata1`/`tdata2`). Note that **`Step Over`** temporarily borrows `1` free hardware trigger slot when skipping over a function call (`jal`/`jalr`)—if all hardware slots are already armed, disarm one trigger or use **`Step Into`**.
 9. **Zombie OpenOCD Processes:** Closing the GUI window terminates OpenOCD and flushes any active diagnostic `.log` automatically. If Python is force-killed externally, free `port 6666` via `taskkill /F /IM openocd.exe` (Windows) or `pkill openocd` (Linux).
 
