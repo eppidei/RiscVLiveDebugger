@@ -6,9 +6,12 @@ import threading
 import tkinter as tk
 import customtkinter as ctk
 
+from gui_autocomplete import SymbolAutocomplete
 from ocd_backend import OpenOCDSession
-from widgets_telemetry import BaseWidget, decode_ocd_word
+from ocd_logger import debug_logger
+from widgets_base import BaseWidget, decode_ocd_word
 
+debug_logger.register_module("widgets_roi", __file__)
 
 _ALLOWED_BINOPS = {
     ast.Add: operator.add,
@@ -45,7 +48,11 @@ def eval_roi_formula(expr_str: str, sym_vars: dict, relax_floor_div: bool = Fals
                 return norm_vars[key]
             raise ValueError(f"Unknown token '{node.id}'")
         if isinstance(node, ast.BinOp) and type(node.op) in _ALLOWED_BINOPS:
-            op_fn = operator.truediv if (relax_floor_div and isinstance(node.op, ast.FloorDiv)) else _ALLOWED_BINOPS[type(node.op)]
+            op_fn = (
+                operator.truediv
+                if (relax_floor_div and isinstance(node.op, ast.FloorDiv))
+                else _ALLOWED_BINOPS[type(node.op)]
+            )
             return op_fn(_eval(node.left), _eval(node.right))
         if isinstance(node, ast.UnaryOp) and type(node.op) in _ALLOWED_UNARYOPS:
             return _ALLOWED_UNARYOPS[type(node.op)](_eval(node.operand))
@@ -60,13 +67,14 @@ class RoiCropWidget(BaseWidget):
     HANDLE_RADIUS = 7
 
     def __init__(self, parent, app):
+        self._base_border_color = "#00ACC1"
         super().__init__(
             parent,
             width=860,
             height=390,
             corner_radius=10,
             border_width=2,
-            border_color="#00ACC1",
+            border_color=self._base_border_color,
         )
         self.app = app
         self.pack(fill="x", pady=10, padx=10)
@@ -101,7 +109,7 @@ class RoiCropWidget(BaseWidget):
 
         self._build_roi_ui()
         self._sync_coord_entries()
-        self._evaluate_all_rows()
+        self._sync_roi_validation_ui()
 
     def _get_min_content_size(self):
         """Triggers BaseWidget auto-scrollbars when tile is resized smaller than 810x340."""
@@ -112,7 +120,9 @@ class RoiCropWidget(BaseWidget):
         header = ctk.CTkFrame(self, fg_color="transparent")
         header.pack(fill="x", padx=10, pady=(4, 4))
 
-        ctk.CTkLabel(header, text="ROI Cropper | Frame W:", font=("Consolas", 12, "bold")).pack(side="left", padx=(4, 4))
+        ctk.CTkLabel(header, text="ROI Cropper | Frame W:", font=("Consolas", 12, "bold")).pack(
+            side="left", padx=(4, 4)
+        )
         w_ent = ctk.CTkEntry(header, textvariable=self.frame_w_var, width=62)
         w_ent.pack(side="left", padx=2)
         w_ent.bind("<Return>", lambda e: self.apply_frame_size())
@@ -122,7 +132,9 @@ class RoiCropWidget(BaseWidget):
         h_ent.pack(side="left", padx=2)
         h_ent.bind("<Return>", lambda e: self.apply_frame_size())
 
-        ctk.CTkButton(header, text="Apply Frame", width=88, command=self.apply_frame_size).pack(side="left", padx=(8, 6))
+        ctk.CTkButton(header, text="Apply Frame", width=88, command=self.apply_frame_size).pack(
+            side="left", padx=(8, 6)
+        )
         ctk.CTkButton(
             header, text="Full Frame", width=80, fg_color="#37474F", hover_color="#263238", command=self.reset_full_roi
         ).pack(side="left", padx=4)
@@ -130,11 +142,19 @@ class RoiCropWidget(BaseWidget):
         ctk.CTkButton(
             header, text="X", width=30, fg_color="#C62828", hover_color="#b71c1c", command=self.destroy
         ).pack(side="right", padx=(8, 4))
-        ctk.CTkButton(
-            header, text="Write Now", width=82, fg_color="#00838F", hover_color="#006064",
+
+        self.write_now_btn = ctk.CTkButton(
+            header,
+            text="Write Now",
+            width=82,
+            fg_color="#00838F",
+            hover_color="#006064",
             command=lambda: self.trigger_write(immediate=True),
-        ).pack(side="right", padx=6)
-        ctk.CTkSwitch(header, text="Live Write", variable=self.live_write).pack(side="right", padx=8)
+        )
+        self.write_now_btn.pack(side="right", padx=6)
+
+        self.sw_live_write = ctk.CTkSwitch(header, text="Live Write", variable=self.live_write)
+        self.sw_live_write.pack(side="right", padx=8)
 
         # --- MAIN SPLIT BODY (LEFT: 2D CANVAS, RIGHT: 4 LINEAR COMBINATIONS) ---
         body = ctk.CTkFrame(self, fg_color="transparent")
@@ -175,7 +195,9 @@ class RoiCropWidget(BaseWidget):
             ent.pack(side="left", padx=(0, 4))
             ent.bind("<Return>", lambda e: self.apply_manual_coords())
 
-        ctk.CTkButton(coord_bar, text="Set", width=38, height=24, command=self.apply_manual_coords).pack(side="left", padx=2)
+        ctk.CTkButton(coord_bar, text="Set", width=38, height=24, command=self.apply_manual_coords).pack(
+            side="left", padx=2
+        )
 
         self.vertex_summary_lbl = ctk.CTkLabel(
             left_pane,
@@ -201,16 +223,22 @@ class RoiCropWidget(BaseWidget):
         hdr_row = ctk.CTkFrame(right_pane, fg_color="transparent")
         hdr_row.pack(fill="x", padx=8, pady=(0, 2))
         ctk.CTkLabel(hdr_row, text="On", width=26, font=("Consolas", 11, "bold")).grid(row=0, column=0, padx=2)
-        ctk.CTkLabel(hdr_row, text="Map Var / Hex Addr", width=120, anchor="w", font=("Consolas", 11, "bold")).grid(row=0, column=1, padx=4)
-        ctk.CTkLabel(hdr_row, text="Linear Combination Formula", width=155, anchor="w", font=("Consolas", 11, "bold")).grid(row=0, column=3, padx=4)
+        ctk.CTkLabel(hdr_row, text="Map Var / Hex Addr", width=120, anchor="w", font=("Consolas", 11, "bold")).grid(
+            row=0, column=1, padx=4
+        )
+        ctk.CTkLabel(
+            hdr_row, text="Linear Combination Formula", width=155, anchor="w", font=("Consolas", 11, "bold")
+        ).grid(row=0, column=3, padx=4)
         ctk.CTkLabel(hdr_row, text="Type", width=72, font=("Consolas", 11, "bold")).grid(row=0, column=4, padx=3)
-        ctk.CTkLabel(hdr_row, text="Value", width=68, anchor="e", font=("Consolas", 11, "bold")).grid(row=0, column=5, padx=4)
+        ctk.CTkLabel(hdr_row, text="Value", width=68, anchor="e", font=("Consolas", 11, "bold")).grid(
+            row=0, column=5, padx=4
+        )
 
         default_rows = [
-            (True, "crop_anchor_x", "UL_X", "uint32"),
-            (True, "crop_anchor_y", "UL_Y", "uint32"),
-            (True, "crop_win_len_x", "UR_X - UL_X + 1", "uint32"),
-            (True, "crop_win_len_y", "LL_Y - UL_Y + 1", "uint32"),
+            (True, "", "UL_X", "uint32"),
+            (True, "", "UL_Y", "uint32"),
+            (True, "", "UR_X - UL_X + 1", "uint32"),
+            (True, "", "LL_Y - UL_Y + 1", "uint32"),
         ]
 
         self.mapping_rows = []
@@ -223,12 +251,21 @@ class RoiCropWidget(BaseWidget):
             expr_var = ctk.StringVar(value=expr_def)
             type_var = ctk.StringVar(value=type_def)
 
-            chk = ctk.CTkCheckBox(rf, text="", variable=en_var, width=22, checkbox_width=18, checkbox_height=18)
+            chk = ctk.CTkCheckBox(
+                rf,
+                text="",
+                variable=en_var,
+                width=22,
+                checkbox_width=18,
+                checkbox_height=18,
+                command=self._on_row_enable_toggled,
+            )
             chk.grid(row=0, column=0, padx=(6, 2), pady=6)
 
             sym_ent = ctk.CTkEntry(rf, textvariable=sym_var, width=120, font=("Consolas", 11))
             sym_ent.grid(row=0, column=1, padx=3, pady=6)
-            sym_ent.bind("<Return>", lambda e: self.trigger_write(immediate=True))
+            orig_border = sym_ent.cget("border_color")
+            orig_bw = sym_ent.cget("border_width")
 
             ctk.CTkLabel(rf, text="=", font=("Consolas", 12, "bold")).grid(row=0, column=2, padx=1)
 
@@ -236,16 +273,6 @@ class RoiCropWidget(BaseWidget):
             expr_ent.grid(row=0, column=3, padx=3, pady=6)
             expr_ent.bind("<KeyRelease>", lambda e: self._evaluate_all_rows())
             expr_ent.bind("<Return>", lambda e: self._on_formula_enter())
-
-            t_combo = ctk.CTkComboBox(
-                rf,
-                variable=type_var,
-                values=["uint8", "uint16", "uint32", "int8", "int16", "int32", "float"],
-                width=74,
-                font=("Consolas", 11),
-                command=lambda _: self._evaluate_all_rows(),
-            )
-            t_combo.grid(row=0, column=4, padx=3, pady=6)
 
             val_lbl = ctk.CTkLabel(
                 rf,
@@ -257,23 +284,137 @@ class RoiCropWidget(BaseWidget):
             )
             val_lbl.grid(row=0, column=5, padx=(4, 8), pady=6)
 
-            self.mapping_rows.append(
-                {
-                    "enabled": en_var,
-                    "var_name": sym_var,
-                    "formula": expr_var,
-                    "var_type": type_var,
-                    "val_lbl": val_lbl,
-                }
+            row_dict = {
+                "idx": idx,
+                "enabled": en_var,
+                "var_name": sym_var,
+                "formula": expr_var,
+                "var_type": type_var,
+                "val_lbl": val_lbl,
+                "sym_ent": sym_ent,
+                "orig_border": orig_border,
+                "orig_bw": orig_bw,
+                "sym_ctrl": None,
+            }
+
+            t_combo = ctk.CTkComboBox(
+                rf,
+                variable=type_var,
+                values=["uint8", "uint16", "uint32", "int8", "int16", "int32", "float"],
+                width=74,
+                font=("Consolas", 11),
+                command=lambda _c, r=row_dict: self._on_row_type_changed(r),
             )
+            t_combo.grid(row=0, column=4, padx=3, pady=6)
+            row_dict["type_combo"] = t_combo
+
+            self.mapping_rows.append(row_dict)
+
+        # Register autocomplete & per-row validator after all 4 rows exist
+        for row_dict in self.mapping_rows:
+            ctrl = self.register_symbol_controller(
+                SymbolAutocomplete(
+                    entry=row_dict["sym_ent"],
+                    textvariable=row_dict["var_name"],
+                    app=self.app,
+                    owner_widget=self,
+                    mode="var_static",
+                    allow_raw_hex=True,
+                    allow_aggregate_base=False,
+                    elem_bytes_getter=lambda r=row_dict: self._row_elem_bytes(r),
+                    on_validation_changed=lambda _ok, _rsn, _info: self._sync_roi_validation_ui(),
+                    on_commit=lambda expr, plan, trig, r=row_dict: self._on_row_symbol_committed(r, expr, plan, trig),
+                )
+            )
+            row_dict["sym_ctrl"] = ctrl
 
         hint_lbl = ctk.CTkLabel(
             right_pane,
-            text="Tip: Drag inside ROI to pan, drag corners/edges to resize, or drag outside for new ROI.",
+            text="Tip: Uncheck unused 'On' rows. Drag ROI to pan/resize; press ↓ in Var boxes for loaded symbols.",
             font=("Consolas", 10),
             text_color="#888888",
         )
         hint_lbl.pack(fill="x", padx=10, pady=(4, 6))
+
+    # --- ROW VALIDATION, CHECKBOX GATING & BORDER LOCKING ---
+    @staticmethod
+    def _row_elem_bytes(row: dict) -> int:
+        vt = row["var_type"].get()
+        if vt == "float":
+            return 4
+        return 1 if "8" in vt else (2 if "16" in vt else 4)
+
+    def is_roi_valid(self) -> bool:
+        """True when >= 1 row is enabled and every enabled row resolves to a valid symbol or 0x hex."""
+        enabled_rows = [r for r in self.mapping_rows if r["enabled"].get()]
+        if not enabled_rows:
+            return False
+        return all(bool(r["sym_ctrl"] and r["sym_ctrl"].is_valid) for r in enabled_rows)
+
+    def _on_row_enable_toggled(self):
+        for row in self.mapping_rows:
+            ctrl = row["sym_ctrl"]
+            if not row["enabled"].get():
+                if ctrl is not None:
+                    ctrl.hide_popup()
+                row["sym_ent"].configure(
+                    state="disabled",
+                    border_color=row["orig_border"],
+                    border_width=row["orig_bw"],
+                )
+            else:
+                row["sym_ent"].configure(state="normal")
+                if ctrl is not None:
+                    ctrl.revalidate()
+        self._sync_roi_validation_ui()
+
+    def _on_row_type_changed(self, row: dict):
+        if row["sym_ctrl"] is not None:
+            row["sym_ctrl"].revalidate()
+        self._evaluate_all_rows()
+
+    def _on_row_symbol_committed(self, row: dict, _expr: str, plan, trigger: str):
+        if plan and plan.get("suggested_type") in ("uint8", "uint16", "uint32", "int8", "int16", "int32", "float"):
+            row["var_type"].set(plan["suggested_type"])
+        self._evaluate_all_rows()
+        if trigger == "return" and self.is_roi_valid():
+            self.trigger_write(immediate=True)
+
+    def _sync_roi_validation_ui(self):
+        if not self.winfo_exists():
+            return
+
+        enabled_rows = [r for r in self.mapping_rows if r["enabled"].get()]
+        any_enabled_invalid = False
+
+        for row in self.mapping_rows:
+            ctrl = row["sym_ctrl"]
+            if not row["enabled"].get():
+                row["sym_ent"].configure(
+                    state="disabled",
+                    border_color=row["orig_border"],
+                    border_width=row["orig_bw"],
+                )
+            else:
+                row["sym_ent"].configure(state="normal")
+                if ctrl is not None and not ctrl.is_valid:
+                    any_enabled_invalid = True
+
+        # Outer tile border only locks red when an ENABLED row has an invalid target symbol
+        self.configure(border_color="#FF5252" if any_enabled_invalid else self._base_border_color)
+
+        can_write = bool(enabled_rows) and not any_enabled_invalid
+        if hasattr(self, "write_now_btn") and self.write_now_btn.winfo_exists():
+            self.write_now_btn.configure(state="normal" if can_write else "disabled")
+
+        if any_enabled_invalid and self._debounce_timer is not None:
+            try:
+                self.after_cancel(self._debounce_timer)
+            except Exception:
+                pass
+            self._debounce_timer = None
+
+        self._evaluate_all_rows()
 
     # --- VERTEX DICTIONARY & FORMULA EVALUATION ---
     def get_vertex_dict(self) -> dict:
@@ -324,21 +465,37 @@ class RoiCropWidget(BaseWidget):
 
         jobs = []
         for row in self.mapping_rows:
+            is_en = row["enabled"].get()
+            ctrl = row.get("sym_ctrl")
             expr = row["formula"].get().strip()
             v_type = row["var_type"].get()
+
             try:
                 val = eval_roi_formula(expr, vdict)
                 cmd, hex_val, disp_str = self._encode_typed_value(val, v_type)
-                row["val_lbl"].configure(text=disp_str, text_color="#4CAF50")
-                if row["enabled"].get() and row["var_name"].get().strip():
-                    jobs.append((row["var_name"].get().strip(), cmd, hex_val, disp_str))
             except Exception:
                 row["val_lbl"].configure(text="ERR", text_color="#EF5350")
+                continue
+
+            if not is_en:
+                row["val_lbl"].configure(text=disp_str, text_color="#666666")
+                continue
+
+            if ctrl is not None and not ctrl.is_valid:
+                row["val_lbl"].configure(text="LOCK", text_color="#FF5252")
+                continue
+
+            row["val_lbl"].configure(text=disp_str, text_color="#4CAF50")
+            plan = ctrl.last_plan if ctrl is not None else None
+            addr = plan.get("static_addr") if plan else self.get_resolved_addr(row["var_name"].get().strip())
+            if addr:
+                jobs.append((row["var_name"].get().strip(), addr, cmd, hex_val, disp_str))
+
         return jobs
 
     def _on_formula_enter(self):
         self._evaluate_all_rows()
-        if self.live_write.get():
+        if self.live_write.get() and self.is_roi_valid():
             self.trigger_write(immediate=True)
 
     # --- FRAME & COORDINATE MANAGEMENT ---
@@ -363,7 +520,7 @@ class RoiCropWidget(BaseWidget):
         self._sync_coord_entries()
         self._redraw_canvas()
         self._evaluate_all_rows()
-        if self.live_write.get():
+        if self.live_write.get() and self.is_roi_valid():
             self.trigger_write(immediate=True)
 
     def reset_full_roi(self):
@@ -372,7 +529,7 @@ class RoiCropWidget(BaseWidget):
         self._sync_coord_entries()
         self._redraw_canvas()
         self._evaluate_all_rows()
-        if self.live_write.get():
+        if self.live_write.get() and self.is_roi_valid():
             self.trigger_write(immediate=True)
 
     def apply_manual_coords(self):
@@ -398,7 +555,7 @@ class RoiCropWidget(BaseWidget):
         self._sync_coord_entries()
         self._redraw_canvas()
         self._evaluate_all_rows()
-        if self.live_write.get():
+        if self.live_write.get() and self.is_roi_valid():
             self.trigger_write(immediate=True)
 
     def _sync_coord_entries(self):
@@ -456,14 +613,19 @@ class RoiCropWidget(BaseWidget):
             c.create_line(fl, gy, fr, gy, fill="#222D35", dash=(3, 3))
 
         c.create_text(fl, ft - 9, text="(0,0)", fill="#78909C", font=("Consolas", 8), anchor="w")
-        c.create_text(fr, fb + 9, text=f"({self.fw - 1},{self.fh - 1})", fill="#78909C", font=("Consolas", 8), anchor="e")
+        c.create_text(
+            fr, fb + 9, text=f"({self.fw - 1},{self.fh - 1})", fill="#78909C", font=("Consolas", 8), anchor="e"
+        )
 
         # Selected ROI rectangle
         rx0, ry0 = self._virt_to_canvas(self.x0, self.y0)
         rx1, ry1 = self._virt_to_canvas(self.x1, self.y1)
 
         c.create_rectangle(
-            rx0, ry0, rx1, ry1,
+            rx0,
+            ry0,
+            rx1,
+            ry1,
             fill="#0D3B4C",
             stipple="gray50",
             outline="#00E5FF",
@@ -484,8 +646,14 @@ class RoiCropWidget(BaseWidget):
         my = (ry0 + ry1) / 2.0
         hs = 4
         for hx, hy in (
-            (rx0, ry0), (rx1, ry0), (rx0, ry1), (rx1, ry1),
-            (mx, ry0), (mx, ry1), (rx0, my), (rx1, my),
+            (rx0, ry0),
+            (rx1, ry0),
+            (rx0, ry1),
+            (rx1, ry1),
+            (mx, ry0),
+            (mx, ry1),
+            (rx0, my),
+            (rx1, my),
         ):
             c.create_rectangle(hx - hs, hy - hs, hx + hs, hy + hs, fill="#00E5FF", outline="#00252E")
 
@@ -529,6 +697,7 @@ class RoiCropWidget(BaseWidget):
             self.roi_canvas.configure(cursor=cursor_name)
 
     def _on_canvas_press(self, event):
+        self._hide_symbol_popups()
         self.lift()
         self._lift_handles()
         mode, cursor_name = self._hit_test(event.x, event.y)
@@ -588,19 +757,19 @@ class RoiCropWidget(BaseWidget):
         self._redraw_canvas()
         self._evaluate_all_rows()
 
-        if self.live_write.get():
+        if self.live_write.get() and self.is_roi_valid():
             self.trigger_write(immediate=False)
 
     def _on_canvas_release(self, event):
         if self._drag_mode is not None:
             self._drag_mode = None
-            if self.live_write.get():
+            if self.live_write.get() and self.is_roi_valid():
                 # Flush final resting coordinates immediately on release
                 self.trigger_write(immediate=True, warn_unresolved=True)
 
     # --- COALESCED ATOMIC BATCH JTAG WRITE ---
     def trigger_write(self, immediate=False, warn_unresolved=None):
-        if not self.winfo_exists():
+        if not self.winfo_exists() or not self.is_roi_valid():
             return
         if warn_unresolved is None:
             warn_unresolved = immediate
@@ -618,7 +787,7 @@ class RoiCropWidget(BaseWidget):
 
     def _dispatch_batch_write(self, warn_unresolved=False):
         self._debounce_timer = None
-        if not self.winfo_exists():
+        if not self.winfo_exists() or not self.is_roi_valid():
             return
 
         # Clear abort latch on explicit manual click
@@ -636,18 +805,9 @@ class RoiCropWidget(BaseWidget):
 
         resolved_cmds = []
         summary_parts = []
-        unresolved = []
-
-        for sym_name, mem_cmd, hex_val, disp_str in jobs:
-            addr = self.get_resolved_addr(sym_name)
-            if addr:
-                resolved_cmds.append(f"{mem_cmd} {addr} {hex_val}")
-                summary_parts.append(f"{sym_name}={disp_str}")
-            else:
-                unresolved.append(sym_name)
-
-        if unresolved and warn_unresolved:
-            self.app.log_msg(f"ROI Wait: Unresolved map symbol(s): {', '.join(unresolved)}")
+        for sym_name, addr, mem_cmd, hex_val, disp_str in jobs:
+            resolved_cmds.append(f"{mem_cmd} {addr} {hex_val}")
+            summary_parts.append(f"{sym_name}={disp_str}")
 
         if not resolved_cmds:
             return
@@ -674,12 +834,13 @@ class RoiCropWidget(BaseWidget):
                             self.after(0, lambda: self.app.log_msg(f"ROI Write: {summary_txt}"))
                     except Exception as e:
                         if warn_unresolved and not getattr(self.app, "abort_transfers", False):
-                            self.after(0, lambda: self.app.log_msg(f"ROI Write ERROR: {e}"))
+                            self.after(0, lambda err=str(e): self.app.log_msg(f"ROI Write ERROR: {err}"))
             finally:
                 self._write_busy = False
                 if (
                     self._write_pending
                     and self.winfo_exists()
+                    and self.is_roi_valid()
                     and not getattr(self.app, "abort_transfers", False)
                 ):
                     self._write_pending = False
@@ -692,13 +853,19 @@ class RoiCropWidget(BaseWidget):
     # --- TARGET RAM SYNC & 4x4 INVERSE LINEAR SOLVER ---
     def _extract_linear_coeffs(self, expr: str):
         """Extracts [a_x0, a_y0, a_x1, a_y1], const_offset, uses_frame_dims for a linear ROI formula."""
+
         def _eval_pt(px0, py0, px1, py1, pfw=self.fw, pfh=self.fh):
             vd = {
-                "UL_X": px0, "UL_Y": py0,
-                "UR_X": px1, "UR_Y": py0,
-                "LL_X": px0, "LL_Y": py1,
-                "LR_X": px1, "LR_Y": py1,
-                "FW": pfw, "FH": pfh,
+                "UL_X": px0,
+                "UL_Y": py0,
+                "UR_X": px1,
+                "UR_Y": py0,
+                "LL_X": px0,
+                "LL_Y": py1,
+                "LR_X": px1,
+                "LR_Y": py1,
+                "FW": pfw,
+                "FH": pfh,
             }
             return eval_roi_formula(expr, vd, relax_floor_div=True)
 
@@ -754,16 +921,16 @@ class RoiCropWidget(BaseWidget):
         return sol
 
     def get_sync_requests(self):
+        if not self.is_roi_valid():
+            return []
         reqs = []
         for row in self.mapping_rows:
             if not row["enabled"].get():
                 continue
-            name = row["var_name"].get().strip()
-            if not name:
-                continue
-            addr = self.get_resolved_addr(name)
+            ctrl = row.get("sym_ctrl")
+            plan = ctrl.last_plan if ctrl is not None else None
+            addr = plan.get("static_addr") if plan else self.get_resolved_addr(row["var_name"].get().strip())
             if not addr:
-                self.app.log_msg(f"ROI Sync Skip: '{name}' is not a valid map symbol or hex address.")
                 continue
             v_type = row["var_type"].get()
             mem_cmd = "mdw" if v_type == "float" else ("mdb" if "8" in v_type else ("mdh" if "16" in v_type else "mdw"))
@@ -771,7 +938,7 @@ class RoiCropWidget(BaseWidget):
         return reqs
 
     def apply_sync_results(self, raw_map: dict):
-        if not self.winfo_exists():
+        if not self.winfo_exists() or not self.is_roi_valid():
             return
         if self._debounce_timer is not None:
             self.after_cancel(self._debounce_timer)
@@ -787,9 +954,9 @@ class RoiCropWidget(BaseWidget):
             if not row["enabled"].get():
                 continue
             name = row["var_name"].get().strip()
-            if not name:
-                continue
-            addr = self.get_resolved_addr(name)
+            ctrl = row.get("sym_ctrl")
+            plan = ctrl.last_plan if ctrl is not None else None
+            addr = plan.get("static_addr") if plan else self.get_resolved_addr(name)
             if not addr:
                 continue
             v_type = row["var_type"].get()
@@ -840,9 +1007,7 @@ class RoiCropWidget(BaseWidget):
                     self.frame_h_var.set(str(self.fh))
                     self.app.log_msg(f"ROI Sync Note: Expanded virtual frame to {self.fw}x{self.fh} to fit target ROI.")
 
-            clamped = (
-                nx0 < 0 or ny0 < 0 or nx1 >= self.fw or ny1 >= self.fh or nx0 > nx1 or ny0 > ny1
-            )
+            clamped = nx0 < 0 or ny0 < 0 or nx1 >= self.fw or ny1 >= self.fh or nx0 > nx1 or ny0 > ny1
             self.x0 = max(0, min(self.fw - 1, nx0))
             self.x1 = max(self.x0, min(self.fw - 1, nx1))
             self.y0 = max(0, min(self.fh - 1, ny0))
@@ -870,7 +1035,7 @@ class RoiCropWidget(BaseWidget):
             if sol is None or disp_box != disp_target:
                 row["val_lbl"].configure(text=disp_target, text_color="#FFB74D")
 
-    # --- LAYOUT PERSISTENCE ---
+    # --- LAYOUT PERSISTENCE & CLEANUP ---
     def get_state(self):
         return {
             "widget_type": "roi_crop",
@@ -911,11 +1076,23 @@ class RoiCropWidget(BaseWidget):
         saved_maps = state.get("mappings", [])
         for i, m_state in enumerate(saved_maps):
             if i < len(self.mapping_rows):
-                self.mapping_rows[i]["enabled"].set(bool(m_state.get("enabled", True)))
-                self.mapping_rows[i]["var_name"].set(m_state.get("var_name", ""))
-                self.mapping_rows[i]["formula"].set(m_state.get("formula", ""))
-                self.mapping_rows[i]["var_type"].set(m_state.get("var_type", "uint32"))
+                row = self.mapping_rows[i]
+                row["enabled"].set(bool(m_state.get("enabled", True)))
+                row["var_type"].set(m_state.get("var_type", "uint32"))
+                row["formula"].set(m_state.get("formula", ""))
+                row["var_name"].set(m_state.get("var_name", ""))
+                if row["sym_ctrl"] is not None:
+                    row["sym_ctrl"].revalidate()
 
         self._sync_coord_entries()
-        self._evaluate_all_rows()
+        self._sync_roi_validation_ui()
         self.after(30, self._redraw_canvas)
+
+    def destroy(self):
+        if self._debounce_timer is not None:
+            try:
+                self.after_cancel(self._debounce_timer)
+            except Exception:
+                pass
+            self._debounce_timer = None
+        super().destroy()

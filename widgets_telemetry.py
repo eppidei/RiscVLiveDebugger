@@ -10,6 +10,7 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 from matplotlib.ticker import FuncFormatter
 
+from gui_autocomplete import SymbolAutocomplete
 from ocd_backend import OpenOCDSession
 from ocd_logger import debug_logger
 from widgets_base import (
@@ -28,7 +29,8 @@ debug_logger.register_module("widgets_telemetry", __file__)
 class MemBlockPlotter(BaseWidget):
     # --- MEMORY BLOCK DUMP, TYPE/FORMAT INSPECTOR & HISTOGRAM WIDGET ---
     def __init__(self, parent, app):
-        super().__init__(parent, corner_radius=10, border_width=2, border_color="#8E24AA")
+        self._base_border_color = "#8E24AA"
+        super().__init__(parent, corner_radius=10, border_width=2, border_color=self._base_border_color)
         self.app = app
         self.pack(fill="x", pady=10, padx=10)
 
@@ -122,6 +124,54 @@ class MemBlockPlotter(BaseWidget):
         self.canvas.get_tk_widget().pack(fill="both", expand=True, padx=10, pady=(5, 10))
         self.canvas.mpl_connect("motion_notify_event", self._on_plot_hover)
 
+        self.sym_ctrl = self.register_symbol_controller(
+            SymbolAutocomplete(
+                entry=self.addr_entry,
+                textvariable=self.base_addr,
+                app=self.app,
+                owner_widget=self,
+                mode="var_static",
+                allow_raw_hex=True,
+                allow_aggregate_base=True,
+                on_validation_changed=self._on_var_validation_changed,
+                on_commit=self._on_symbol_committed,
+            )
+        )
+
+    def is_var_valid(self) -> bool:
+        return bool(getattr(self, "sym_ctrl", None) and self.sym_ctrl.is_valid)
+
+    def _on_var_validation_changed(self, is_valid: bool, _reason: str, _plan):
+        if not is_valid:
+            if self.auto_poll.get():
+                self.auto_poll.set(False)
+            self.cancel_poll_timer()
+            self.dump_btn.configure(state="disabled")
+            self.sw_auto.configure(state="disabled")
+            self.inspect_lbl.configure(text="Locked: Select valid symbol or 0x hex", text_color="#FF5252")
+        else:
+            self.dump_btn.configure(state="normal")
+            self.sw_auto.configure(state="normal")
+            if not self.last_raw_words:
+                self.inspect_lbl.configure(text="Hover plot to inspect word", text_color="#CE93D8")
+
+    def _on_symbol_committed(self, _expr: str, plan, trigger: str):
+        if plan:
+            if plan.get("is_float"):
+                self.var_type.set("uint32")
+                self.display_fmt.set("Float")
+                self._sync_word_size_from_type()
+            elif plan.get("suggested_monitor_type") in ("uint8", "uint16", "uint32", "int8", "int16", "int32"):
+                self.var_type.set(plan["suggested_monitor_type"])
+                self._sync_word_size_from_type()
+
+            arr_len = plan.get("array_len")
+            if isinstance(arr_len, int) and 1 <= arr_len <= 4096:
+                self.word_count.set(str(arr_len))
+
+        if trigger == "return" and self.is_var_valid():
+            self.execute_dump()
+
     def _get_bits(self) -> int:
         vt = self.var_type.get()
         return 8 if "8" in vt else (16 if "16" in vt else 32)
@@ -135,10 +185,11 @@ class MemBlockPlotter(BaseWidget):
     def _on_type_changed(self, _choice=None):
         prev_ws = self.word_size.get()
         new_ws = self._sync_word_size_from_type()
+        self.sym_ctrl.revalidate()
         if prev_ws == new_ws and self.last_raw_words:
             # Same byte width (e.g. uint16 <-> int16): re-interpret cached dump immediately
             self.force_redraw()
-        elif self.last_raw_words:
+        elif self.last_raw_words and self.is_var_valid():
             self.last_raw_words.clear()
             self.last_values.clear()
             self.execute_dump()
@@ -182,7 +233,10 @@ class MemBlockPlotter(BaseWidget):
                 fmt=fmt,
                 group_bin=True,
             )
-            self.inspect_lbl.configure(text=f"[{idx} | +0x{byte_off:X}] = {formatted}")
+            self.inspect_lbl.configure(
+                text=f"[{idx} | +0x{byte_off:X}] = {formatted}",
+                text_color="#CE93D8",
+            )
 
     def setup_axes(self):
         self.ax.set_facecolor("#1E1E1E")
@@ -201,6 +255,9 @@ class MemBlockPlotter(BaseWidget):
 
     def toggle_poll(self):
         if self.auto_poll.get():
+            if not self.is_var_valid():
+                self.auto_poll.set(False)
+                return
             if hasattr(self.app, "notify_auto_poll_started"):
                 self.app.notify_auto_poll_started(self)
             self.execute_dump()
@@ -215,7 +272,7 @@ class MemBlockPlotter(BaseWidget):
             self.draw_graph(self.last_values)
 
     def execute_dump(self, halted_only=False):
-        if not self.winfo_exists():
+        if not self.winfo_exists() or not self.is_var_valid():
             return
         if not self.auto_poll.get() and not halted_only:
             self.app.abort_transfers = False
@@ -228,7 +285,7 @@ class MemBlockPlotter(BaseWidget):
         if not addr:
             self.auto_poll.set(False)
             self.cancel_poll_timer()
-            self.app.log_msg("Plotter Error: Invalid address or map symbol.")
+            self.sym_ctrl.revalidate()
             return
 
         try:
@@ -301,7 +358,12 @@ class MemBlockPlotter(BaseWidget):
                         self.app.record_refresh_metrics(
                             self, name.strip() or addr, req_interval, cycle_ms, jtag_ms, ok
                         )
-                    if self.auto_poll.get() and not halted_only and not getattr(self.app, "abort_transfers", False):
+                    if (
+                        self.auto_poll.get()
+                        and self.is_var_valid()
+                        and not halted_only
+                        and not getattr(self.app, "abort_transfers", False)
+                    ):
                         try:
                             next_ms = max(100, int(self.poll_interval.get()))
                         except ValueError:
@@ -376,7 +438,10 @@ class MemBlockPlotter(BaseWidget):
             f0 = format_monitor_word(
                 self.last_raw_words[0], bits=bits, is_signed=is_signed, fmt=fmt, group_bin=True
             )
-            self.inspect_lbl.configure(text=f"[0] = {f0}  ({len(self.last_raw_words)} words)")
+            self.inspect_lbl.configure(
+                text=f"[0] = {f0}  ({len(self.last_raw_words)} words)",
+                text_color="#CE93D8",
+            )
 
         self.canvas.draw_idle()
 
@@ -394,7 +459,6 @@ class MemBlockPlotter(BaseWidget):
         }
 
     def set_state(self, state):
-        self.base_addr.set(state.get("base_addr", "0x60000000"))
         self.word_count.set(state.get("word_count", "64"))
 
         ws = str(state.get("word_size", "32"))
@@ -407,7 +471,10 @@ class MemBlockPlotter(BaseWidget):
 
         self.plot_type.set(state.get("plot_type", "Bar"))
         self.poll_interval.set(state.get("poll_interval", "1000"))
-        if state.get("auto_poll", False):
+        self.base_addr.set(state.get("base_addr", "0x60000000"))
+        self.sym_ctrl.revalidate()
+
+        if state.get("auto_poll", False) and self.is_var_valid():
             self.auto_poll.set(True)
             self.toggle_poll()
 
@@ -419,11 +486,12 @@ class MemBlockPlotter(BaseWidget):
 class AliveLightWidget(BaseWidget):
     # --- ALIVE LIGHT INDICATOR WIDGET WITH INDEPENDENT DISPLAY FORMAT ---
     def __init__(self, parent, app):
-        super().__init__(parent, corner_radius=10, border_width=2, border_color="#FBC02D")
+        self._base_border_color = "#FBC02D"
+        super().__init__(parent, corner_radius=10, border_width=2, border_color=self._base_border_color)
         self.app = app
         self.pack(fill="x", pady=10, padx=10)
 
-        self.var_name = ctk.StringVar(value="system_alive")
+        self.var_name = ctk.StringVar(value="")
         self.var_type = ctk.StringVar(value="uint8")
         self.display_fmt = ctk.StringVar(value="Dec")
         self.auto_poll = ctk.BooleanVar(value=False)
@@ -445,7 +513,7 @@ class AliveLightWidget(BaseWidget):
             variable=self.var_type,
             values=["uint8", "uint16", "uint32", "int8", "int16", "int32"],
             width=82,
-            command=lambda _c: self._refresh_cached_display(),
+            command=self._on_type_changed,
         )
         self.type_combo.grid(row=0, column=3, padx=2)
 
@@ -479,6 +547,50 @@ class AliveLightWidget(BaseWidget):
         ctk.CTkLabel(display_frame, text="ms").pack(side="right", padx=(0, 5))
         self.ms_entry = ctk.CTkEntry(display_frame, textvariable=self.poll_interval, width=50)
         self.ms_entry.pack(side="right")
+
+        self.sym_ctrl = self.register_symbol_controller(
+            SymbolAutocomplete(
+                entry=self.name_entry,
+                textvariable=self.var_name,
+                app=self.app,
+                owner_widget=self,
+                mode="var_static",
+                allow_raw_hex=True,
+                allow_aggregate_base=False,
+                on_validation_changed=self._on_var_validation_changed,
+                on_commit=self._on_symbol_committed,
+            )
+        )
+
+    def is_var_valid(self) -> bool:
+        return bool(getattr(self, "sym_ctrl", None) and self.sym_ctrl.is_valid)
+
+    def _on_type_changed(self, _choice=None):
+        self.sym_ctrl.revalidate()
+        self._refresh_cached_display()
+
+    def _on_var_validation_changed(self, is_valid: bool, _reason: str, _plan):
+        if not is_valid:
+            if self.auto_poll.get():
+                self.auto_poll.set(False)
+            self.cancel_poll_timer()
+            self._last_raw_val = None
+            self.read_btn.configure(state="disabled")
+            self.sw_auto.configure(state="disabled")
+            self.light.configure(fg_color="#4E1C1C")
+            self.status_lbl.configure(text="Locked", text_color="#FF5252", font=("Consolas", 14, "bold"))
+        else:
+            self.read_btn.configure(state="normal")
+            self.sw_auto.configure(state="normal")
+            if self._last_raw_val is None:
+                self.light.configure(fg_color="#424242")
+                self.status_lbl.configure(text="Stopped", text_color="gray", font=("Consolas", 14, "bold"))
+
+    def _on_symbol_committed(self, _expr: str, plan, trigger: str):
+        if plan and plan.get("suggested_monitor_type") in ("uint8", "uint16", "uint32", "int8", "int16", "int32"):
+            self.var_type.set(plan["suggested_monitor_type"])
+        if trigger == "return" and self.is_var_valid():
+            self.execute_read()
 
     def _get_bits(self) -> int:
         vt = self.var_type.get()
@@ -518,17 +630,21 @@ class AliveLightWidget(BaseWidget):
 
     def toggle_poll(self):
         if self.auto_poll.get():
+            if not self.is_var_valid():
+                self.auto_poll.set(False)
+                return
             if hasattr(self.app, "notify_auto_poll_started"):
                 self.app.notify_auto_poll_started(self)
             self.execute_read()
         else:
             self.cancel_poll_timer()
             self._last_raw_val = None
-            self.light.configure(fg_color="#424242")
-            self.status_lbl.configure(text="Stopped", text_color="gray", font=("Consolas", 14, "bold"))
+            if self.is_var_valid():
+                self.light.configure(fg_color="#424242")
+                self.status_lbl.configure(text="Stopped", text_color="gray", font=("Consolas", 14, "bold"))
 
     def execute_read(self, halted_only=False):
-        if not self.winfo_exists():
+        if not self.winfo_exists() or not self.is_var_valid():
             return
         if not self.auto_poll.get() and not halted_only:
             self.app.abort_transfers = False
@@ -539,9 +655,9 @@ class AliveLightWidget(BaseWidget):
         name = self.var_name.get()
         addr = self.get_resolved_addr(name)
         if not addr:
-            self.set_error("Invalid Address")
             self.auto_poll.set(False)
             self.cancel_poll_timer()
+            self.sym_ctrl.revalidate()
             return
 
         try:
@@ -598,7 +714,12 @@ class AliveLightWidget(BaseWidget):
                         self.app.record_refresh_metrics(
                             self, name.strip() or addr, req_interval, cycle_ms, jtag_ms, ok
                         )
-                    if self.auto_poll.get() and not halted_only and not getattr(self.app, "abort_transfers", False):
+                    if (
+                        self.auto_poll.get()
+                        and self.is_var_valid()
+                        and not halted_only
+                        and not getattr(self.app, "abort_transfers", False)
+                    ):
                         try:
                             next_ms = max(50, int(self.poll_interval.get()))
                         except ValueError:
@@ -636,12 +757,14 @@ class AliveLightWidget(BaseWidget):
         }
 
     def set_state(self, state):
-        self.var_name.set(state.get("var_name", "system_alive"))
         self.var_type.set(state.get("var_type", "uint8"))
         fmt = state.get("display_fmt", "Dec")
         self.display_fmt.set(fmt if fmt in MONITOR_FORMATS else "Dec")
         self.poll_interval.set(state.get("poll_interval", "500"))
-        if state.get("auto_poll", False):
+        self.var_name.set(state.get("var_name", ""))
+        self.sym_ctrl.revalidate()
+
+        if state.get("auto_poll", False) and self.is_var_valid():
             self.auto_poll.set(True)
             self.toggle_poll()
 

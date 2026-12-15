@@ -11,6 +11,7 @@ from matplotlib.figure import Figure
 from matplotlib.ticker import FuncFormatter
 
 from elf_dwarf import execute_address_plan
+from gui_autocomplete import SymbolAutocomplete
 from ocd_backend import OpenOCDSession
 from ocd_logger import debug_logger
 from widgets_base import (
@@ -30,11 +31,12 @@ class ReadMonitor(BaseWidget):
     MAX_AUTO_TILE_H_PORTRAIT = 740
 
     def __init__(self, parent, app):
-        super().__init__(parent, corner_radius=10, border_width=2, border_color="#0277BD")
+        self._base_border_color = "#0277BD"
+        super().__init__(parent, corner_radius=10, border_width=2, border_color=self._base_border_color)
         self.app = app
         self.pack(fill="x", pady=10, padx=10)
 
-        self.var_name = ctk.StringVar(value="status_flags")
+        self.var_name = ctk.StringVar(value="")
         self.var_type = ctk.StringVar(value="uint32")
         self.display_fmt = ctk.StringVar(value="Dec")
         self.bf_display_fmt = ctk.StringVar(value="Dec+Hex")
@@ -70,7 +72,6 @@ class ReadMonitor(BaseWidget):
 
         self.lbl_title = ctk.CTkLabel(self.config_frame, text="Read | Addr/Name:")
         self.name_entry = ctk.CTkEntry(self.config_frame, textvariable=self.var_name, width=122)
-        self.name_entry.bind("<Return>", lambda e: self._on_name_submitted())
 
         self.lbl_type = ctk.CTkLabel(self.config_frame, text="Type:")
         self.type_combo = ctk.CTkComboBox(
@@ -110,7 +111,7 @@ class ReadMonitor(BaseWidget):
         self.display_frame.pack(fill="x", padx=15, pady=(4, 8))
 
         self.value_label = ctk.CTkLabel(
-            self.display_frame, text="0", font=("Consolas", 20, "bold"), width=120, anchor="w"
+            self.display_frame, text="---", font=("Consolas", 20, "bold"), width=120, anchor="w"
         )
         self.progress = ctk.CTkProgressBar(self.display_frame)
         self.progress.set(0)
@@ -231,6 +232,83 @@ class ReadMonitor(BaseWidget):
 
         self._apply_orientation(False)
 
+        self.sym_ctrl = self.register_symbol_controller(
+            SymbolAutocomplete(
+                entry=self.name_entry,
+                textvariable=self.var_name,
+                app=self.app,
+                owner_widget=self,
+                mode="var_any",
+                allow_raw_hex=True,
+                allow_aggregate_base=False,
+                on_validation_changed=self._on_var_validation_changed,
+                on_commit=self._on_symbol_committed,
+            )
+        )
+
+    # --- AUTOCOMPLETE & STRICT VALIDATION LOCKING ---
+    def is_var_valid(self) -> bool:
+        return bool(getattr(self, "sym_ctrl", None) and self.sym_ctrl.is_valid)
+
+    def resolve_address_plan(self, addr_str: str, elem_bytes: int = None):
+        if hasattr(self, "sym_ctrl") and addr_str == self.var_name.get():
+            if not self.sym_ctrl.is_valid:
+                return None, self.sym_ctrl.validation_reason
+        return super().resolve_address_plan(addr_str, elem_bytes=elem_bytes)
+
+    def _on_var_validation_changed(self, is_valid: bool, _reason: str, _plan):
+        if not is_valid:
+            if self.auto_poll.get():
+                self.auto_poll.set(False)
+            self._plot_synced = False
+            self._sync_gen += 1
+            self.cancel_poll_timer()
+            self._last_raw_val = None
+            self.btn_read.configure(state="disabled")
+            self.sw_auto.configure(state="disabled")
+            self.value_label.configure(text="LOCKED", font=("Consolas", 16, "bold"), text_color="#FF5252")
+            self.progress.set(0)
+        else:
+            self.btn_read.configure(state="normal")
+            self.sw_auto.configure(state="normal")
+            if self._last_raw_val is None:
+                self.value_label.configure(text="---", font=("Consolas", 20, "bold"), text_color="#DCE4EE")
+            else:
+                self._render_main_value(self._last_raw_val)
+
+    def _sync_bitfield_bounds_for_type(self):
+        max_bits = self._get_data_bits()
+        self.lbl_bf_max.configure(text=f"(1..{max_bits})")
+
+        cur_count = len(self.bitfield_rows)
+        try:
+            typed_count = int(self.num_bitfields.get().strip())
+        except ValueError:
+            typed_count = cur_count
+
+        if cur_count > max_bits or typed_count > max_bits:
+            self.num_bitfields.set(str(max_bits))
+            self._set_bitfield_row_count(max_bits, resize_tile=self.show_bitfields.get())
+            self.app.log_msg(
+                f"ReadVar Bitfields: Clamped num_bitfields to {max_bits} (max bits for {self.var_type.get()})."
+            )
+
+    def _on_symbol_committed(self, _expr: str, plan, trigger: str):
+        self._last_raw_val = None
+        if plan:
+            if plan.get("is_float"):
+                if self.var_type.get() != "uint32":
+                    self.var_type.set("uint32")
+                    self._sync_bitfield_bounds_for_type()
+                self.display_fmt.set("Float")
+            elif plan.get("suggested_monitor_type") in ("uint8", "uint16", "uint32", "int8", "int16", "int32"):
+                if self.var_type.get() != plan["suggested_monitor_type"]:
+                    self.var_type.set(plan["suggested_monitor_type"])
+                    self._sync_bitfield_bounds_for_type()
+
+        if trigger == "return" and self.is_var_valid():
+            self.execute_read()
+
     # --- DATA WIDTH, DISPLAY FORMATTING & DYNAMIC BITFIELDS ---
     def _get_data_bits(self) -> int:
         vt = self.var_type.get()
@@ -291,38 +369,20 @@ class ReadMonitor(BaseWidget):
 
     def _on_format_changed(self, _choice=None):
         """Instantly re-renders cached raw value and plot axis ticks when Fmt or Frac Bits changes."""
-        if self._last_raw_val is not None:
+        if self._last_raw_val is not None and self.is_var_valid():
             self._render_main_value(self._last_raw_val)
         if self.show_plot.get():
             self.update_plot_visuals()
 
-    def _on_name_submitted(self):
-        self._last_raw_val = None
-        plan, _ = self.resolve_address_plan(self.var_name.get())
-        if plan and plan.get("suggested_type") in ("uint8", "uint16", "uint32", "int8", "int16", "int32"):
-            if self.var_type.get() != plan["suggested_type"]:
-                self.var_type.set(plan["suggested_type"])
-                self._on_type_changed()
-                return
-        self.execute_read()
-
     def _on_type_changed(self, _choice=None):
-        max_bits = self._get_data_bits()
-        self.lbl_bf_max.configure(text=f"(1..{max_bits})")
+        self._sync_bitfield_bounds_for_type()
+        if hasattr(self, "sym_ctrl"):
+            self.sym_ctrl.revalidate()
 
-        cur_count = len(self.bitfield_rows)
-        try:
-            typed_count = int(self.num_bitfields.get().strip())
-        except ValueError:
-            typed_count = cur_count
+        if not self.is_var_valid():
+            return
 
-        if cur_count > max_bits or typed_count > max_bits:
-            self.num_bitfields.set(str(max_bits))
-            self._set_bitfield_row_count(max_bits, resize_tile=self.show_bitfields.get())
-            self.app.log_msg(
-                f"ReadVar Bitfields: Clamped num_bitfields to {max_bits} (max bits for {self.var_type.get()})."
-            )
-        elif self._last_raw_val is not None:
+        if self._last_raw_val is not None:
             self._render_main_value(self._last_raw_val)
             if self.show_bitfields.get():
                 self._update_bitfield_labels(self._last_raw_val)
@@ -729,14 +789,15 @@ class ReadMonitor(BaseWidget):
         if self.show_bitfields.get():
             if self._last_raw_val is not None:
                 self._update_bitfield_labels(self._last_raw_val)
-            self.execute_read()
+            if self.is_var_valid():
+                self.execute_read()
 
     def toggle_plot(self):
         self._apply_optional_panes()
         self._recalc_read_tile_height()
         if not self.show_plot.get() and self._plot_synced:
             self._plot_synced = False
-            if self.auto_poll.get():
+            if self.auto_poll.get() and self.is_var_valid():
                 self.execute_read()
 
     def clear_plot(self):
@@ -746,13 +807,16 @@ class ReadMonitor(BaseWidget):
         if self._plot_synced:
             self._plot_synced = False
             self._sync_gen += 1
-            if self.auto_poll.get():
+            if self.auto_poll.get() and self.is_var_valid():
                 self._poll_start_time = time.monotonic()
                 self.execute_read()
         self.update_plot_visuals()
 
     def toggle_poll(self):
         if self.auto_poll.get():
+            if not self.is_var_valid():
+                self.auto_poll.set(False)
+                return
             self._poll_start_time = time.monotonic()
             self._plot_synced = False
             self._sync_gen += 1
@@ -767,6 +831,10 @@ class ReadMonitor(BaseWidget):
     def show_special_status(self, label_txt: str, color: str = "#FFB74D", from_sync_tick: bool = False):
         if not self.winfo_exists():
             return
+        if not self.is_var_valid():
+            self.value_label.configure(text="LOCKED", font=("Consolas", 16, "bold"), text_color="#FF5252")
+            self.progress.set(0)
+            return
         self.value_label.configure(text=label_txt, font=("Consolas", 18, "bold"), text_color=color)
         self.progress.set(0)
         if from_sync_tick:
@@ -777,7 +845,7 @@ class ReadMonitor(BaseWidget):
                 self.update_plot_visuals()
 
     def execute_read(self, halted_only=False):
-        if not self.winfo_exists():
+        if not self.winfo_exists() or not self.is_var_valid():
             return
         if not self.auto_poll.get() and not halted_only:
             self.app.abort_transfers = False
@@ -792,11 +860,12 @@ class ReadMonitor(BaseWidget):
 
         if not plan:
             self._last_raw_val = None
-            self.show_special_status("ERR", "#FF5252")
             self.auto_poll.set(False)
             self._plot_synced = False
             self.cancel_poll_timer()
-            self.app.log_msg(err_msg or f"Wait: '{name}' is not a valid symbol or expression!")
+            self.sym_ctrl.revalidate()
+            if err_msg:
+                self.app.log_msg(err_msg)
             return
 
         if plan["is_static"] and elem_bytes > 1 and (int(plan["static_addr"], 16) % elem_bytes) != 0:
@@ -894,6 +963,7 @@ class ReadMonitor(BaseWidget):
                         )
                     if (
                         self.auto_poll.get()
+                        and self.is_var_valid()
                         and not self._plot_synced
                         and not halted_only
                         and my_gen == self._sync_gen
@@ -906,7 +976,7 @@ class ReadMonitor(BaseWidget):
         threading.Thread(target=_read_task, daemon=True).start()
 
     def process_read_result(self, response, sync_gen=None, from_sync_tick=False, skip_plot_append=False):
-        if not self.winfo_exists():
+        if not self.winfo_exists() or not self.is_var_valid():
             return
         if sync_gen is not None and sync_gen != self._sync_gen:
             return
@@ -1043,7 +1113,6 @@ class ReadMonitor(BaseWidget):
     def set_state(self, state):
         self._bf_backup.clear()
         self._last_raw_val = None
-        self.var_name.set(state.get("var_name", "status_flags"))
         self.var_type.set(state.get("var_type", "uint32"))
 
         fmt = state.get("display_fmt", "Dec")
@@ -1083,11 +1152,14 @@ class ReadMonitor(BaseWidget):
                 self.bitfield_rows[i]["name"].set(name_s)
                 self.bitfield_rows[i]["range"].set(rng_s)
 
+        self.var_name.set(state.get("var_name", ""))
+        self.sym_ctrl.revalidate()
+
         self._apply_optional_panes()
         if "h" not in state and (self.show_bitfields.get() or self.show_plot.get()):
             self._recalc_read_tile_height()
 
-        if state.get("auto_poll", False):
+        if state.get("auto_poll", False) and self.is_var_valid():
             self.auto_poll.set(True)
             self.toggle_poll()
 
