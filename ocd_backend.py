@@ -604,7 +604,7 @@ def build_openocd_command(
     if cfg_file:
         cmd.extend(["-f", cfg_file])
     if khz is not None:
-        cmd.extend(["-c", f"adapter speed {khz}"])
+        cmd.extend(["-c", f"adapter_khz {khz}"])
 
     return cmd, work_dir, None, notes
 
