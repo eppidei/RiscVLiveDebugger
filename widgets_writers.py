@@ -1,0 +1,554 @@
+# widgets_writers.py
+import re
+import struct
+import threading
+import customtkinter as ctk
+from tkinter import filedialog
+
+from ocd_backend import OpenOCDSession
+from ocd_logger import debug_logger
+from widgets_base import BaseWidget, decode_ocd_word
+
+debug_logger.register_module("widgets_writers", __file__)
+
+
+class VarSlider(BaseWidget):
+    # --- WRITE SLIDER WIDGET ---
+    def __init__(self, parent, app):
+        super().__init__(parent, corner_radius=10, border_width=2, border_color="#2E7D32")
+        self.app = app
+        self.pack(fill="x", pady=10, padx=10)
+
+        self.var_name = ctk.StringVar(value="motor_speed")
+        self.var_type = ctk.StringVar(value="uint32")
+        self.min_val = ctk.StringVar(value="0")
+        self.max_val = ctk.StringVar(value="255")
+        self.slider_timer = None
+
+        config_frame = ctk.CTkFrame(self, fg_color="transparent")
+        config_frame.pack(fill="x", padx=10, pady=(4, 4))
+
+        ctk.CTkLabel(config_frame, text="Write | Addr/Name:").grid(row=0, column=0, padx=5)
+        self.name_entry = ctk.CTkEntry(config_frame, textvariable=self.var_name, width=140)
+        self.name_entry.grid(row=0, column=1, padx=5)
+
+        ctk.CTkLabel(config_frame, text="Type:").grid(row=0, column=2, padx=5)
+        self.type_combo = ctk.CTkComboBox(
+            config_frame,
+            variable=self.var_type,
+            values=["uint8", "uint16", "uint32", "int8", "int16", "int32"],
+            width=85,
+        )
+        self.type_combo.grid(row=0, column=3, padx=5)
+
+        ctk.CTkLabel(config_frame, text="Min:").grid(row=0, column=4, padx=5)
+        self.min_entry = ctk.CTkEntry(config_frame, textvariable=self.min_val, width=60)
+        self.min_entry.grid(row=0, column=5, padx=5)
+
+        ctk.CTkLabel(config_frame, text="Max:").grid(row=0, column=6, padx=5)
+        self.max_entry = ctk.CTkEntry(config_frame, textvariable=self.max_val, width=60)
+        self.max_entry.grid(row=0, column=7, padx=5)
+
+        self.apply_btn = ctk.CTkButton(config_frame, text="Apply", width=60, command=self.update_config)
+        self.apply_btn.grid(row=0, column=8, padx=10)
+
+        ctk.CTkButton(
+            config_frame, text="X", width=30, fg_color="#C62828", hover_color="#b71c1c", command=self.destroy
+        ).grid(row=0, column=9, padx=5)
+
+        self.current_val_label = ctk.CTkLabel(
+            self, text="Target Value: 0", font=("Consolas", 14, "bold"), text_color="#4CAF50"
+        )
+        self.current_val_label.pack(pady=(2, 0))
+
+        self.slider = ctk.CTkSlider(self, from_=0, to=255)
+        self.slider.pack(fill="x", padx=15, pady=(4, 10))
+        self.slider.configure(command=self.on_slider_change)
+        self.slider.set(0)
+
+    def update_config(self):
+        try:
+            min_v = int(self.min_val.get())
+            max_v = int(self.max_val.get())
+            if min_v >= max_v:
+                max_v = min_v + 1
+                self.max_val.set(str(max_v))
+            self.slider.configure(from_=min_v, to=max_v)
+            self.current_val_label.configure(text=f"Target Value: {int(self.slider.get())}")
+        except ValueError:
+            self.app.log_msg("ERROR: Min and Max must be valid integers.")
+
+    def on_slider_change(self, val):
+        if getattr(self, "_syncing", False) or not self.winfo_exists():
+            return
+        int_val = int(val)
+        self.current_val_label.configure(text=f"Target Value: {int_val}")
+
+        if self.slider_timer:
+            self.after_cancel(self.slider_timer)
+        self.slider_timer = self.after(200, lambda: self.execute_write(int_val))
+
+    def execute_write(self, value):
+        if not self.winfo_exists():
+            return
+        name = self.var_name.get()
+        addr = self.get_resolved_addr(name)
+        if not addr:
+            self.app.log_msg(f"Wait: '{name}' is not a valid map symbol or hex address!")
+            return
+
+        v_type = self.var_type.get()
+        if value < 0:
+            bits = 8 if "8" in v_type else (16 if "16" in v_type else 32)
+            value = (1 << bits) + value
+
+        cmd_map = {"8": "mwb", "16": "mwh", "32": "mww"}
+        mem_cmd = cmd_map.get(v_type.replace("uint", "").replace("int", ""), "mww")
+        hex_val = hex(value)
+
+        def _write_task():
+            with self.app.jtag_lock:
+                if getattr(self.app, "abort_transfers", False):
+                    return
+                try:
+                    with OpenOCDSession(timeout=2.0) as ocd:
+                        state = ocd.send("[target current] curstate")
+                        was_running = "running" in state
+                        if was_running:
+                            ocd.send("halt; wait_halt")
+                        ocd.send(f"{mem_cmd} {addr} {hex_val}")
+                        if was_running and not self.app.target_halted_at_bp:
+                            ocd.send("resume")
+                        self.after(0, lambda: self.app.log_msg(f"Wrote {value} ({hex_val}) to {name}"))
+                except Exception as e:
+                    self.after(0, lambda: self.app.log_msg(f"Write ERROR: {str(e)}"))
+
+        threading.Thread(target=_write_task, daemon=True).start()
+
+    def get_sync_requests(self):
+        name = self.var_name.get().strip()
+        addr = self.get_resolved_addr(name)
+        if not addr:
+            self.app.log_msg(f"Sync Skip: '{name}' is not a valid map symbol or hex address.")
+            return []
+        v_type = self.var_type.get()
+        mem_cmd = "mdb" if "8" in v_type else ("mdh" if "16" in v_type else "mdw")
+        return [(addr, mem_cmd)]
+
+    def apply_sync_results(self, raw_map: dict):
+        name = self.var_name.get().strip()
+        addr = self.get_resolved_addr(name)
+        v_type = self.var_type.get()
+        mem_cmd = "mdb" if "8" in v_type else ("mdh" if "16" in v_type else "mdw")
+        raw_u32 = raw_map.get((addr, mem_cmd))
+        if raw_u32 is None or not self.winfo_exists():
+            return
+
+        val = int(decode_ocd_word(raw_u32, v_type))
+        if self.slider_timer:
+            self.after_cancel(self.slider_timer)
+            self.slider_timer = None
+
+        try:
+            min_v = int(self.min_val.get())
+        except ValueError:
+            min_v = 0
+        try:
+            max_v = int(self.max_val.get())
+        except ValueError:
+            max_v = 255
+
+        bounds_changed = False
+        if val < min_v:
+            min_v = val
+            self.min_val.set(str(min_v))
+            bounds_changed = True
+        if val > max_v:
+            max_v = val
+            self.max_val.set(str(max_v))
+            bounds_changed = True
+        if min_v >= max_v:
+            max_v = min_v + 1
+            self.max_val.set(str(max_v))
+            bounds_changed = True
+
+        self._syncing = True
+        try:
+            self.slider.configure(from_=min_v, to=max_v)
+            self.slider.set(val)
+            self.current_val_label.configure(text=f"Target Value: {val}")
+        finally:
+            self._syncing = False
+
+        if bounds_changed:
+            self.app.log_msg(
+                f"Sync Note: Expanded '{name}' slider range to [{min_v}, {max_v}] to fit target value {val}."
+            )
+
+    def get_state(self):
+        return {
+            "widget_type": "write",
+            "var_name": self.var_name.get(),
+            "var_type": self.var_type.get(),
+            "min_val": self.min_val.get(),
+            "max_val": self.max_val.get(),
+            "slider_val": int(self.slider.get()),
+        }
+
+    def set_state(self, state):
+        self.var_name.set(state.get("var_name", "motor_speed"))
+        self.var_type.set(state.get("var_type", "uint32"))
+        self.min_val.set(state.get("min_val", "0"))
+        self.max_val.set(state.get("max_val", "255"))
+        self.update_config()
+        if "slider_val" in state:
+            try:
+                s_val = int(state["slider_val"])
+                self.slider.set(s_val)
+                self.current_val_label.configure(text=f"Target Value: {s_val}")
+            except (ValueError, TypeError):
+                pass
+
+
+class EnumSelectorWidget(BaseWidget):
+    # --- DISCRETE VALUE / CHOICE SWITCHER WIDGET ---
+    def __init__(self, parent, app):
+        super().__init__(parent, corner_radius=10, border_width=2, border_color="#3F51B5")
+        self.app = app
+        self.pack(fill="x", pady=10, padx=10)
+
+        self.var_name = ctk.StringVar(value="operating_mode")
+        self.var_type = ctk.StringVar(value="uint32")
+
+        self.choices_str = ctk.StringVar(value="OFF:0, ON:1")
+        self.current_selection = ctk.StringVar(value="OFF")
+
+        config_frame = ctk.CTkFrame(self, fg_color="transparent")
+        config_frame.pack(fill="x", padx=10, pady=(4, 4))
+
+        ctk.CTkLabel(config_frame, text="Choice | Addr/Name:").grid(row=0, column=0, padx=5)
+        self.name_entry = ctk.CTkEntry(config_frame, textvariable=self.var_name, width=140)
+        self.name_entry.grid(row=0, column=1, padx=5)
+
+        ctk.CTkLabel(config_frame, text="Type:").grid(row=0, column=2, padx=5)
+        self.type_combo = ctk.CTkComboBox(
+            config_frame,
+            variable=self.var_type,
+            values=["uint8", "uint16", "uint32", "int8", "int16", "int32", "float"],
+            width=85,
+        )
+        self.type_combo.grid(row=0, column=3, padx=5)
+
+        ctk.CTkButton(
+            config_frame, text="X", width=30, fg_color="#C62828", hover_color="#b71c1c", command=self.destroy
+        ).grid(row=0, column=4, padx=10)
+
+        choices_frame = ctk.CTkFrame(self, fg_color="transparent")
+        choices_frame.pack(fill="x", padx=10, pady=(0, 4))
+
+        ctk.CTkLabel(choices_frame, text="Values [Label:Val, ...]:").pack(side="left", padx=5)
+        self.choices_entry = ctk.CTkEntry(choices_frame, textvariable=self.choices_str, width=260)
+        self.choices_entry.pack(side="left", padx=5, fill="x", expand=True)
+        self.set_choices_btn = ctk.CTkButton(
+            choices_frame, text="Set Choices", width=95, command=self.rebuild_buttons
+        )
+        self.set_choices_btn.pack(side="left", padx=5)
+
+        self.btn_container = ctk.CTkFrame(self, fg_color="#1E1E1E", corner_radius=6)
+        self.btn_container.pack(fill="x", padx=15, pady=(4, 10))
+
+        self.parsed_choices = {}
+        self.segmented_btn = None
+        self.rebuild_buttons()
+
+    def rebuild_buttons(self):
+        raw = self.choices_str.get()
+        self.parsed_choices.clear()
+
+        for pair in raw.split(","):
+            if ":" in pair:
+                label, val_str = pair.split(":", 1)
+                label = label.strip()
+                val_str = val_str.strip()
+                try:
+                    if "." in val_str or (val_str.lower().endswith("f") and not val_str.lower().startswith("0x")):
+                        val = float(val_str.lower().rstrip("f"))
+                    elif val_str.lower().startswith("0x"):
+                        val = int(val_str, 16)
+                    else:
+                        val = int(val_str)
+                    self.parsed_choices[label] = val
+                except ValueError:
+                    pass
+
+        if not self.parsed_choices:
+            self.parsed_choices = {"OFF": 0, "ON": 1}
+
+        if self.segmented_btn:
+            self.segmented_btn.destroy()
+
+        labels = list(self.parsed_choices.keys())
+        if self.current_selection.get() not in labels:
+            self.current_selection.set(labels[0])
+
+        self.segmented_btn = ctk.CTkSegmentedButton(
+            self.btn_container,
+            values=labels,
+            variable=self.current_selection,
+            command=self.on_choice_selected,
+        )
+        self.segmented_btn.pack(fill="x", padx=10, pady=8)
+        self.after(20, self._on_viewport_configure)
+
+    def on_choice_selected(self, label):
+        if getattr(self, "_syncing", False) or not self.winfo_exists():
+            return
+        val = self.parsed_choices.get(label)
+        if val is not None:
+            self.execute_write(val)
+
+    def execute_write(self, value):
+        if not self.winfo_exists():
+            return
+        name = self.var_name.get()
+        addr = self.get_resolved_addr(name)
+        if not addr:
+            self.app.log_msg(f"Wait: '{name}' is not a valid map symbol or hex address!")
+            return
+
+        v_type = self.var_type.get()
+        if v_type == "float":
+            try:
+                packed = struct.pack("<f", float(value))
+                int_val = struct.unpack("<I", packed)[0]
+                hex_val = f"0x{int_val:08X}"
+                mem_cmd = "mww"
+            except Exception as e:
+                self.app.log_msg(f"Float Write ERROR: {e}")
+                return
+        else:
+            int_val = int(value)
+            if int_val < 0:
+                bits = 8 if "8" in v_type else (16 if "16" in v_type else 32)
+                int_val = (1 << bits) + int_val
+
+            cmd_map = {"8": "mwb", "16": "mwh", "32": "mww"}
+            mem_cmd = cmd_map.get(v_type.replace("uint", "").replace("int", ""), "mww")
+            hex_val = hex(int_val)
+
+        def _write_task():
+            with self.app.jtag_lock:
+                if getattr(self.app, "abort_transfers", False):
+                    return
+                try:
+                    with OpenOCDSession(timeout=2.0) as ocd:
+                        state = ocd.send("[target current] curstate")
+                        was_running = "running" in state
+                        if was_running:
+                            ocd.send("halt; wait_halt")
+                        ocd.send(f"{mem_cmd} {addr} {hex_val}")
+                        if was_running and not self.app.target_halted_at_bp:
+                            ocd.send("resume")
+                        self.after(
+                            0,
+                            lambda: self.app.log_msg(
+                                f"Choice Write: set '{name}' to {self.current_selection.get()} ({hex_val})"
+                            ),
+                        )
+                except Exception as e:
+                    self.after(0, lambda: self.app.log_msg(f"Choice Write ERROR: {str(e)}"))
+
+        threading.Thread(target=_write_task, daemon=True).start()
+
+    def get_sync_requests(self):
+        name = self.var_name.get().strip()
+        addr = self.get_resolved_addr(name)
+        if not addr:
+            self.app.log_msg(f"Sync Skip: '{name}' is not a valid map symbol or hex address.")
+            return []
+        v_type = self.var_type.get()
+        mem_cmd = "mdw" if v_type == "float" else ("mdb" if "8" in v_type else ("mdh" if "16" in v_type else "mdw"))
+        return [(addr, mem_cmd)]
+
+    def apply_sync_results(self, raw_map: dict):
+        name = self.var_name.get().strip()
+        addr = self.get_resolved_addr(name)
+        v_type = self.var_type.get()
+        mem_cmd = "mdw" if v_type == "float" else ("mdb" if "8" in v_type else ("mdh" if "16" in v_type else "mdw"))
+        raw_u32 = raw_map.get((addr, mem_cmd))
+        if raw_u32 is None or not self.winfo_exists():
+            return
+
+        val = decode_ocd_word(raw_u32, v_type)
+        matched_label = None
+        for lbl, c_val in self.parsed_choices.items():
+            if v_type == "float":
+                if abs(float(val) - float(c_val)) <= max(1e-6, 1e-5 * abs(float(c_val))):
+                    matched_label = lbl
+                    break
+            else:
+                if int(val) == int(c_val):
+                    matched_label = lbl
+                    break
+
+        self._syncing = True
+        try:
+            if matched_label is not None:
+                self.current_selection.set(matched_label)
+            else:
+                self.current_selection.set("")
+                disp = f"{val:.4g}" if v_type == "float" else str(val)
+                self.app.log_msg(
+                    f"Sync Warning: '{name}' = {disp} on target does not match any choice in [{self.choices_str.get()}]."
+                )
+        finally:
+            self._syncing = False
+
+    def get_state(self):
+        return {
+            "widget_type": "enum_selector",
+            "var_name": self.var_name.get(),
+            "var_type": self.var_type.get(),
+            "choices_str": self.choices_str.get(),
+            "current_selection": self.current_selection.get(),
+        }
+
+    def set_state(self, state):
+        self.var_name.set(state.get("var_name", "operating_mode"))
+        self.var_type.set(state.get("var_type", "uint32"))
+        self.choices_str.set(state.get("choices_str", "OFF:0, ON:1"))
+        self.rebuild_buttons()
+        sel = state.get("current_selection")
+        if sel in self.parsed_choices:
+            self.current_selection.set(sel)
+
+
+class MemFileLoader(BaseWidget):
+    # --- MEMORY FILE LOADER WIDGET ---
+    def __init__(self, parent, app):
+        super().__init__(parent, corner_radius=10, border_width=2, border_color="#F57C00")
+        self.app = app
+        self.pack(fill="x", pady=10, padx=10)
+
+        self.base_addr = ctk.StringVar(value="0x60000000")
+        self.word_size = ctk.StringVar(value="32")
+        self.filepath = None
+        self.file_data = []
+
+        config_frame = ctk.CTkFrame(self, fg_color="transparent")
+        config_frame.pack(fill="x", padx=10, pady=(4, 4))
+
+        ctk.CTkLabel(config_frame, text="File Loader | Addr/Name:").grid(row=0, column=0, padx=5)
+        self.addr_entry = ctk.CTkEntry(config_frame, textvariable=self.base_addr, width=130)
+        self.addr_entry.grid(row=0, column=1, padx=5)
+
+        ctk.CTkLabel(config_frame, text="Size:").grid(row=0, column=2, padx=5)
+        self.size_combo = ctk.CTkComboBox(config_frame, variable=self.word_size, values=["8", "16", "32"], width=70)
+        self.size_combo.grid(row=0, column=3, padx=5)
+
+        self.select_file_btn = ctk.CTkButton(config_frame, text="Select HEX File", width=120, command=self.load_file)
+        self.select_file_btn.grid(row=0, column=4, padx=15)
+
+        ctk.CTkButton(
+            config_frame, text="X", width=30, fg_color="#C62828", hover_color="#b71c1c", command=self.destroy
+        ).grid(row=0, column=5, padx=5)
+
+        self.status_label = ctk.CTkLabel(self, text="No file selected.", text_color="gray", font=("Consolas", 12))
+        self.status_label.pack(pady=4)
+
+        self.upload_btn = ctk.CTkButton(
+            self,
+            text="Upload to Target",
+            fg_color="#F57C00",
+            hover_color="#E65100",
+            command=self.execute_upload,
+            state="disabled",
+        )
+        self.upload_btn.pack(pady=(0, 10))
+
+    def load_file(self):
+        fp = filedialog.askopenfilename(filetypes=[("Text/Hex Files", "*.txt *.hex *.dat"), ("All Files", "*.*")])
+        if not fp:
+            return
+        self.filepath = fp
+        self.file_data.clear()
+
+        try:
+            with open(fp, "r") as f:
+                content = f.read()
+            tokens = re.findall(r"[0-9a-fA-F]+", content)
+            self.file_data = [int(t, 16) for t in tokens]
+
+            if self.file_data:
+                self.status_label.configure(
+                    text=f"Loaded {len(self.file_data)} words ready for upload.", text_color="#4CAF50"
+                )
+                self.upload_btn.configure(state="normal")
+            else:
+                self.status_label.configure(text="No hex values found in file.", text_color="#C62828")
+                self.upload_btn.configure(state="disabled")
+        except Exception as e:
+            self.status_label.configure(text=f"Error reading file: {e}", text_color="#C62828")
+
+    def execute_upload(self):
+        name = self.base_addr.get()
+        base_addr_hex = self.get_resolved_addr(name)
+        if not base_addr_hex:
+            self.app.log_msg("Loader Error: Invalid address or map symbol.")
+            return
+
+        base_addr_int = int(base_addr_hex, 16)
+        ws = self.word_size.get()
+        cmd = "mwb" if ws == "8" else ("mwh" if ws == "16" else "mww")
+        byte_step = 1 if ws == "8" else (2 if ws == "16" else 4)
+
+        self.status_label.configure(text="Uploading...", text_color="#FFA000")
+        self.upload_btn.configure(state="disabled")
+
+        def _upload_task():
+            with self.app.jtag_lock:
+                if getattr(self.app, "abort_transfers", False):
+                    self.after(0, lambda: self.upload_btn.configure(state="normal"))
+                    return
+                try:
+                    with OpenOCDSession(timeout=5.0) as ocd:
+                        state = ocd.send("[target current] curstate")
+                        was_running = "running" in state
+                        if was_running:
+                            ocd.send("halt; wait_halt")
+
+                        batch_size = 30
+                        for i in range(0, len(self.file_data), batch_size):
+                            if getattr(self.app, "abort_transfers", False):
+                                break
+                            batch = self.file_data[i : i + batch_size]
+                            cmd_string = ""
+                            for j, val in enumerate(batch):
+                                addr = hex(base_addr_int + (i + j) * byte_step)
+                                cmd_string += f"{cmd} {addr} {hex(val)}; "
+                            ocd.send(cmd_string)
+
+                        if was_running and not self.app.target_halted_at_bp:
+                            ocd.send("resume")
+
+                        self.after(
+                            0,
+                            lambda: self.status_label.configure(
+                                text=f"Success: Uploaded {len(self.file_data)} words.", text_color="#4CAF50"
+                            ),
+                        )
+                        self.after(0, lambda: self.upload_btn.configure(state="normal"))
+                        self.after(0, lambda: self.app.log_msg(f"Finished writing {len(self.file_data)} words to {name}"))
+                except Exception as e:
+                    self.after(0, lambda: self.status_label.configure(text="Upload Failed!", text_color="#C62828"))
+                    self.after(0, lambda: self.upload_btn.configure(state="normal"))
+                    self.after(0, lambda: self.app.log_msg(f"Loader ERROR: {str(e)}"))
+
+        threading.Thread(target=_upload_task, daemon=True).start()
+
+    def get_state(self):
+        return {"widget_type": "loader", "base_addr": self.base_addr.get(), "word_size": self.word_size.get()}
+
+    def set_state(self, state):
+        self.base_addr.set(state.get("base_addr", "0x60000000"))
+        self.word_size.set(state.get("word_size", "32"))
