@@ -3,8 +3,8 @@ import os
 import threading
 from tkinter import filedialog, messagebox
 
-from elf_dwarf import parse_elf_file
-from ocd_backend import (
+from core.elf_dwarf import parse_elf_file
+from core.ocd_backend import (
     DEFAULT_SOFTCONSOLE_GCC_BIN,
     MAX_FLAT_BIN_SPAN_BYTES,
     get_effective_target_hart,
@@ -17,8 +17,8 @@ from ocd_backend import (
     set_active_elf_info,
     set_active_lst_meta,
 )
-from ocd_logger import debug_logger
-from widgets_breakpoints import BaseBreakpointWidget, BreakOnFuncWidget
+from core.ocd_logger import debug_logger
+from widgets.widgets_breakpoints import BaseBreakpointWidget, BreakOnFuncWidget
 
 debug_logger.register_module("gui_symbols", __file__)
 
@@ -718,18 +718,7 @@ class SymbolsLoaderMixin:
         self.stop_all_activity()
         for w in self.scrollable_frame.winfo_children():
             if isinstance(w, BaseBreakpointWidget) and w.winfo_exists():
-                w.is_armed = False
-                w.is_halted_here = False
-                w.arm_btn.configure(
-                    state="normal", text="Arm Breakpoint", fg_color="#00838F", hover_color="#006064"
-                )
-                if hasattr(w, "_set_halt_action_buttons"):
-                    w._set_halt_action_buttons(False)
-                w.status_lbl.configure(text="Status: Disarmed", text_color="gray")
-                if hasattr(w, "_set_banner_idle"):
-                    w._set_banner_idle(armed=False)
-                elif hasattr(w, "_clear_trace_visuals"):
-                    w._clear_trace_visuals(armed=False)
+                w.force_disarm_local()
 
         self._elf_load_busy = True
         self._update_target_mode_ui()
@@ -810,17 +799,17 @@ class SymbolsLoaderMixin:
                             else BreakOnFuncWidget(self.scrollable_frame, self)
                         )
 
-                    bp_w.func_name.set(halt_sym)
-                    bp_w.addr_preview.configure(text=f"-> {halt_addr}")
-                    bp_w.active_bp_addr = halt_addr
-                    bp_w.set_cmd = f"bp {halt_addr} 2 hw"
-                    bp_w.clear_cmd = f"rbp {halt_addr}"
-                    bp_w.bp_desc = f"Func: {halt_sym} @ {halt_addr}"
                     bp_w.is_armed = bp_armed
                     bp_w.is_halted_here = True
                     self.target_halted_at_bp = True
+                    bp_w.func_name.set(halt_sym)
+                    bp_w.addr_preview.configure(text=f"-> {halt_addr}")
+                    bp_w.active_bp_addr = halt_addr
+                    bp_w.set_cmd = f"bp {halt_addr} 2 hw" if bp_armed else ""
+                    bp_w.clear_cmd = f"rbp {halt_addr}"
+                    bp_w.bp_desc = f"Func: {halt_sym} @ {halt_addr}"
                     if bp_armed:
-                        bp_w.arm_btn.configure(text="Disarm", fg_color="#C62828", hover_color="#b71c1c")
+                        bp_w.arm_btn.configure(state="normal", text="Disarm", fg_color="#C62828", hover_color="#b71c1c")
                     if hasattr(bp_w, "_refresh_selector_highlights"):
                         bp_w._refresh_selector_highlights()
                     bp_w.on_breakpoint_hit()

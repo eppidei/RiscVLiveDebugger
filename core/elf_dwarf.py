@@ -8,7 +8,7 @@ import re
 import struct
 import zlib
 
-from dwarf_lines import (
+from core.dwarf_lines import (
     _addr_in_exec_ranges,
     _insn_step_at,
     _parse_dwarf_lines,
@@ -16,7 +16,7 @@ from dwarf_lines import (
     _read_sleb128,
     _read_uleb128,
 )
-from elf_expr_planner import (
+from core.elf_expr_planner import (
     _ExprParser,
     _tokenize_c_expr,
     dwarf_type_to_widget_type,
@@ -30,6 +30,12 @@ from elf_expr_planner import (
 
 _IGNORED_SYM_PREFIXES = (
     "__",
+    "_impure",
+    "_global_impure",
+    "_ctype_",
+)
+
+_IGNORED_EXACT_SYMS = {
     "_start",
     "_end",
     "_edata",
@@ -49,12 +55,6 @@ _IGNORED_SYM_PREFIXES = (
     "_estack",
     "_sstack",
     "_gp",
-    "_impure",
-    "_global_impure",
-    "_ctype_",
-)
-
-_IGNORED_EXACT_SYMS = {
     "gp",
     "end",
     "edata",
@@ -707,7 +707,12 @@ def _parse_dwarf_types_and_vars(
                     cnt = attrs.get(0x37)
                     if not isinstance(cnt, int):
                         ub = attrs.get(0x2F)
-                        cnt = (ub + 1) if isinstance(ub, int) and ub >= 0 else None
+                        if isinstance(ub, int) and 0 <= ub < 0xFFFFFFFF:
+                            cnt = ub + 1
+                        elif ub in (0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF, -1):
+                            cnt = 0
+                        else:
+                            cnt = None
                     types[parent_off]["dims"].append(cnt)
 
                 # 5. Struct & Union Types + Members
@@ -742,6 +747,7 @@ def _parse_dwarf_types_and_vars(
                         name
                         and low_pc
                         and _addr_in_exec_ranges(low_pc, exec_ranges)
+                        and name not in _IGNORED_EXACT_SYMS
                         and not name.startswith(_IGNORED_SYM_PREFIXES)
                         and re.match(r"^[a-zA-Z_]\w*$", name)
                     ):
@@ -786,7 +792,11 @@ def _parse_dwarf_types_and_vars(
                         and (not in_subprogram or is_ext or static_addr is not None)
                     ):
                         is_def = (not is_decl) or (static_addr is not None)
-                        if is_def or (name not in var_type_has_def and (is_ext or name not in global_var_names)):
+                        can_set_type = (
+                            (is_def and (is_ext or (name not in global_var_names and name not in var_type_has_def)))
+                            or (not is_def and name not in var_type_has_def and (is_ext or name not in global_var_names))
+                        )
+                        if can_set_type:
                             var_types[name] = t_ref
                             if is_def:
                                 var_type_has_def.add(name)

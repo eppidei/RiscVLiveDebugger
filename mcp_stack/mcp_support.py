@@ -17,7 +17,7 @@ import struct
 import sys
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
-from elf_dwarf import (
+from core.elf_dwarf import (
     _ExprParser,
     _extract_elf_sections,
     _parse_abbrev_table,
@@ -470,8 +470,12 @@ def decode_raw_word(raw_u32: int, var_type: str, frac_bits: int = 0) -> Union[in
     if var_type.startswith("int") and (val & (1 << (bits - 1))):
         val -= 1 << bits
 
-    if frac_bits and int(frac_bits) > 0:
-        return round(val / float(1 << int(frac_bits)), 7)
+    if frac_bits:
+        fb = int(frac_bits)
+        if fb < 0 or fb > 31:
+            raise ValueError(f"frac_bits must be between 0 and 31 (got {fb}).")
+        if fb > 0:
+            return round(val / float(1 << fb), 7)
     return int(val)
 
 
@@ -495,7 +499,9 @@ def encode_value_to_raw(
         return "mww", raw_u32, f"0x{raw_u32:08X}", eff_val, None
 
     bits = 8 if "8" in var_type else (16 if "16" in var_type else 32)
-    fb = max(0, int(frac_bits or 0))
+    fb = int(frac_bits or 0)
+    if fb < 0 or fb > 31:
+        raise ValueError(f"frac_bits must be between 0 and 31 (got {fb}).")
     scaled_int = int(round(float(eng_value) * (1 << fb))) if fb > 0 else int(round(float(eng_value)))
 
     if var_type.startswith("int"):
@@ -540,16 +546,23 @@ def extract_bitfields(raw_u32: int, bits: int, bitfield_spec: Optional[Dict[str,
     return out
 
 
+_OCD_MD_LINE_RE = re.compile(r"^\s*0x[0-9a-fA-F]+\s*:\s*(.+)$")
+
+
 def parse_ocd_md_words(raw_text: str) -> List[int]:
-    """Parses one or more lines of OpenOCD mdb/mdh/mdw output into unsigned integers."""
+    """Parses one or more lines of OpenOCD mdb/mdh/mdw output ('0xADDR: WORD0 ...') into unsigned integers.
+    Rejects 'Error: ...' lines so error addresses or hex-letter words never parse as valid RAM data.
+    """
     words: List[int] = []
     for line in (raw_text or "").splitlines():
-        if ":" not in line:
+        m = _OCD_MD_LINE_RE.match(line)
+        if not m:
             continue
-        rhs = line.split(":", 1)[1].strip()
-        for tok in rhs.split():
-            if re.fullmatch(r"(?:0x)?[0-9a-fA-F]+", tok):
+        for tok in m.group(1).split():
+            if re.fullmatch(r"(?:0[xX])?[0-9a-fA-F]+", tok):
                 words.append(int(tok, 16))
+            else:
+                break
     return words
 
 
@@ -563,7 +576,12 @@ class WritePolicy:
     AI tools can inspect this policy and run `dry_run=True` checks, but cannot unlock it.
     """
 
-    def __init__(self, allow_writes_flag: bool = False, policy_path: Optional[str] = None):
+    def __init__(
+        self,
+        allow_writes_flag: bool = False,
+        policy_path: Optional[str] = None,
+        auto_discover: bool = True,
+    ):
         self.policy_path: Optional[str] = None
         self.load_error: Optional[str] = None
         self.writes_enabled: bool = bool(allow_writes_flag)
@@ -574,7 +592,7 @@ class WritePolicy:
         self.clamps: Dict[str, Dict[str, Any]] = {}
 
         cand_path = policy_path
-        if not cand_path and os.path.isfile("mcp_write_policy.json"):
+        if not cand_path and auto_discover and os.path.isfile("mcp_write_policy.json"):
             cand_path = "mcp_write_policy.json"
 
         if cand_path:
@@ -639,6 +657,7 @@ class WritePolicy:
         root_symbol: Optional[str],
         addr_int: Optional[int],
         elem_bytes: int,
+        root_symbol_bounds: Optional[Tuple[int, int]] = None,
     ) -> Tuple[bool, Optional[str]]:
         clean_expr = expr.strip()
         candidates = [clean_expr]
@@ -653,11 +672,23 @@ class WritePolicy:
         if not has_allowlist:
             return True, None
 
-        sym_ok = any(
-            fnmatch.fnmatchcase(c, pat)
-            for pat in self.allowed_symbols
-            for c in candidates
+        expr_direct_ok = any(fnmatch.fnmatchcase(clean_expr, pat) for pat in self.allowed_symbols)
+        root_sym_ok = bool(
+            root_symbol
+            and any(fnmatch.fnmatchcase(root_symbol, pat) for pat in self.allowed_symbols)
         )
+        if root_sym_ok and not expr_direct_ok and addr_int is not None and root_symbol_bounds is not None:
+            sym_base, sym_size = root_symbol_bounds
+            if sym_size > 0:
+                end_w = addr_int + max(1, elem_bytes) - 1
+                if addr_int < sym_base or end_w >= (sym_base + sym_size):
+                    return (
+                        False,
+                        f"Write to '{clean_expr}' (0x{addr_int:08X}) falls outside '{root_symbol}' bounds "
+                        f"[0x{sym_base:08X}..0x{(sym_base + sym_size - 1):08X}].",
+                    )
+
+        sym_ok = expr_direct_ok or root_sym_ok
         addr_ok = False
         if addr_int is not None and self.allowed_address_ranges:
             end_addr = addr_int + max(1, elem_bytes) - 1
@@ -685,7 +716,9 @@ class WritePolicy:
             matched_rule = self.clamps[clean_expr]
         else:
             for pat, rule in self.clamps.items():
-                if fnmatch.fnmatchcase(clean_expr, pat) or (root_symbol and pat == root_symbol):
+                if fnmatch.fnmatchcase(clean_expr, pat) or (
+                    root_symbol and fnmatch.fnmatchcase(root_symbol, pat)
+                ):
                     matched_pat = pat
                     matched_rule = rule
                     break

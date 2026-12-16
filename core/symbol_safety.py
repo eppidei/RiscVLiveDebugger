@@ -5,7 +5,7 @@ ELF section cacheability advisor, and 4-color GUI legend definitions.
 """
 import re
 
-from elf_expr_planner import (
+from core.elf_expr_planner import (
     _ExprParser,
     _tokenize_c_expr,
     dwarf_type_to_widget_type,
@@ -14,7 +14,7 @@ from elf_expr_planner import (
     plan_c_expression,
     unwrap_dwarf_type,
 )
-from ocd_logger import debug_logger
+from core.ocd_logger import debug_logger
 
 debug_logger.register_module("symbol_safety", __file__)
 

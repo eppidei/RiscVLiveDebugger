@@ -6,10 +6,11 @@ import time
 from collections import deque
 from tkinter import messagebox
 
-from elf_dwarf import execute_address_plan
-from ocd_backend import OpenOCDSession
-from ocd_logger import debug_logger
-from widgets_telemetry import AliveLightWidget, MemBlockPlotter, ReadMonitor
+from core.elf_dwarf import execute_address_plan
+from core.ocd_backend import OpenOCDSession, parse_ocd_scalar_word
+from core.ocd_logger import debug_logger
+from widgets.widgets_read_monitor import ReadMonitor
+from widgets.widgets_telemetry import AliveLightWidget, MemBlockPlotter
 
 debug_logger.register_module("gui_polling", __file__)
 
@@ -68,17 +69,12 @@ class PollingSyncMixin:
         self.target_halted_at_bp = False
         self.disable_all_auto_poll()
         for widget in self.scrollable_frame.winfo_children():
-            if hasattr(widget, "is_armed") and widget.is_armed:
-                widget.is_armed = False
-                widget.is_halted_here = False
-                if hasattr(widget, "arm_btn"):
-                    widget.arm_btn.configure(text="Arm Breakpoint", fg_color="#00838F", hover_color="#006064")
-                if hasattr(widget, "_set_halt_action_buttons"):
-                    widget._set_halt_action_buttons(False)
-                elif hasattr(widget, "resume_btn"):
-                    widget.resume_btn.configure(state="disabled")
-                if hasattr(widget, "status_lbl"):
-                    widget.status_lbl.configure(text="Status: Disarmed", text_color="gray")
+            if getattr(widget, "is_armed", False) or getattr(widget, "is_halted_here", False):
+                if hasattr(widget, "force_disarm_local"):
+                    widget.force_disarm_local()
+                else:
+                    widget.is_armed = False
+                    widget.is_halted_here = False
 
     # --- PLOT X-AXIS ALIGNMENT & SINGLE-HALT LOCKSTEP POLLING ---
     def align_read_plots(self):
@@ -609,14 +605,14 @@ class PollingSyncMixin:
 
                     try:
                         with OpenOCDSession(timeout=dyn_timeout) as ocd:
+                            saw_unexpected_halt = False
                             if halted_only or self.target_halted_at_bp:
                                 externally_halted = True
                             else:
                                 state = (ocd.send("[target current] curstate") or "").strip().lower()
                                 if "halted" in state:
                                     externally_halted = True
-                                    if not self._closing:
-                                        self.after(0, self.disable_all_auto_poll)
+                                    saw_unexpected_halt = True
                                 else:
                                     externally_halted = False
 
@@ -813,6 +809,9 @@ class PollingSyncMixin:
                                     "(check JTAG TCK speed or reduce block dump sizes if watchdogs trip)."
                                 )
 
+                    if saw_unexpected_halt:
+                        self.disable_all_auto_poll()
+
                     if (
                         from_auto_tick
                         and self.read_all_auto.get()
@@ -898,6 +897,7 @@ class PollingSyncMixin:
                                     a_hex, p_err = execute_address_plan(plan_d, ocd, final_align=eb_d)
                                     outputs[("dyn", idx_d)] = (p_err, ocd.send(f"{cmd_d} {a_hex}") if a_hex else "")
 
+                            saw_unexpected_sync_halt = False
                             if self.target_halted_at_bp:
                                 for addr, mem_cmd in unique_reads:
                                     outputs[(addr, mem_cmd)] = ocd.send(f"{mem_cmd} {addr}")
@@ -905,8 +905,7 @@ class PollingSyncMixin:
                             else:
                                 state = (ocd.send("[target current] curstate") or "").strip().lower()
                                 if "halted" in state:
-                                    if not self._closing:
-                                        self.after(0, self.disable_all_auto_poll)
+                                    saw_unexpected_sync_halt = True
                                     for addr, mem_cmd in unique_reads:
                                         outputs[(addr, mem_cmd)] = ocd.send(f"{mem_cmd} {addr}")
                                     _eval_dyn_halted()
@@ -992,6 +991,9 @@ class PollingSyncMixin:
                                 else:
                                     w.value_label.configure(text_color="#DCE4EE")
                                     w.process_read_result(resp_d, sync_gen=gen, from_sync_tick=True)
+                        if saw_unexpected_sync_halt:
+                            self.disable_all_auto_poll()
+                            return
 
                         if cycle_ms > 0.70 * self._sync_plot_interval:
                             self._sync_overrun_streak += 1
@@ -1076,6 +1078,7 @@ class PollingSyncMixin:
 
         if not unique_reqs:
             return
+        self.abort_transfers = False
 
         def _sync_task():
             raw_results = {}
@@ -1091,9 +1094,9 @@ class PollingSyncMixin:
                         try:
                             for addr, mem_cmd in unique_reqs:
                                 resp = ocd.send(f"{mem_cmd} {addr}")
-                                m = re.search(r":\s*([0-9a-fA-F]+)", resp)
-                                if m:
-                                    raw_results[(addr, mem_cmd)] = int(m.group(1), 16)
+                                parsed_w = parse_ocd_scalar_word(resp)
+                                if parsed_w is not None:
+                                    raw_results[(addr, mem_cmd)] = parsed_w
                         finally:
                             if was_running and not self.target_halted_at_bp:
                                 ocd.send("resume")

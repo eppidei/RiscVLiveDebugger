@@ -10,6 +10,7 @@ import traceback
 from collections import deque
 
 _MAX_LOG_BYTES = 5 * 1024 * 1024  # 5 MB auto-rotation cap
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _is_control_tcl_cmd(cmd: str) -> bool:
@@ -70,12 +71,13 @@ class OCDDebugLogger:
         self._recent_events = deque(maxlen=60)
         self._registered_modules = {"ocd_logger": os.path.abspath(__file__)}
 
-        env_mode = os.environ.get("RISCV_OCD_LOG", "").strip().lower()
-        env_file = os.environ.get("RISCV_OCD_LOG_FILE", "").strip() or None
-        if env_mode in ("1", "true", "yes", "on", "info", "standard"):
-            self.enable(filepath=env_file, verbose_tcl=False)
-        elif env_mode in ("2", "trace", "verbose", "debug", "all"):
-            self.enable(filepath=env_file, verbose_tcl=True)
+        if "--console-view" not in sys.argv:
+            env_mode = os.environ.get("RISCV_OCD_LOG", "").strip().lower()
+            env_file = os.environ.get("RISCV_OCD_LOG_FILE", "").strip() or None
+            if env_mode in ("1", "true", "yes", "on", "info", "standard"):
+                self.enable(filepath=env_file, verbose_tcl=False)
+            elif env_mode in ("2", "trace", "verbose", "debug", "all"):
+                self.enable(filepath=env_file, verbose_tcl=True)
 
     def register_module(self, name: str, filepath: str):
         with self._lock:
@@ -92,8 +94,7 @@ class OCDDebugLogger:
         return f"{ts} [{level:<5}] [{category:<8}] {message}"
 
     def _default_log_dir(self) -> str:
-        base = os.path.dirname(os.path.abspath(__file__))
-        return os.path.join(base, "logs")
+        return os.path.join(PROJECT_ROOT, "logs")
 
     def enable(self, log_dir: str = None, filepath: str = None, verbose_tcl: bool = None) -> str:
         with self._lock:
@@ -198,15 +199,23 @@ class OCDDebugLogger:
         try:
             self._fh.flush()
             self._fh.close()
+        except OSError:
+            pass
+        self._fh = None
+        try:
             bak = self.log_filepath + ".1"
             if os.path.exists(bak):
                 os.remove(bak)
             os.replace(self.log_filepath, bak)
         except OSError:
             pass
-        self._fh = open(self.log_filepath, "a", encoding="utf-8", errors="replace")
-        self._bytes_written = 0
-        self._write_line_unlocked(self._fmt("INFO", "LOGGER", "Rotated log file at 5 MB limit."))
+        try:
+            self._fh = open(self.log_filepath, "a", encoding="utf-8", errors="replace")
+            self._bytes_written = 0
+            self._write_line_unlocked(self._fmt("INFO", "LOGGER", "Rotated log file at 5 MB limit."))
+        except OSError:
+            self._fh = None
+            self.enabled = False
 
     def _write_line_unlocked(self, text: str):
         if self._fh is None:
@@ -241,7 +250,10 @@ class OCDDebugLogger:
                 self._write_line_unlocked(line)
 
     def log_exception(self, category: str, context: str, exc: BaseException = None):
-        tb = traceback.format_exc().strip()
+        if exc is not None and exc.__traceback__ is not None:
+            tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)).strip()
+        else:
+            tb = traceback.format_exc().strip()
         detail = f"{context}: {exc!r}" if exc is not None else context
         if tb and tb != "NoneType: None":
             detail = f"{detail}\n{tb}"
@@ -355,7 +367,7 @@ def open_log_file_external(filepath: str) -> tuple:
     """Opens the active diagnostic log file (or its directory) in the OS default viewer."""
     target = filepath
     if not target or not os.path.exists(target):
-        default_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+        default_dir = debug_logger._default_log_dir()
         if os.path.isdir(default_dir):
             target = default_dir
         else:

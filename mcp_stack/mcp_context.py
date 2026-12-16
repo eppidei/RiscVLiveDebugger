@@ -20,13 +20,13 @@ import subprocess
 import threading
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
-from elf_dwarf import (
+from core.elf_dwarf import (
     _extract_elf_sections,
     get_dwarf_type_size,
     parse_elf_file,
     plan_c_expression,
 )
-from ocd_backend import (
+from core.ocd_backend import (
     AUTO_HART_LABEL,
     OpenOCDSession,
     build_openocd_command,
@@ -46,7 +46,7 @@ from ocd_backend import (
     set_hart_event_callback,
     set_requested_target_hart,
 )
-from mcp_support import (
+from mcp_stack.mcp_support import (
     C_KEYWORDS,
     WritePolicy,
     format_c_type,
@@ -314,6 +314,8 @@ class DebuggerContextBase:
                         ocd.send(f"targets {{{prev_eff}}}")
                     except Exception:
                         pass
+                elif not prev_eff:
+                    clear_openocd_target_cache()
             if ocd is not None:
                 ocd.__exit__(None, None, None)
 
@@ -549,13 +551,17 @@ class DebuggerContextBase:
             return abs_f
 
         bname = os.path.basename(norm_hint)
-        search_dirs = list(self.source_roots)
+        walk_dirs = list(self.source_roots)
         if self.elf_info.get("filepath"):
             elf_dir = os.path.dirname(os.path.abspath(self.elf_info["filepath"]))
-            search_dirs.extend([elf_dir, os.path.abspath(os.path.join(elf_dir, ".."))])
-        search_dirs.append(os.getcwd())
+            walk_dirs.extend([elf_dir, os.path.abspath(os.path.join(elf_dir, ".."))])
 
-        for root in search_dirs:
+        cwd_dir = os.getcwd()
+        direct_only_dirs = [cwd_dir] if walk_dirs else []
+        if not walk_dirs:
+            walk_dirs.append(cwd_dir)
+
+        for root in walk_dirs + direct_only_dirs:
             if not root or not os.path.isdir(root):
                 continue
             for cand_p in (os.path.join(root, file_hint), os.path.join(root, bname)):
@@ -563,8 +569,18 @@ class DebuggerContextBase:
                     abs_f = os.path.abspath(cand_p)
                     self._source_file_cache[norm_hint] = abs_f
                     return abs_f
-            for dirpath, dirnames, filenames in os.walk(root):
-                dirnames[:] = [d for d in dirnames if not d.startswith(".") and d != "__pycache__"][:30]
+
+        for root in walk_dirs:
+            if not root or not os.path.isdir(root):
+                continue
+            abs_root = os.path.abspath(root)
+            root_depth = abs_root.rstrip("\\/").count(os.sep)
+            for dirpath, dirnames, filenames in os.walk(abs_root):
+                cur_depth = dirpath.rstrip("\\/").count(os.sep) - root_depth
+                if cur_depth >= 4:
+                    dirnames[:] = []
+                else:
+                    dirnames[:] = [d for d in dirnames if not d.startswith(".") and d != "__pycache__"][:30]
                 if bname in filenames and norm_hint.endswith(bname):
                     cand = os.path.abspath(os.path.join(dirpath, bname))
                     self._source_file_cache[norm_hint] = cand

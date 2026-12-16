@@ -7,9 +7,9 @@ import re
 import tkinter as tk
 import customtkinter as ctk
 
-from elf_expr_planner import _ExprParser, _tokenize_c_expr, inspect_dwarf_qualifiers, unwrap_dwarf_type
-from ocd_logger import debug_logger
-from symbol_safety import (
+from core.elf_expr_planner import _ExprParser, _tokenize_c_expr, inspect_dwarf_qualifiers, unwrap_dwarf_type
+from core.ocd_logger import debug_logger
+from core.symbol_safety import (
     COLOR_ADVISORY,
     COLOR_SAFE,
     COLOR_UNVERIFIED,
@@ -294,55 +294,62 @@ class SymbolAutocomplete:
             return "No .elf/.map symbols loaded (raw 0x hex allowed)", []
 
         ql = raw.lower()
-        scored = []
-        all_items = []
+        pre_matched = []
+        fallback_syms = []
 
         for sym, addr in allowed_vars.items():
-            t_ref = var_types.get(sym)
+            sl = sym.lower()
+            if show_all_fallback and not ql.startswith("0x"):
+                fallback_syms.append((sl, sym, addr))
+            if not ql:
+                pre_matched.append((2, sl, sym, addr))
+                continue
+            if ql.startswith("0x"):
+                if addr.lower().startswith(ql):
+                    pre_matched.append((0, sl, sym, addr))
+                continue
+            if sym == raw:
+                rank = 0
+            elif sl == ql:
+                rank = 1
+            elif sym.startswith(raw):
+                rank = 2
+            elif sl.startswith(ql):
+                rank = 3
+            elif f"_{ql}" in sl:
+                rank = 4
+            elif ql in sl:
+                rank = 5
+            else:
+                continue
+            pre_matched.append((rank, sl, sym, addr))
+
+        def _expand_sym(sym_k: str, addr_k: str):
+            t_ref = var_types.get(sym_k)
             t_unw, _ = unwrap_dwarf_type(types, t_ref) if (types and t_ref is not None) else (None, None)
             t_disp = _describe_dwarf_type(types, t_ref) if (types and t_ref is not None) else ""
-
-            cand_entries = self._format_var_candidate_entries(
-                sym, addr, t_ref, t_unw, t_disp, types, has_dwarf, allow_ptr
+            return self._format_var_candidate_entries(
+                sym_k, addr_k, t_ref, t_unw, t_disp, types, has_dwarf, allow_ptr
             )
-            for entry_item in cand_entries:
-                all_items.append((sym.lower(), entry_item))
-                if not ql:
-                    scored.append((2, sym.lower(), entry_item))
-                    continue
 
-                sl = sym.lower()
-                al = addr.lower()
-                if ql.startswith("0x"):
-                    if al.startswith(ql):
-                        scored.append((0, sl, entry_item))
-                    continue
+        if not pre_matched and show_all_fallback and not ql.startswith("0x"):
+            fallback_syms.sort(key=lambda x: x[0])
+            cands = []
+            for _, sym_k, addr_k in fallback_syms:
+                cands.extend(_expand_sym(sym_k, addr_k))
+                if len(cands) >= self.MAX_POPUP_ITEMS:
+                    break
+            return f"RAM Variables ({len(allowed_vars)} loaded) — ↑↓ • Tab/Enter", cands[: self.MAX_POPUP_ITEMS]
 
-                if sym == raw:
-                    rank = 0
-                elif sl == ql:
-                    rank = 1
-                elif sym.startswith(raw):
-                    rank = 2
-                elif sl.startswith(ql):
-                    rank = 3
-                elif f"_{ql}" in sl:
-                    rank = 4
-                elif ql in sl:
-                    rank = 5
-                else:
-                    continue
-                scored.append((rank, sl, entry_item))
-
-        if not scored and show_all_fallback and not ql.startswith("0x"):
-            all_items.sort(key=lambda x: x[0])
-            cands = [it for _, it in all_items[: self.MAX_POPUP_ITEMS]]
-            return f"RAM Variables ({len(allowed_vars)} loaded) — ↑↓ • Tab/Enter", cands
-
-        scored.sort(key=lambda x: (x[0], len(x[1]), x[1]))
-        cands = [it for _, _, it in scored[: self.MAX_POPUP_ITEMS]]
-        hdr = f"RAM Variables ({len(scored)} match{'es' if len(scored) != 1 else ''}) — ↑↓ • Tab/Enter"
-        return hdr, cands
+        pre_matched.sort(key=lambda x: (x[0], len(x[1]), x[1]))
+        total_matches = len(pre_matched)
+        cands = []
+        for _, _, sym_k, addr_k in pre_matched:
+            cands.extend(_expand_sym(sym_k, addr_k))
+            if len(cands) >= self.MAX_POPUP_ITEMS:
+                break
+        hdr = f"RAM Variables ({total_matches} match{'es' if total_matches != 1 else ''}) — ↑↓ • Tab/Enter"
+        return hdr, cands[: self.MAX_POPUP_ITEMS]
 
     def _format_var_candidate_entries(
         self, sym: str, addr: str, t_ref, t_unw: dict, t_disp: str, types: dict, has_dwarf: bool, allow_ptr: bool
@@ -1008,6 +1015,20 @@ class SymbolAutocomplete:
             except Exception:
                 pass
             self._popup_win = None
+        tip_obj = getattr(self, "_tip_obj", None)
+        if tip_obj is not None:
+            if hasattr(tip_obj, "cleanup"):
+                try:
+                    tip_obj.cleanup()
+                except Exception:
+                    pass
+            tooltips_list = getattr(self.app, "_tooltips", None)
+            if isinstance(tooltips_list, list):
+                try:
+                    tooltips_list.remove(tip_obj)
+                except ValueError:
+                    pass
+            self._tip_obj = None
 
 
 __all__ = ["SymbolAutocomplete", "validate_symbol_input"]

@@ -1,10 +1,11 @@
 # widgets_base.py
+import math
 import struct
 import tkinter as tk
 import customtkinter as ctk
 
-from ocd_backend import resolve_array_or_symbol, resolve_c_address_plan
-from ocd_logger import debug_logger
+from core.ocd_backend import resolve_array_or_symbol, resolve_c_address_plan
+from core.ocd_logger import debug_logger
 
 debug_logger.register_module("widgets_base", __file__)
 
@@ -76,7 +77,9 @@ def format_monitor_word(
     val = word - (1 << bits) if (is_signed and (word & (1 << (bits - 1)))) else word
     if frac_bits > 0:
         num = val / (1 << frac_bits)
-        return f"{num:.6f}".rstrip("0").rstrip(".") or "0"
+        decimals = min(10, max(6, int(math.ceil(frac_bits * math.log10(2)))))
+        s = f"{num:.{decimals}f}".rstrip("0").rstrip(".")
+        return "0" if s in ("", "-0") else s
     return str(val)
 
 
@@ -701,6 +704,7 @@ class BaseWidget(ctk.CTkFrame):
             self._tile_h = int(h)
         self.configure(width=self._tile_w, height=self._tile_h)
         self._lift_handles()
+        self._check_orientation()
         self._on_viewport_configure()
         self._update_canvas_height(allow_shrink=True)
 
@@ -809,6 +813,7 @@ class BaseWidget(ctk.CTkFrame):
             self._tile_h = int(state["h"])
             self.configure(width=self._tile_w, height=self._tile_h)
         self._lift_handles()
+        self._check_orientation()
         self._update_canvas_height(allow_shrink=True)
         self.after(20, self._on_viewport_configure)
 

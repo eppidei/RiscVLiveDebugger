@@ -1,15 +1,20 @@
 # ocd_backend.py
-import base64
 import bisect
+import glob
 import os
 import re
 import shlex
+import shutil
 import socket
+import struct
 import subprocess
-import time
+import tempfile
 import threading
+import time
 from collections import deque
-from ocd_logger import debug_logger, spawn_console_viewer_window
+
+from core.elf_dwarf import plan_c_expression, read_elf_insn_word
+from core.ocd_logger import debug_logger, spawn_console_viewer_window
 
 debug_logger.register_module("ocd_backend", __file__)
 
@@ -25,6 +30,37 @@ _RESOLVED_TARGET_HART = None      # Most recently verified active OpenOCD target
 _KNOWN_TARGETS = []               # Ordered list of OpenOCD `target names`
 _TARGET_STATES = {}               # Cached {target_name: state_str}
 _HART_EVENT_CB = None             # Optional GUI callback: fn(event_dict)
+_TARGET_CACHE_LOCK = threading.RLock()
+
+_OCD_HEX_DUMP_LINE_RE = re.compile(r"^\s*0x[0-9a-fA-F]+\s*:\s*(.+)$")
+_OCD_SCALAR_WORD_RE = re.compile(r"^\s*0x[0-9a-fA-F]+\s*:\s*([0-9a-fA-F]+)\b", re.MULTILINE)
+
+
+def parse_ocd_scalar_word(resp: str):
+    """Extracts the first hex word from an OpenOCD 'mdw/mdh/mdb' dump line ('0xADDR: HEX').
+    Rejects 'Error: Failed...' lines so English words like 'Failed' never parse as 0xFA.
+    """
+    if not resp:
+        return None
+    m = _OCD_SCALAR_WORD_RE.search(resp)
+    return int(m.group(1), 16) if m else None
+
+
+def parse_ocd_dump_words(resp: str) -> list:
+    """Extracts all hex words from OpenOCD 'mdw/mdh/mdb' dump lines ('0xADDR: WORD0 WORD1 ...')."""
+    words = []
+    if not resp:
+        return words
+    for line in resp.splitlines():
+        m = _OCD_HEX_DUMP_LINE_RE.match(line)
+        if not m:
+            continue
+        for tok in m.group(1).split():
+            if re.fullmatch(r"(?:0[xX])?[0-9a-fA-F]+", tok):
+                words.append(int(tok, 16))
+            else:
+                break
+    return words
 
 
 def set_active_elf_info(elf_info: dict):
@@ -68,34 +104,39 @@ def set_requested_target_hart(hart_spec: str) -> str:
     """Sets the global target hart preference ('auto', target name, or hart index)."""
     global _REQUESTED_TARGET_HART, _PINNED_TARGET_NAME
     norm = normalize_hart_spec(hart_spec)
-    if norm != _REQUESTED_TARGET_HART:
-        _PINNED_TARGET_NAME = None
-    _REQUESTED_TARGET_HART = norm
-    if norm == "auto":
-        _PINNED_TARGET_NAME = None
-    return _REQUESTED_TARGET_HART
+    with _TARGET_CACHE_LOCK:
+        if norm != _REQUESTED_TARGET_HART:
+            _PINNED_TARGET_NAME = None
+        _REQUESTED_TARGET_HART = norm
+        if norm == "auto":
+            _PINNED_TARGET_NAME = None
+        return _REQUESTED_TARGET_HART
 
 
 def get_requested_target_hart() -> str:
-    return _REQUESTED_TARGET_HART
+    with _TARGET_CACHE_LOCK:
+        return _REQUESTED_TARGET_HART
 
 
 def get_effective_target_hart() -> str:
     """Returns the currently verified OpenOCD target name (or '' if offline/unknown)."""
-    return _PINNED_TARGET_NAME or _RESOLVED_TARGET_HART or ""
+    with _TARGET_CACHE_LOCK:
+        return _PINNED_TARGET_NAME or _RESOLVED_TARGET_HART or ""
 
 
 def get_known_targets() -> list:
-    return list(_KNOWN_TARGETS)
+    with _TARGET_CACHE_LOCK:
+        return list(_KNOWN_TARGETS)
 
 
 def clear_openocd_target_cache():
     """Clears live discovered target cache on OpenOCD stop/restart while keeping user preference."""
     global _PINNED_TARGET_NAME, _RESOLVED_TARGET_HART
-    _PINNED_TARGET_NAME = None
-    _RESOLVED_TARGET_HART = None
-    _KNOWN_TARGETS.clear()
-    _TARGET_STATES.clear()
+    with _TARGET_CACHE_LOCK:
+        _PINNED_TARGET_NAME = None
+        _RESOLVED_TARGET_HART = None
+        _KNOWN_TARGETS.clear()
+        _TARGET_STATES.clear()
 
 
 def _is_ocd_target_error(resp: str) -> bool:
@@ -105,7 +146,8 @@ def _is_ocd_target_error(resp: str) -> bool:
     return any(
         k in low
         for k in (
-            "unknown",
+            "unknown command",
+            "unknown target",
             "invalid target",
             "invalid command",
             "could not be found",
@@ -217,58 +259,67 @@ def _sync_target_hart_on_session(ocd, force_probe: bool = False, emit_event: boo
     """
     global _REQUESTED_TARGET_HART, _PINNED_TARGET_NAME, _RESOLVED_TARGET_HART
 
-    req = _REQUESTED_TARGET_HART
+    with _TARGET_CACHE_LOCK:
+        req = _REQUESTED_TARGET_HART
+        pinned = _PINNED_TARGET_NAME
+        resolved = _RESOLVED_TARGET_HART
+        cached_targets = list(_KNOWN_TARGETS)
+        cached_states = dict(_TARGET_STATES)
+        has_cb = _HART_EVENT_CB is not None
 
     # Fast path 1: Auto mode once targets are already known (or headless without GUI callback)
     if not force_probe and req == "auto":
-        if _KNOWN_TARGETS or _HART_EVENT_CB is None:
+        if cached_targets or not has_cb:
             return {
                 "ok": True,
                 "event": "cached",
                 "mode": "auto",
                 "requested_hart": "auto",
-                "active_hart": _RESOLVED_TARGET_HART or "",
-                "state": _TARGET_STATES.get(_RESOLVED_TARGET_HART or "", ""),
-                "targets": list(_KNOWN_TARGETS),
-                "states": dict(_TARGET_STATES),
+                "active_hart": resolved or "",
+                "state": cached_states.get(resolved or "", ""),
+                "targets": cached_targets,
+                "states": cached_states,
                 "fallback": False,
                 "failed_hart": None,
             }
 
     # Fast path 2: Pinned mode with an already-verified target name
-    if not force_probe and req != "auto" and _PINNED_TARGET_NAME:
-        resp = ocd.send(f"targets {{{_PINNED_TARGET_NAME}}}")
+    if not force_probe and req != "auto" and pinned:
+        resp = ocd.send(f"targets {{{pinned}}}")
         if not _is_ocd_target_error(resp):
             return {
                 "ok": True,
                 "event": "cached",
                 "mode": "pinned",
                 "requested_hart": req,
-                "active_hart": _PINNED_TARGET_NAME,
-                "state": _TARGET_STATES.get(_PINNED_TARGET_NAME, ""),
-                "targets": list(_KNOWN_TARGETS),
-                "states": dict(_TARGET_STATES),
+                "active_hart": pinned,
+                "state": cached_states.get(pinned, ""),
+                "targets": cached_targets,
+                "states": cached_states,
                 "fallback": False,
                 "failed_hart": None,
             }
         # Stale target list (e.g. OpenOCD restarted with a different .cfg) -> full probe below
-        _PINNED_TARGET_NAME = None
+        with _TARGET_CACHE_LOCK:
+            if _PINNED_TARGET_NAME == pinned:
+                _PINNED_TARGET_NAME = None
 
     names, cur_name, states = _query_targets_on_session(ocd)
-    _KNOWN_TARGETS[:] = names
-    _TARGET_STATES.clear()
-    _TARGET_STATES.update(states)
 
     if req == "auto":
-        _PINNED_TARGET_NAME = None
         active = cur_name or (names[0] if names else "")
         cur_st = (ocd.send("[target current] curstate") or "").strip().lower()
         if _is_ocd_target_error(cur_st):
             cur_st = ""
         if active and cur_st:
             states[active] = cur_st
-            _TARGET_STATES[active] = cur_st
-        _RESOLVED_TARGET_HART = active
+        with _TARGET_CACHE_LOCK:
+            _KNOWN_TARGETS[:] = names
+            _TARGET_STATES.clear()
+            _TARGET_STATES.update(states)
+            if _REQUESTED_TARGET_HART == "auto":
+                _PINNED_TARGET_NAME = None
+                _RESOLVED_TARGET_HART = active
         evt = {
             "ok": True,
             "event": "synced",
@@ -290,14 +341,18 @@ def _sync_target_hart_on_session(ocd, force_probe: bool = False, emit_event: boo
                 switch_ok = True
 
         if switch_ok:
-            _PINNED_TARGET_NAME = matched
-            _RESOLVED_TARGET_HART = matched
             cur_st = (ocd.send("[target current] curstate") or "").strip().lower()
             if _is_ocd_target_error(cur_st):
                 cur_st = ""
             if cur_st:
                 states[matched] = cur_st
-                _TARGET_STATES[matched] = cur_st
+            with _TARGET_CACHE_LOCK:
+                _KNOWN_TARGETS[:] = names
+                _TARGET_STATES.clear()
+                _TARGET_STATES.update(states)
+                if _REQUESTED_TARGET_HART == req:
+                    _PINNED_TARGET_NAME = matched
+                _RESOLVED_TARGET_HART = matched
             evt = {
                 "ok": True,
                 "event": "synced",
@@ -313,18 +368,22 @@ def _sync_target_hart_on_session(ocd, force_probe: bool = False, emit_event: boo
         else:
             # Graceful fallback: requested hart/index is not present on target
             failed_req = req
-            _REQUESTED_TARGET_HART = "auto"
-            _PINNED_TARGET_NAME = None
             active = (ocd.send("target current") or "").strip()
             if _is_ocd_target_error(active) or not active:
                 active = cur_name or (names[0] if names else "")
-            _RESOLVED_TARGET_HART = active
             cur_st = (ocd.send("[target current] curstate") or "").strip().lower()
             if _is_ocd_target_error(cur_st):
                 cur_st = ""
             if active and cur_st:
                 states[active] = cur_st
-                _TARGET_STATES[active] = cur_st
+            with _TARGET_CACHE_LOCK:
+                _KNOWN_TARGETS[:] = names
+                _TARGET_STATES.clear()
+                _TARGET_STATES.update(states)
+                if _REQUESTED_TARGET_HART == failed_req:
+                    _REQUESTED_TARGET_HART = "auto"
+                    _PINNED_TARGET_NAME = None
+                _RESOLVED_TARGET_HART = active
             evt = {
                 "ok": True,
                 "event": "fallback",
@@ -338,9 +397,10 @@ def _sync_target_hart_on_session(ocd, force_probe: bool = False, emit_event: boo
                 "failed_hart": failed_req,
             }
 
-    if emit_event and _HART_EVENT_CB is not None:
+    cb = _HART_EVENT_CB
+    if emit_event and cb is not None:
         try:
-            _HART_EVENT_CB(evt)
+            cb(evt)
         except Exception:
             pass
     return evt
@@ -419,14 +479,22 @@ class OpenOCDSession:
             command = "[target current] curstate"
 
         t0 = time.perf_counter()
+        cmd_low = command.strip().lower()
         try:
             self.sock.sendall(command.encode("utf-8") + b"\x1a")
-            resp = b""
-            while b"\x1a" not in resp:
-                chunk = self.sock.recv(1024)
+            chunks = []
+            got_terminator = False
+            while True:
+                chunk = self.sock.recv(4096)
                 if not chunk:
                     break
-                resp += chunk
+                chunks.append(chunk)
+                if b"\x1a" in chunk:
+                    got_terminator = True
+                    break
+            if not got_terminator and cmd_low not in ("shutdown", "exit"):
+                raise ConnectionError("OpenOCD closed TCL socket unexpectedly before command completed.")
+            resp = b"".join(chunks)
         except Exception as exc:
             dt_ms = (time.perf_counter() - t0) * 1000.0
             debug_logger.log_tcl_transaction(
@@ -614,64 +682,6 @@ def start_openocd_console(
     cfg_path: str,
     extra_cmds: str = "",
     jtag_speed_khz=None,
-):
-    """Spawns OpenOCD in a visible console window with pre-CFG overrides and post-CFG JTAG speed."""
-    cmd_list, work_dir, err, _ = build_openocd_command(
-        exe_path=exe_path,
-        cfg_path=cfg_path,
-        extra_cmds=extra_cmds,
-        jtag_speed_khz=jtag_speed_khz,
-    )
-    if err:
-        raise ValueError(err)
-
-    if os.name == "nt":
-        def _ps_quote(val: str) -> str:
-            return "'" + val.replace("'", "''") + "'"
-
-        exe_ps = _ps_quote(cmd_list[0])
-        args_ps = ", ".join(_ps_quote(a) for a in cmd_list[1:])
-        disp_cmd = subprocess.list2cmdline(cmd_list).replace("'", "''")
-
-        ps_script = (
-            "$ErrorActionPreference = 'Continue'; "
-            "$host.UI.RawUI.WindowTitle = 'OpenOCD Live Console'; "
-            f"$ocdExe = {exe_ps}; "
-            f"$ocdArgs = @({args_ps}); "
-            f"Write-Host '[Launch] {disp_cmd}' -ForegroundColor DarkGray; "
-            "& $ocdExe @ocdArgs 2>&1 | ForEach-Object { "
-            "if ($_ -is [System.Management.Automation.ErrorRecord]) { "
-            "$line = $_.Exception.Message; "
-            "$isLaunchErr = ($_.FullyQualifiedErrorId -notlike 'NativeCommandError*') "
-            "} else { "
-            "$line = [string]$_; "
-            "$isLaunchErr = $false "
-            "}; "
-            "if ($null -ne $line) { "
-            "if ($isLaunchErr -or ($line -match 'Error')) { Write-Host $line -ForegroundColor Red } "
-            "elseif ($line -match 'Warn') { Write-Host $line -ForegroundColor Yellow } "
-            "elseif ($line -match 'Info') { Write-Host $line -ForegroundColor Cyan } "
-            "else { Write-Host $line -ForegroundColor Gray } "
-            "} }"
-        )
-        encoded = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
-        ps_cmd = [
-            "powershell",
-            "-NoLogo",
-            "-NoProfile",
-            "-NoExit",
-            "-EncodedCommand",
-            encoded,
-        ]
-        return subprocess.Popen(ps_cmd, cwd=work_dir, creationflags=subprocess.CREATE_NEW_CONSOLE)
-
-    return subprocess.Popen(cmd_list, cwd=work_dir)
-
-def start_openocd_console(
-    exe_path: str,
-    cfg_path: str,
-    extra_cmds: str = "",
-    jtag_speed_khz=None,
     show_console: bool = True,
 ):
     """Spawns openocd.exe directly (no cmd.exe/PowerShell) and streams output to logger + ANSI console."""
@@ -776,6 +786,10 @@ def stop_openocd_console(proc):
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
+                try:
+                    p.wait(timeout=1.0)
+                except Exception:
+                    pass
     else:
         try:
             proc.terminate()
@@ -783,6 +797,13 @@ def stop_openocd_console(proc):
         except Exception:
             try:
                 proc.kill()
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+    for stream in (getattr(proc, "stdout", None), getattr(viewer, "stdin", None) if viewer is not None else None):
+        if stream is not None:
+            try:
+                stream.close()
             except Exception:
                 pass
 
@@ -851,9 +872,14 @@ def parse_map_file(filepath: str):
     pending_sub_kind = None
 
     ignored_prefixes = (
-        "__", "_start", "_end", "_edata", "_fbss", "_sdata", "_etext",
-        "_heap", "_stack", "_impure", "_global_impure", "_ctype_",
+        "__", "_impure", "_global_impure", "_ctype_",
     )
+    ignored_exact = {
+        "_start", "_end", "_edata", "_fbss", "_ebss", "_sbss", "_sdata",
+        "_sidata", "_etext", "_stext", "_srodata", "_erodata", "_sinit",
+        "_einit", "_heap", "_stack", "_estack", "_sstack", "_gp",
+        "gp", "end", "edata", "etext",
+    }
     ignored_subsections = {"unlikely", "exit", "startup", "hot", "stub"}
 
     def classify_section(sec_str):
@@ -900,7 +926,7 @@ def parse_map_file(filepath: str):
                 if m_sub.group(2) and m_sub.group(3):
                     addr_int = int(m_sub.group(2), 16)
                     size_int = int(m_sub.group(3), 16)
-                    if addr_int > 0 and size_int > 0 and sub_sym and not sub_sym.startswith(ignored_prefixes):
+                    if addr_int > 0 and size_int > 0 and sub_sym and sub_sym not in ignored_exact and not sub_sym.startswith(ignored_prefixes):
                         norm_addr = f"0x{addr_int:08X}"
                         symbol_table[sub_sym] = norm_addr
                         if kind == "func":
@@ -919,7 +945,7 @@ def parse_map_file(filepath: str):
                 if m_wrap:
                     addr_int = int(m_wrap.group(1), 16)
                     size_int = int(m_wrap.group(2), 16)
-                    if addr_int > 0 and size_int > 0 and not pending_sub_sym.startswith(ignored_prefixes):
+                    if addr_int > 0 and size_int > 0 and pending_sub_sym not in ignored_exact and not pending_sub_sym.startswith(ignored_prefixes):
                         norm_addr = f"0x{addr_int:08X}"
                         symbol_table[pending_sub_sym] = norm_addr
                         if pending_sub_kind == "func":
@@ -935,7 +961,7 @@ def parse_map_file(filepath: str):
             m_sym = re.match(r"^\s+(0x[0-9a-fA-F]+)\s+([a-zA-Z_]\w*)$", line)
             if m_sym:
                 addr_str, sym_name = m_sym.group(1), m_sym.group(2)
-                if sym_name.startswith(ignored_prefixes):
+                if sym_name in ignored_exact or sym_name.startswith(ignored_prefixes):
                     continue
                 addr_int = int(addr_str, 16)
                 if addr_int == 0:
@@ -949,9 +975,8 @@ def parse_map_file(filepath: str):
                 elif kind == "var":
                     var_symbols[sym_name] = norm_addr
 
-    if not var_symbols:
+    if not var_symbols and not func_symbols:
         var_symbols.update(symbol_table)
-    if not func_symbols:
         func_symbols.update(symbol_table)
 
     return symbol_table, var_symbols, func_symbols
@@ -991,7 +1016,7 @@ def parse_lst_file_detailed(filepath: str):
                 pending_src_lines.clear()
                 continue
 
-            m_fn = re.match(r"^([0-9a-fA-F]{4,16})\s+<([^>]+)>:$", stripped)
+            m_fn = re.match(r"^([0-9a-fA-F]{1,16})\s+<([^>]+)>:$", stripped)
             if m_fn:
                 fn_addr = int(m_fn.group(1), 16)
                 current_func = m_fn.group(2)
@@ -1009,7 +1034,7 @@ def parse_lst_file_detailed(filepath: str):
                 continue
 
             m_inst = re.match(
-                r"^\s*([0-9a-fA-F]{4,16}):\s+([0-9a-fA-F]{4,8})(?:\s+(.*))?$",
+                r"^\s*([0-9a-fA-F]{1,16}):\s+([0-9a-fA-F]{4,8})(?:\s+(.*))?$",
                 line,
             )
             if m_inst:
@@ -1051,32 +1076,6 @@ def parse_lst_file_detailed(filepath: str):
     return lst_table, addr_to_line, lst_meta
 
 
-def parse_lst_file_with_addrs(filepath: str):
-    """Returns (lst_table, addr_to_line) and caches detailed .lst metadata for execution previews."""
-    lst_table, addr_to_line, _ = parse_lst_file_detailed(filepath)
-    return lst_table, addr_to_line
-
-
-def parse_lst_file(filepath: str):
-    """Backwards-compatible wrapper returning lst_table: {'filename.c:line': '0x80001234'}."""
-    lst_table, _, _ = parse_lst_file_detailed(filepath)
-    return lst_table
-
-
-def _lookup_base_symbol_or_hex(name: str, symbol_table: dict, var_symbols: dict, func_symbols: dict):
-    """Resolves a base C symbol name or hex literal to a canonical '0xXXXXXXXX' address string."""
-    if var_symbols and name in var_symbols:
-        return var_symbols[name]
-    if symbol_table and name in symbol_table:
-        return symbol_table[name]
-    if func_symbols and name in func_symbols:
-        return func_symbols[name]
-
-    if re.fullmatch(r"0[xX][0-9a-fA-F]+|\d[0-9a-fA-F]*|[0-9a-fA-F]{8,}", name):
-        return f"0x{int(name, 16):08X}"
-    return None
-
-
 def resolve_c_address_plan(
     expr: str,
     symbol_table: dict,
@@ -1086,8 +1085,6 @@ def resolve_c_address_plan(
     lst_table: dict = None,
 ):
     """Compiles C scalar, array, struct.field, *ptr, and ptr->field expressions."""
-    from elf_dwarf import plan_c_expression
-
     return plan_c_expression(
         expr,
         symbol_table=symbol_table,
@@ -1151,21 +1148,31 @@ def read_riscv_reg(ocd, reg_name: str):
     return None
 
 
-def decode_riscv_insn_details(insn: int, insn_len: int, pc_int: int) -> dict:
+def _current_xlen_bits(pc_int: int = 0) -> int:
+    addr_sz = (_LAST_ELF_INFO or {}).get("addr_size")
+    if addr_sz == 8 or (isinstance(pc_int, int) and pc_int > 0xFFFFFFFF):
+        return 64
+    return 32
+
+
+def decode_riscv_insn_details(insn: int, insn_len: int, pc_int: int, xlen: int = None) -> dict:
     """
-    Decodes an RV32IMC 16-bit or 32-bit instruction word into control-flow metadata:
+    Decodes an RV32IMC / RV64IMC 16-bit or 32-bit instruction word into control-flow metadata:
       {'kind': 'call'|'return'|'branch'|'jump'|'other', 'mnemonic': str, 'target_pc': int|None}
     """
     if insn is None:
         return {"kind": "other", "mnemonic": "unknown", "target_pc": None}
+
+    eff_xlen = xlen if xlen in (32, 64) else _current_xlen_bits(pc_int)
+    pc_mask = (1 << eff_xlen) - 1
 
     if insn_len == 2:
         hw0 = insn & 0xFFFF
         op = hw0 & 0x3
         funct3 = (hw0 >> 13) & 0x7
 
-        # Quadrant 01: C.JAL (001 on RV32), C.J (101), C.BEQZ (110), C.BNEZ (111)
-        if op == 0x1 and funct3 in (0x1, 0x5):
+        # Quadrant 01: C.JAL (001 on RV32 ONLY; C.ADDIW on RV64!), C.J (101), C.BEQZ (110), C.BNEZ (111)
+        if op == 0x1 and (funct3 == 0x5 or (funct3 == 0x1 and eff_xlen == 32)):
             cj_imm = (
                 (((hw0 >> 12) & 0x1) << 11)
                 | (((hw0 >> 8) & 0x1) << 10)
@@ -1178,11 +1185,10 @@ def decode_riscv_insn_details(insn: int, insn_len: int, pc_int: int) -> dict:
             )
             if (hw0 >> 12) & 0x1:
                 cj_imm -= 1 << 12
-            target = (pc_int + cj_imm) & 0xFFFFFFFF
-            if funct3 == 0x1 and pc_int <= 0xFFFFFFFF:
+            target = (pc_int + cj_imm) & pc_mask
+            if funct3 == 0x1:
                 return {"kind": "call", "mnemonic": f"c.jal 0x{target:08X}", "target_pc": target}
-            if funct3 == 0x5:
-                return {"kind": "jump", "mnemonic": f"c.j 0x{target:08X}", "target_pc": target}
+            return {"kind": "jump", "mnemonic": f"c.j 0x{target:08X}", "target_pc": target}
 
         if op == 0x1 and funct3 in (0x6, 0x7):
             cb_imm = (
@@ -1194,7 +1200,7 @@ def decode_riscv_insn_details(insn: int, insn_len: int, pc_int: int) -> dict:
             )
             if (hw0 >> 12) & 0x1:
                 cb_imm -= 1 << 9
-            target = (pc_int + cb_imm) & 0xFFFFFFFF
+            target = (pc_int + cb_imm) & pc_mask
             rs1_p = 8 + ((hw0 >> 7) & 0x7)
             b_mn = "c.beqz" if funct3 == 0x6 else "c.bnez"
             return {"kind": "branch", "mnemonic": f"{b_mn} x{rs1_p}, 0x{target:08X}", "target_pc": target}
@@ -1230,7 +1236,7 @@ def decode_riscv_insn_details(insn: int, insn_len: int, pc_int: int) -> dict:
         j_imm = (imm20 << 20) | (imm19_12 << 12) | (imm11 << 11) | (imm10_1 << 1)
         if imm20:
             j_imm -= 1 << 21
-        target = (pc_int + j_imm) & 0xFFFFFFFF
+        target = (pc_int + j_imm) & pc_mask
         if rd in (1, 5):
             return {"kind": "call", "mnemonic": f"jal ra, 0x{target:08X}", "target_pc": target}
         if rd == 0:
@@ -1257,7 +1263,7 @@ def decode_riscv_insn_details(insn: int, insn_len: int, pc_int: int) -> dict:
         b_imm = (imm12 << 12) | (imm11 << 11) | (imm10_5 << 5) | (imm4_1 << 1)
         if imm12:
             b_imm -= 1 << 13
-        target = (pc_int + b_imm) & 0xFFFFFFFF
+        target = (pc_int + b_imm) & pc_mask
         b_names = {0: "beq", 1: "bne", 4: "blt", 5: "bge", 6: "bltu", 7: "bgeu"}
         b_mn = b_names.get(funct3, "branch")
         return {"kind": "branch", "mnemonic": f"{b_mn} x{rs1}, x{rs2}, 0x{target:08X}", "target_pc": target}
@@ -1285,13 +1291,7 @@ def fetch_riscv_insn_at_pc(ocd, pc_int: int):
     Returns (insn_word, insn_len_bytes, kind).
     """
     resp = ocd.send(f"mdh 0x{pc_int:08X} 2")
-    halfwords = []
-    for line in (resp or "").splitlines():
-        if ":" in line:
-            rhs = line.split(":", 1)[1].strip()
-            for tok in rhs.split():
-                if re.fullmatch(r"[0-9a-fA-F]{1,4}", tok):
-                    halfwords.append(int(tok, 16))
+    halfwords = [w & 0xFFFF for w in parse_ocd_dump_words(resp)]
 
     if not halfwords:
         return None, 4, "other"
@@ -1303,8 +1303,8 @@ def fetch_riscv_insn_at_pc(ocd, pc_int: int):
 
     if len(halfwords) < 2:
         resp2 = ocd.send(f"mdh 0x{(pc_int + 2):08X} 1")
-        m2 = re.search(r":\s*([0-9a-fA-F]{1,4})", resp2 or "")
-        hw1 = int(m2.group(1), 16) if m2 else 0
+        w2 = parse_ocd_scalar_word(resp2)
+        hw1 = (w2 & 0xFFFF) if w2 is not None else 0
     else:
         hw1 = halfwords[1] & 0xFFFF
 
@@ -1447,13 +1447,14 @@ def inspect_halted_execution_context(
             return f"0x{addr:08X} ({fn_tag})"
         return f"0x{addr:08X}"
 
+    pc_mask = (1 << _current_xlen_bits(pc_int)) - 1
     next_over_pc = None
     next_into_pc = None
 
     # 1. Instruction-level preview (no .lst line mapped at current PC)
     if not line_key or not sorted_addrs:
         if kind == "call":
-            ret_pc = (pc_int + insn_len) & 0xFFFFFFFF
+            ret_pc = (pc_int + insn_len) & pc_mask
             callee_pc = dec["target_pc"]
             next_over_pc = ret_pc
             next_into_pc = callee_pc
@@ -1464,7 +1465,7 @@ def inspect_halted_execution_context(
             next_into_pc = ra_int
             preview = f"Return -> {_describe_target(ra_int)} [via RA]" if ra_int else "Return -> caller [via RA]"
         elif kind == "branch":
-            ft_pc = (pc_int + insn_len) & 0xFFFFFFFF
+            ft_pc = (pc_int + insn_len) & pc_mask
             bt_pc = dec["target_pc"]
             preview = f"Branch -> fall-through {_describe_target(ft_pc)} or jump {_describe_target(bt_pc)}"
         elif kind == "jump":
@@ -1473,7 +1474,7 @@ def inspect_halted_execution_context(
             next_into_pc = jt_pc
             preview = f"Jump -> {_describe_target(jt_pc)}" if jt_pc else "Indirect Jump -> register target"
         else:
-            ft_pc = (pc_int + insn_len) & 0xFFFFFFFF
+            ft_pc = (pc_int + insn_len) & pc_mask
             next_over_pc = ft_pc
             next_into_pc = ft_pc
             preview = f"Next Inst -> {_describe_target(ft_pc)} [+{insn_len}B]"
@@ -1506,7 +1507,6 @@ def inspect_halted_execution_context(
                 elif a in addr_to_asm:
                     a_kind, a_tgt = _classify_lst_asm_line(addr_to_asm[a])
                 elif _LAST_ELF_INFO:
-                    from elf_dwarf import read_elf_insn_word
                     ew, elen = read_elf_insn_word(_LAST_ELF_INFO, a)
                     edec = decode_riscv_insn_details(ew, elen, a)
                     a_kind, a_tgt = edec["kind"], edec["target_pc"]
@@ -1566,7 +1566,7 @@ def inspect_halted_execution_context(
                     cnt_note = f" [{insts_on_line} insts]" if insts_on_line > 1 else ""
                     preview = f"Next Line -> {_describe_target(landed_next_pc)}{cnt_note}"
             else:
-                ft_pc = (pc_int + insn_len) & 0xFFFFFFFF
+                ft_pc = (pc_int + insn_len) & pc_mask
                 next_over_pc = None
                 next_into_pc = first_call_pc if has_call else ft_pc
                 preview = f"Advances within {line_key} -> 0x{ft_pc:08X}"
@@ -1643,7 +1643,7 @@ def _run_call_to_return_bp(ocd, cur_pc: int, ret_addr: int, active_bp_addrs: set
                     break
                 if time.monotonic() >= deadline:
                     timed_out = True
-                    ocd.send("halt; wait_halt")
+                    ocd.send("halt; wait_halt 1000")
                     break
                 time.sleep(0.02)
         finally:
@@ -1766,11 +1766,6 @@ def perform_riscv_step(
 # =========================================================================
 # TRIGGER CLEANUP, ELF32/ELF64 LAYOUT INSPECTOR & OPTIONAL OBJCOPY LOADER
 # =========================================================================
-
-import glob
-import shutil
-import struct
-import tempfile
 
 DEFAULT_SOFTCONSOLE_GCC_BIN = (
     r"C:\Microchip\SoftConsole-v2022.2-RISC-V-747\riscv-unknown-elf-gcc\bin"
@@ -2058,10 +2053,9 @@ def _run_ocd_load_image_checked(ocd, load_cmd_inner: str) -> tuple:
     if raw.startswith("OCD_LOAD_ERR:"):
         detail = raw[len("OCD_LOAD_ERR:"):].strip() or "OpenOCD load_image returned an error."
         return False, detail
-    if raw.startswith("OCD_LOAD_OK:"):
-        detail = raw[len("OCD_LOAD_OK:"):].strip()
-    else:
-        detail = raw
+    if not raw.startswith("OCD_LOAD_OK:"):
+        return False, raw or "OpenOCD load_image returned an empty/unterminated response."
+    detail = raw[len("OCD_LOAD_OK:"):].strip()
 
     low = detail.lower()
     if any(
@@ -2313,10 +2307,10 @@ def load_elf_to_target(
 
             # Fast 2-byte readback check at entry_pc to catch uninitialized/unclocked RAM or bus faults
             verified_hw = None
-            if exp_hw0 is not None and entry_pc > 0:
+            if exp_hw0 is not None and entry_pc >= 0:
                 chk_resp = ocd.send(f"mdh 0x{entry_pc:08X} 1") or ""
-                m_hw = re.search(r":\s*([0-9a-fA-F]{1,4})\b", chk_resp)
-                if not m_hw:
+                got_word = parse_ocd_scalar_word(chk_resp)
+                if got_word is None:
                     return {
                         "ok": False,
                         "error": (
@@ -2324,7 +2318,7 @@ def load_elf_to_target(
                             f"(OpenOCD response: {chk_resp.strip()!r})."
                         ),
                     }
-                got_hw0 = int(m_hw.group(1), 16) & 0xFFFF
+                got_hw0 = got_word & 0xFFFF
                 if got_hw0 != (exp_hw0 & 0xFFFF):
                     return {
                         "ok": False,

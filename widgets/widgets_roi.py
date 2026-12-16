@@ -6,10 +6,10 @@ import threading
 import tkinter as tk
 import customtkinter as ctk
 
-from gui_autocomplete import SymbolAutocomplete
-from ocd_backend import OpenOCDSession
-from ocd_logger import debug_logger
-from widgets_base import BaseWidget, decode_ocd_word
+from gui.gui_autocomplete import SymbolAutocomplete
+from core.ocd_backend import OpenOCDSession
+from core.ocd_logger import debug_logger
+from widgets.widgets_base import BaseWidget, decode_ocd_word
 
 debug_logger.register_module("widgets_roi", __file__)
 
@@ -226,6 +226,7 @@ class RoiCropWidget(BaseWidget):
         ctk.CTkLabel(hdr_row, text="Map Var / Hex Addr", width=120, anchor="w", font=("Consolas", 11, "bold")).grid(
             row=0, column=1, padx=4
         )
+        ctk.CTkLabel(hdr_row, text="", width=12).grid(row=0, column=2, padx=1)
         ctk.CTkLabel(
             hdr_row, text="Linear Combination Formula", width=155, anchor="w", font=("Consolas", 11, "bold")
         ).grid(row=0, column=3, padx=4)
@@ -322,6 +323,7 @@ class RoiCropWidget(BaseWidget):
                     allow_raw_hex=True,
                     allow_aggregate_base=False,
                     elem_bytes_getter=lambda r=row_dict: self._row_elem_bytes(r),
+                    allow_empty_when=lambda r=row_dict: not r["enabled"].get(),
                     on_validation_changed=lambda _ok, _rsn, _info: self._sync_roi_validation_ui(),
                     on_commit=lambda expr, plan, trig, r=row_dict: self._on_row_symbol_committed(r, expr, plan, trig),
                 )
@@ -836,16 +838,23 @@ class RoiCropWidget(BaseWidget):
                         if warn_unresolved and not getattr(self.app, "abort_transfers", False):
                             self.after(0, lambda err=str(e): self.app.log_msg(f"ROI Write ERROR: {err}"))
             finally:
-                self._write_busy = False
-                if (
-                    self._write_pending
-                    and self.winfo_exists()
-                    and self.is_roi_valid()
-                    and not getattr(self.app, "abort_transfers", False)
-                ):
-                    self._write_pending = False
-                    self.after(10, lambda: self._dispatch_batch_write(warn_unresolved=False))
-                else:
+                def _finish_roi_write():
+                    self._write_busy = False
+                    if (
+                        self._write_pending
+                        and self.winfo_exists()
+                        and self.is_roi_valid()
+                        and not getattr(self.app, "abort_transfers", False)
+                    ):
+                        self._write_pending = False
+                        self.after(10, lambda: self._dispatch_batch_write(warn_unresolved=False))
+                    else:
+                        self._write_pending = False
+
+                try:
+                    self.after(0, _finish_roi_write)
+                except Exception:
+                    self._write_busy = False
                     self._write_pending = False
 
         threading.Thread(target=_write_task, daemon=True).start()

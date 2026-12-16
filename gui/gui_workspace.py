@@ -5,23 +5,18 @@ import threading
 import traceback
 from tkinter import filedialog, messagebox
 
-from ocd_backend import OpenOCDSession, clear_all_ocd_triggers
-from ocd_logger import debug_logger
-from widgets_breakpoints import (
+from core.ocd_backend import OpenOCDSession, clear_all_ocd_triggers
+from core.ocd_logger import debug_logger
+from widgets.widgets_base import BaseWidget
+from widgets.widgets_breakpoints import (
     BreakOnFuncWidget,
     BreakOnLineWidget,
     BreakOnVarWidget,
 )
-from widgets_roi import RoiCropWidget
-from widgets_telemetry import (
-    AliveLightWidget,
-    BaseWidget,
-    EnumSelectorWidget,
-    MemBlockPlotter,
-    MemFileLoader,
-    ReadMonitor,
-    VarSlider,
-)
+from widgets.widgets_read_monitor import ReadMonitor
+from widgets.widgets_roi import RoiCropWidget
+from widgets.widgets_telemetry import AliveLightWidget, MemBlockPlotter
+from widgets.widgets_writers import EnumSelectorWidget, MemFileLoader, VarSlider
 
 debug_logger.register_module("gui_workspace", __file__)
 
@@ -223,8 +218,20 @@ class WorkspaceMixin:
             with open(filepath, "r", encoding="utf-8") as f:
                 layout_data = json.load(f)
 
+            if not isinstance(layout_data, list):
+                self.log_msg(
+                    f"ERROR loading layout: Expected a JSON list of widget objects in '{os.path.basename(filepath)}'."
+                )
+                return
+
+            had_armed_triggers = any(
+                getattr(w, "is_armed", False) for w in self.scrollable_frame.winfo_children()
+            )
             self.stop_all_activity()
-            self.abort_transfers = False
+            if not getattr(self, "session_detached", False):
+                self.abort_transfers = False
+            if getattr(self, "detached_context", None) and isinstance(self.detached_context, dict):
+                self.detached_context["armed_bps"] = []
 
             for widget in list(self.scrollable_frame.winfo_children()):
                 if hasattr(widget, "fig"):
@@ -235,6 +242,17 @@ class WorkspaceMixin:
                 widget.destroy()
             if hasattr(self.scrollable_frame, "_tile_spacer"):
                 self.scrollable_frame._tile_spacer = None
+                self.scrollable_frame._tile_spacer_h = 0
+
+            if had_armed_triggers and not getattr(self, "session_detached", False):
+                def _disarm_replaced_hw():
+                    with self.jtag_lock:
+                        try:
+                            with OpenOCDSession(timeout=1.5) as ocd:
+                                clear_all_ocd_triggers(ocd)
+                        except Exception:
+                            pass
+                threading.Thread(target=_disarm_replaced_hw, daemon=True).start()
 
             loaded_count = 0
             for state in layout_data:

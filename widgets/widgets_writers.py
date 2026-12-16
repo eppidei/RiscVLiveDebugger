@@ -1,14 +1,15 @@
 # widgets_writers.py
+import os
 import re
 import struct
 import threading
 import customtkinter as ctk
 from tkinter import filedialog
 
-from gui_autocomplete import SymbolAutocomplete
-from ocd_backend import OpenOCDSession
-from ocd_logger import debug_logger
-from widgets_base import BaseWidget, decode_ocd_word
+from gui.gui_autocomplete import SymbolAutocomplete
+from core.ocd_backend import OpenOCDSession
+from core.ocd_logger import debug_logger
+from widgets.widgets_base import BaseWidget, decode_ocd_word
 
 debug_logger.register_module("widgets_writers", __file__)
 
@@ -145,13 +146,18 @@ class VarSlider(BaseWidget):
             return
 
         v_type = self.var_type.get()
-        if value < 0:
-            bits = 8 if "8" in v_type else (16 if "16" in v_type else 32)
-            value = (1 << bits) + value
+        bits = 8 if "8" in v_type else (16 if "16" in v_type else 32)
+        if v_type.startswith("int"):
+            lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+        else:
+            lo, hi = 0, (1 << bits) - 1
+        clamped_val = max(lo, min(hi, int(round(value))))
+        raw_word = clamped_val & ((1 << bits) - 1)
 
-        cmd_map = {"8": "mwb", "16": "mwh", "32": "mww"}
-        mem_cmd = cmd_map.get(v_type.replace("uint", "").replace("int", ""), "mww")
-        hex_val = hex(value)
+        cmd_map = {8: "mwb", 16: "mwh", 32: "mww"}
+        mem_cmd = cmd_map[bits]
+        hex_val = hex(raw_word)
+        self.app.abort_transfers = False
 
         def _write_task():
             with self.app.jtag_lock:
@@ -166,7 +172,7 @@ class VarSlider(BaseWidget):
                         ocd.send(f"{mem_cmd} {addr} {hex_val}")
                         if was_running and not self.app.target_halted_at_bp:
                             ocd.send("resume")
-                        self.after(0, lambda: self.app.log_msg(f"Wrote {value} ({hex_val}) to {name}"))
+                        self.after(0, lambda: self.app.log_msg(f"Wrote {clamped_val} ({hex_val}) to {name}"))
                 except Exception as e:
                     self.after(0, lambda: self.app.log_msg(f"Write ERROR: {str(e)}"))
 
@@ -416,14 +422,20 @@ class EnumSelectorWidget(BaseWidget):
                 self.app.log_msg(f"Float Write ERROR: {e}")
                 return
         else:
-            int_val = int(value)
-            if int_val < 0:
-                bits = 8 if "8" in v_type else (16 if "16" in v_type else 32)
-                int_val = (1 << bits) + int_val
+            bits = 8 if "8" in v_type else (16 if "16" in v_type else 32)
+            if v_type.startswith("int"):
+                lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+            else:
+                lo, hi = 0, (1 << bits) - 1
+            clamped_int = max(lo, min(hi, int(value)))
+            int_val = clamped_int & ((1 << bits) - 1)
 
-            cmd_map = {"8": "mwb", "16": "mwh", "32": "mww"}
-            mem_cmd = cmd_map.get(v_type.replace("uint", "").replace("int", ""), "mww")
+            cmd_map = {8: "mwb", 16: "mwh", 32: "mww"}
+            mem_cmd = cmd_map[bits]
             hex_val = hex(int_val)
+
+        choice_label = self.current_selection.get()
+        self.app.abort_transfers = False
 
         def _write_task():
             with self.app.jtag_lock:
@@ -441,7 +453,7 @@ class EnumSelectorWidget(BaseWidget):
                         self.after(
                             0,
                             lambda: self.app.log_msg(
-                                f"Choice Write: set '{name}' to {self.current_selection.get()} ({hex_val})"
+                                f"Choice Write: set '{name}' to {choice_label} ({hex_val})"
                             ),
                         )
                 except Exception as e:
@@ -587,6 +599,7 @@ class MemFileLoader(BaseWidget):
     def _refresh_upload_btn_state(self):
         can_upload = bool(self.file_data) and self.is_var_valid() and not self._uploading
         self.upload_btn.configure(state="normal" if can_upload else "disabled")
+        self.select_file_btn.configure(state="disabled" if self._uploading else "normal")
 
     def _on_var_validation_changed(self, is_valid: bool, _reason: str, _plan):
         self._refresh_upload_btn_state()
@@ -607,18 +620,59 @@ class MemFileLoader(BaseWidget):
         if plan and plan.get("suggested_elem_bits") in ("8", "16", "32"):
             self.word_size.set(plan["suggested_elem_bits"])
 
-    def load_file(self):
-        fp = filedialog.askopenfilename(filetypes=[("Text/Hex Files", "*.txt *.hex *.dat"), ("All Files", "*.*")])
-        if not fp:
-            return
+    @staticmethod
+    def _parse_hex_data_text(content: str, word_bits: int = 32) -> list:
+        """Parses Intel HEX (:LLAAAATT...CC) or whitespace/comma-separated hex tokens (with optional 0x & comments)."""
+        # Strip /* ... */ block comments first
+        cleaned = re.sub(r"/\*.*?\*/", " ", content, flags=re.DOTALL)
+        lines = [ln.strip() for ln in cleaned.splitlines()]
+
+        # Check if file is Intel HEX format (:LLAAAATTDD...CC)
+        ihex_lines = [ln for ln in lines if ln.startswith(":")]
+        non_empty = [ln for ln in lines if ln and not ln.startswith(("//", "#", ";"))]
+        if ihex_lines and len(ihex_lines) == len(non_empty):
+            raw_bytes = bytearray()
+            for ln in ihex_lines:
+                hex_body = ln[1:].strip()
+                if len(hex_body) < 10 or (len(hex_body) % 2) != 0:
+                    continue
+                byte_cnt = int(hex_body[0:2], 16)
+                rec_type = int(hex_body[6:8], 16)
+                if rec_type == 0x00:  # Data record
+                    data_hex = hex_body[8 : 8 + byte_cnt * 2]
+                    raw_bytes.extend(bytes.fromhex(data_hex))
+                elif rec_type == 0x01:  # EOF
+                    break
+            step = 1 if word_bits == 8 else (2 if word_bits == 16 else 4)
+            if len(raw_bytes) % step != 0:
+                raw_bytes.extend(b"\x00" * (step - (len(raw_bytes) % step)))
+            fmt_ch = "B" if step == 1 else ("<H" if step == 2 else "<I")
+            return [struct.unpack(fmt_ch, raw_bytes[i : i + step])[0] for i in range(0, len(raw_bytes), step)]
+
+        words = []
+        mask = (1 << word_bits) - 1
+        for raw_ln in lines:
+            # Strip //, #, and ; line comments
+            ln = re.split(r"//|#|;", raw_ln, maxsplit=1)[0].strip()
+            if not ln:
+                continue
+            for tok in re.split(r"[\s,]+", ln):
+                if not tok or tok.startswith("@"):
+                    continue
+                m = re.fullmatch(r"(?:0[xX])?([0-9a-fA-F]+)", tok)
+                if not m:
+                    raise ValueError(f"Invalid hex token {tok!r}")
+                words.append(int(m.group(1), 16) & mask)
+        return words
+
+    def _load_filepath(self, fp: str):
         self.filepath = fp
         self.file_data.clear()
-
         try:
-            with open(fp, "r") as f:
+            with open(fp, "r", encoding="utf-8", errors="ignore") as f:
                 content = f.read()
-            tokens = re.findall(r"[0-9a-fA-F]+", content)
-            self.file_data = [int(t, 16) for t in tokens]
+            ws_bits = int(self.word_size.get() or "32")
+            self.file_data = self._parse_hex_data_text(content, word_bits=ws_bits)
 
             if self.file_data:
                 if self.is_var_valid():
@@ -631,6 +685,12 @@ class MemFileLoader(BaseWidget):
         except Exception as e:
             self.status_label.configure(text=f"Error reading file: {e}", text_color="#C62828")
             self._refresh_upload_btn_state()
+
+    def load_file(self):
+        fp = filedialog.askopenfilename(filetypes=[("Text/Hex Files", "*.txt *.hex *.dat"), ("All Files", "*.*")])
+        if not fp:
+            return
+        self._load_filepath(fp)
 
     def execute_upload(self):
         if not self.is_var_valid() or not self.file_data or self._uploading:
@@ -646,6 +706,10 @@ class MemFileLoader(BaseWidget):
         cmd = "mwb" if ws == "8" else ("mwh" if ws == "16" else "mww")
         byte_step = 1 if ws == "8" else (2 if ws == "16" else 4)
 
+        ws_bits = int(ws) if ws in ("8", "16", "32") else 32
+        word_mask = (1 << ws_bits) - 1
+        upload_words = tuple((int(v) & word_mask) for v in self.file_data)
+        self.app.abort_transfers = False
         self._uploading = True
         self.status_label.configure(text="Uploading...", text_color="#FFA000")
         self._refresh_upload_btn_state()
@@ -656,10 +720,13 @@ class MemFileLoader(BaseWidget):
                     def _aborted():
                         self._uploading = False
                         if self.winfo_exists():
+                            self.status_label.configure(text="Upload Aborted.", text_color="#FFB74D")
                             self._refresh_upload_btn_state()
                     self.after(0, _aborted)
                     return
                 try:
+                    aborted_midway = False
+                    uploaded_cnt = 0
                     with OpenOCDSession(timeout=5.0) as ocd:
                         state = ocd.send("[target current] curstate")
                         was_running = "running" in state
@@ -667,15 +734,17 @@ class MemFileLoader(BaseWidget):
                             ocd.send("halt; wait_halt")
 
                         batch_size = 30
-                        for i in range(0, len(self.file_data), batch_size):
+                        for i in range(0, len(upload_words), batch_size):
                             if getattr(self.app, "abort_transfers", False):
+                                aborted_midway = True
                                 break
-                            batch = self.file_data[i : i + batch_size]
+                            batch = upload_words[i : i + batch_size]
                             cmd_string = ""
                             for j, val in enumerate(batch):
                                 addr = hex(base_addr_int + (i + j) * byte_step)
                                 cmd_string += f"{cmd} {addr} {hex(val)}; "
                             ocd.send(cmd_string)
+                            uploaded_cnt += len(batch)
 
                         if was_running and not self.app.target_halted_at_bp:
                             ocd.send("resume")
@@ -684,11 +753,20 @@ class MemFileLoader(BaseWidget):
                             self._uploading = False
                             if not self.winfo_exists():
                                 return
-                            self.status_label.configure(
-                                text=f"Success: Uploaded {len(self.file_data)} words.", text_color="#4CAF50"
-                            )
+                            if aborted_midway:
+                                self.status_label.configure(
+                                    text=f"Aborted after {uploaded_cnt}/{len(upload_words)} words.",
+                                    text_color="#FFB74D",
+                                )
+                                self.app.log_msg(
+                                    f"Upload aborted partway ({uploaded_cnt}/{len(upload_words)} words written to {name})."
+                                )
+                            else:
+                                self.status_label.configure(
+                                    text=f"Success: Uploaded {len(upload_words)} words.", text_color="#4CAF50"
+                                )
+                                self.app.log_msg(f"Finished writing {len(upload_words)} words to {name}")
                             self._refresh_upload_btn_state()
-                            self.app.log_msg(f"Finished writing {len(self.file_data)} words to {name}")
 
                         self.after(0, _done_ok)
                 except Exception as e:
@@ -707,9 +785,17 @@ class MemFileLoader(BaseWidget):
         threading.Thread(target=_upload_task, daemon=True).start()
 
     def get_state(self):
-        return {"widget_type": "loader", "base_addr": self.base_addr.get(), "word_size": self.word_size.get()}
+        return {
+            "widget_type": "loader",
+            "base_addr": self.base_addr.get(),
+            "word_size": self.word_size.get(),
+            "filepath": getattr(self, "filepath", ""),
+        }
 
     def set_state(self, state):
         self.word_size.set(state.get("word_size", "32"))
         self.base_addr.set(state.get("base_addr", "0x60000000"))
         self.sym_ctrl.revalidate()
+        saved_fp = state.get("filepath", "")
+        if saved_fp and os.path.isfile(saved_fp):
+            self._load_filepath(saved_fp)

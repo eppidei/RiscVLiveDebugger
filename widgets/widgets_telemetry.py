@@ -10,18 +10,16 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 from matplotlib.ticker import FuncFormatter
 
-from gui_autocomplete import SymbolAutocomplete
-from ocd_backend import OpenOCDSession
-from ocd_logger import debug_logger
-from widgets_base import (
+from gui.gui_autocomplete import SymbolAutocomplete
+from core.ocd_backend import OpenOCDSession, parse_ocd_dump_words, parse_ocd_scalar_word
+from core.ocd_logger import debug_logger
+from widgets.widgets_base import (
     BITFIELD_FORMATS,
     MONITOR_FORMATS,
     BaseWidget,
     decode_ocd_word,
     format_monitor_word,
 )
-from widgets_read_monitor import ReadMonitor
-from widgets_writers import EnumSelectorWidget, MemFileLoader, VarSlider
 
 debug_logger.register_module("widgets_telemetry", __file__)
 
@@ -258,6 +256,7 @@ class MemBlockPlotter(BaseWidget):
             if not self.is_var_valid():
                 self.auto_poll.set(False)
                 return
+            self.app.abort_transfers = False
             if hasattr(self.app, "notify_auto_poll_started"):
                 self.app.notify_auto_poll_started(self)
             self.execute_dump()
@@ -341,7 +340,7 @@ class MemBlockPlotter(BaseWidget):
                                             ocd.send("resume")
                                         offset += sub_cnt
                                     raw_data = "\n".join(chunks)
-                            ok = bool(raw_data and ":" in raw_data)
+                            ok = bool(parse_ocd_dump_words(raw_data))
                     except Exception:
                         ok = False
                     jtag_ms = (time.perf_counter() - t_lock) * 1000.0
@@ -377,15 +376,7 @@ class MemBlockPlotter(BaseWidget):
     def process_dump(self, raw_text):
         if not self.winfo_exists():
             return
-        raw_words = []
-        for line in (raw_text or "").split("\n"):
-            if ":" in line:
-                parts = line.split(":", 1)[1].strip().split()
-                for p in parts:
-                    try:
-                        raw_words.append(int(p, 16))
-                    except ValueError:
-                        pass
+        raw_words = parse_ocd_dump_words(raw_text)
 
         if not raw_words:
             if not self.auto_poll.get():
@@ -480,6 +471,11 @@ class MemBlockPlotter(BaseWidget):
 
     def destroy(self):
         self.cancel_poll_timer()
+        if hasattr(self, "fig") and self.fig is not None:
+            try:
+                self.fig.clear()
+            except Exception:
+                pass
         super().destroy()
 
 
@@ -633,6 +629,7 @@ class AliveLightWidget(BaseWidget):
             if not self.is_var_valid():
                 self.auto_poll.set(False)
                 return
+            self.app.abort_transfers = False
             if hasattr(self.app, "notify_auto_poll_started"):
                 self.app.notify_auto_poll_started(self)
             self.execute_read()
@@ -695,7 +692,7 @@ class AliveLightWidget(BaseWidget):
                                         output = ocd.send(f"{cmd} {addr}")
                                     finally:
                                         ocd.send("resume")
-                            ok = bool(output and ":" in output)
+                            ok = parse_ocd_scalar_word(output) is not None
                     except Exception:
                         ok = False
                     jtag_ms = (time.perf_counter() - t_lock) * 1000.0
@@ -733,9 +730,8 @@ class AliveLightWidget(BaseWidget):
     def process_read(self, output):
         if not self.winfo_exists():
             return
-        match = re.search(r":\s*([0-9a-fA-F]+)", output or "")
-        if match:
-            raw_val = int(match.group(1), 16)
+        raw_val = parse_ocd_scalar_word(output)
+        if raw_val is not None:
             self._last_raw_val = raw_val
             self._render_alive_value(raw_val)
         else:
@@ -775,14 +771,5 @@ class AliveLightWidget(BaseWidget):
 
 __all__ = [
     "AliveLightWidget",
-    "BITFIELD_FORMATS",
-    "BaseWidget",
-    "EnumSelectorWidget",
-    "MONITOR_FORMATS",
     "MemBlockPlotter",
-    "MemFileLoader",
-    "ReadMonitor",
-    "VarSlider",
-    "decode_ocd_word",
-    "format_monitor_word",
 ]

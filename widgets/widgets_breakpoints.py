@@ -4,18 +4,19 @@ import struct
 import threading
 import customtkinter as ctk
 
-from gui_autocomplete import SymbolAutocomplete
-from ocd_backend import (
+from gui.gui_autocomplete import SymbolAutocomplete
+from core.ocd_backend import (
     OpenOCDSession,
     get_active_ocd_bp_addrs,
     get_effective_target_hart,
     get_last_lst_meta,
     inspect_halted_execution_context,
+    parse_ocd_scalar_word,
     perform_riscv_step,
     read_riscv_pc,
 )
-from ocd_logger import debug_logger
-from widgets_base import BaseWidget
+from core.ocd_logger import debug_logger
+from widgets.widgets_base import BaseWidget
 
 debug_logger.register_module("widgets_breakpoints", __file__)
 
@@ -46,6 +47,7 @@ class BaseBreakpointWidget(BaseWidget):
         self._exec_ctx = None
         self._active_stop_sel_key = ""
         self._flash_timer = None
+        self._halt_poll_timer = None
         self.sym_ctrl = None
 
         self.active_bp_addr = None
@@ -439,6 +441,34 @@ class BaseBreakpointWidget(BaseWidget):
         except Exception:
             pass
 
+    def _cancel_halt_poll_timer(self):
+        if self._halt_poll_timer is not None:
+            try:
+                self.after_cancel(self._halt_poll_timer)
+            except Exception:
+                pass
+            self._halt_poll_timer = None
+
+    def _schedule_halt_poll(self, delay_ms: int = 200):
+        self._cancel_halt_poll_timer()
+        if self.winfo_exists() and self.is_armed and not self.is_halted_here:
+            self._halt_poll_timer = self.after(delay_ms, self.poll_for_halt)
+
+    def force_disarm_local(self, note: str = None):
+        """Resets local UI/polling state when OpenOCD stops, target resets, or workspace clears."""
+        self._cancel_halt_poll_timer()
+        self._cancel_flash_timer()
+        self.is_armed = False
+        self.is_halted_here = False
+        if not self.winfo_exists():
+            return
+        self.arm_btn.configure(text="Arm Breakpoint", fg_color="#00838F", hover_color="#006064")
+        self._set_halt_action_buttons(False)
+        self.status_lbl.configure(
+            text=f"Disarmed ({note})" if note else "Status: Disarmed",
+            text_color="#FFB74D" if note else "gray",
+        )
+        self._set_banner_idle(armed=False, note=f"Disarmed: {note}" if note else None)
     def _set_halt_action_buttons(self, enabled: bool):
         st = "normal" if enabled else "disabled"
         self.step_over_btn.configure(state=st)
@@ -467,11 +497,11 @@ class BaseBreakpointWidget(BaseWidget):
 
     def _read_all_vars_locked(self, ocd) -> dict:
         results = {}
-        for var_name, info in self.var_rows.items():
+        for var_name, info in list(self.var_rows.items()):
             out = ocd.send(f"mdw {info['addr']}")
-            m_val = re.search(r":\s*([0-9a-fA-F]+)", out or "")
-            if m_val:
-                results[var_name] = int(m_val.group(1), 16)
+            val = parse_ocd_scalar_word(out)
+            if val is not None:
+                results[var_name] = val
         return results
 
     def _apply_var_snapshot_ui(self, results: dict, highlight_changes: bool = True) -> int:
@@ -698,9 +728,13 @@ class BaseBreakpointWidget(BaseWidget):
                             if was_running:
                                 ocd.send("halt; wait_halt")
                             ocd.send(self.clear_cmd)
-                            ocd.send(self.set_cmd)
+                            set_resp = (ocd.send(self.set_cmd) or "").strip()
                             if was_running:
                                 ocd.send("resume")
+
+                            low_resp = set_resp.lower()
+                            if any(err in low_resp for err in ("error", "can't add", "failed", "resource", "unable")):
+                                raise RuntimeError(set_resp or "Hardware trigger slot unavailable on target.")
 
                         self.is_armed = True
 
@@ -711,17 +745,24 @@ class BaseBreakpointWidget(BaseWidget):
                             self.status_lbl.configure(text=f"Armed ({self.bp_desc})", text_color="#FFD740")
                             self._set_banner_idle(armed=True)
                             self.app.log_msg(f"Armed {self.bp_desc} at {self.active_bp_addr}")
-                            self.after(200, self.poll_for_halt)
+                            self._schedule_halt_poll(200)
 
-                        self.after(0, _armed_ui)
+                        try:
+                            self.after(0, _armed_ui)
+                        except Exception:
+                            pass
                     except Exception as e:
-                        self.after(0, lambda err=str(e): self.app.log_msg(f"Breakpoint Arm ERROR: {err}"))
+                        try:
+                            self.after(0, lambda err=str(e): self.app.log_msg(f"Breakpoint Arm ERROR: {err}"))
+                        except Exception:
+                            pass
 
             threading.Thread(target=_arm_task, daemon=True).start()
         else:
             self.disarm_breakpoint()
 
     def disarm_breakpoint(self, resume_after=False):
+        self._cancel_halt_poll_timer()
         clear_cmd = getattr(self, "clear_cmd", None)
         was_owner_of_halt = self.is_halted_here
         self.is_armed = False
@@ -743,34 +784,41 @@ class BaseBreakpointWidget(BaseWidget):
                         elif was_owner_of_halt:
                             self.app.target_halted_at_bp = False
                 except Exception:
-                    pass
+                    if was_owner_of_halt:
+                        self.app.target_halted_at_bp = False
 
-            if self.winfo_exists():
-                def _disarmed_ui():
-                    self.arm_btn.configure(text="Arm Breakpoint", fg_color="#00838F", hover_color="#006064")
-                    self._set_halt_action_buttons(False)
-                    self.status_lbl.configure(text="Status: Disarmed", text_color="gray")
-                    self._set_banner_idle(armed=False)
-                    self.app.log_msg("Breakpoint disarmed.")
+            def _disarmed_ui():
+                if not self.winfo_exists():
+                    return
+                self.arm_btn.configure(text="Arm Breakpoint", fg_color="#00838F", hover_color="#006064")
+                self._set_halt_action_buttons(False)
+                self.status_lbl.configure(text="Status: Disarmed", text_color="gray")
+                self._set_banner_idle(armed=False)
+                self.app.log_msg("Breakpoint disarmed.")
 
+            try:
                 self.after(0, _disarmed_ui)
+            except Exception:
+                pass
 
         threading.Thread(target=_disarm_task, daemon=True).start()
 
     def poll_for_halt(self):
+        self._halt_poll_timer = None
         if not self.winfo_exists() or not self.is_armed or self.is_halted_here:
             return
         if getattr(self.app, "session_detached", False):
             return
         if getattr(self.app, "target_halted_at_bp", False):
-            self.after(250, self.poll_for_halt)
+            self._schedule_halt_poll(250)
             return
 
         def _check_task():
             hit_detected = False
             with self.app.jtag_lock:
                 if (
-                    not getattr(self.app, "session_detached", False)
+                    self.is_armed
+                    and not getattr(self.app, "session_detached", False)
                     and not getattr(self.app, "target_halted_at_bp", False)
                 ):
                     try:
@@ -783,10 +831,18 @@ class BaseBreakpointWidget(BaseWidget):
                     except Exception:
                         pass
 
-            if hit_detected:
-                self.after(0, self.on_breakpoint_hit)
-            elif self.is_armed and self.winfo_exists() and not getattr(self.app, "session_detached", False):
-                self.after(200, self.poll_for_halt)
+            def _after_check():
+                if not self.winfo_exists():
+                    return
+                if hit_detected:
+                    self.on_breakpoint_hit()
+                elif self.is_armed and not getattr(self.app, "session_detached", False):
+                    self._schedule_halt_poll(200)
+
+            try:
+                self.after(0, _after_check)
+            except Exception:
+                pass
 
         threading.Thread(target=_check_task, daemon=True).start()
 
@@ -1049,26 +1105,31 @@ class BaseBreakpointWidget(BaseWidget):
 
                         if had_other_bp:
                             ocd.send(f"bp 0x{cur_pc:08X} 2 hw")
-                        if keep:
-                            ocd.send(self.set_cmd)
+                        rearmed_ok = False
+                        if keep and getattr(self, "set_cmd", None):
+                            set_resp = (ocd.send(self.set_cmd) or "").lower()
+                            if not any(err in set_resp for err in ("error", "can't add", "failed", "resource", "unable")):
+                                rearmed_ok = True
                         ocd.send("resume")
 
                     self.app.target_halted_at_bp = False
                     self.is_halted_here = False
+                    self.is_armed = rearmed_ok
 
                     def _update_ui():
                         if not self.winfo_exists():
                             return
                         if hasattr(self.app, "update_hart_badge_state"):
                             self.app.update_hart_badge_state("running")
-                        if keep:
+                        if rearmed_ok:
+                            self.arm_btn.configure(text="Disarm", fg_color="#C62828", hover_color="#b71c1c")
                             self._set_halt_action_buttons(False)
                             self.status_lbl.configure(text=f"Armed ({self.bp_desc})", text_color="#FFD740")
                             self._set_banner_idle(
                                 armed=True, note=f"Target resumed — trigger re-armed ({self.bp_desc})."
                             )
                             self.app.log_msg("Target resumed (breakpoint re-armed).")
-                            self.after(200, self.poll_for_halt)
+                            self._schedule_halt_poll(200)
                         else:
                             self.is_armed = False
                             self._set_halt_action_buttons(False)
@@ -1154,25 +1215,22 @@ class BaseBreakpointWidget(BaseWidget):
                 self._set_halt_action_buttons(False)
                 self.status_lbl.configure(text=f"Armed ({self.bp_desc})", text_color="#FFD740")
                 self._set_banner_idle(armed=True)
-                self.after(200, self.poll_for_halt)
+                self._schedule_halt_poll(200)
             else:
                 self._sync_arm_and_border_state()
 
     def mark_state_altered(self, detail: str):
         """Disarms widget safely if target state/PC was altered while JTAG was detached."""
-        if not self.winfo_exists():
-            return
-        self.is_armed = False
-        self.is_halted_here = False
-        self.arm_btn.configure(text="Arm Breakpoint", fg_color="#00838F", hover_color="#006064")
-        self._set_halt_action_buttons(False)
-        self.status_lbl.configure(text=f"Disarmed ({detail})", text_color="#FFB74D")
-        self._set_banner_idle(armed=False, note=f"Disarmed: {detail}")
+        self.force_disarm_local(note=detail)
 
     def destroy(self):
+        self._cancel_halt_poll_timer()
         self._cancel_flash_timer()
         if self.is_armed:
             self.disarm_breakpoint()
+        elif self.is_halted_here:
+            self.is_halted_here = False
+            self.app.target_halted_at_bp = False
         super().destroy()
 
 

@@ -20,21 +20,21 @@ import time
 from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
-from elf_dwarf import execute_address_plan, plan_c_expression
-from ocd_backend import (
+from core.elf_dwarf import execute_address_plan, plan_c_expression
+from core.ocd_backend import (
     OpenOCDSession,
     inspect_halted_execution_context,
     read_riscv_reg,
 )
-from waveform_analysis import (
+from core.waveform_analysis import (
     analyze_capture,
     compute_basic_summary,
     downsample_preview,
     export_capture_csv,
     unwrap_ring_buffer,
 )
-from mcp_context import DebuggerContextBase
-from mcp_support import (
+from mcp_stack.mcp_context import DebuggerContextBase
+from mcp_stack.mcp_support import (
     CONCRETE_VAR_TYPES,
     WritePolicy,
     decode_raw_word,
@@ -696,14 +696,19 @@ class HeadlessDebuggerCore(DebuggerContextBase):
 
                     def _resolve_base_and_head() -> Optional[str]:
                         nonlocal resolved_base_hex, ring_head_val
-                        a_hex, p_err = execute_address_plan(plan, ocd, final_align=(4 if is_top_ptr_buffer else eb))
+                        ptr_sz = int(t_info.get("byte_size") or self.elf_info.get("addr_size", 4) or 4)
+                        ptr_align = min(4, ptr_sz) if is_top_ptr_buffer else eb
+                        a_hex, p_err = execute_address_plan(plan, ocd, final_align=ptr_align)
                         if not a_hex:
                             return f"Base address resolution failed ({p_err})"
                         if is_top_ptr_buffer:
-                            ptr_words = parse_ocd_md_words(ocd.send(f"mdw {a_hex}"))
-                            if not ptr_words or ptr_words[0] == 0:
+                            n_ptr_words = 2 if ptr_sz == 8 else 1
+                            ptr_words = parse_ocd_md_words(ocd.send(f"mdw {a_hex} {n_ptr_words}"))
+                            if len(ptr_words) < n_ptr_words:
+                                return "Failed reading pointer buffer base address"
+                            ptr_addr = ptr_words[0] | ((ptr_words[1] << 32) if n_ptr_words == 2 else 0)
+                            if ptr_addr == 0:
                                 return "NULL pointer buffer"
-                            ptr_addr = ptr_words[0]
                             if eb > 1 and (ptr_addr % eb) != 0:
                                 return f"Dereferenced buffer pointer 0x{ptr_addr:08X} is unaligned for {eff_vt}"
                             resolved_base_hex = f"0x{ptr_addr:08X}"
@@ -761,14 +766,22 @@ class HeadlessDebuggerCore(DebuggerContextBase):
                     "error": f"Memory buffer capture failed: {e}",
                 }
 
-        raw_words = parse_ocd_md_words("\n".join(raw_chunks))[:eff_count]
-        if not raw_words:
+        all_raw_words = parse_ocd_md_words("\n".join(raw_chunks))
+        if not all_raw_words:
             return {
                 "ok": False,
                 "capture_id": None,
                 "hart_indicator": hart_ind,
                 "error": "No valid hex words returned from OpenOCD dump.",
             }
+        if len(all_raw_words) < eff_count:
+            return {
+                "ok": False,
+                "capture_id": None,
+                "hart_indicator": hart_ind,
+                "error": f"Truncated OpenOCD memory dump: received {len(all_raw_words)} of {eff_count} requested words.",
+            }
+        raw_words = all_raw_words[:eff_count]
 
         decoded_vals: List[Optional[Union[int, float]]] = [
             decode_raw_word(w, eff_vt, frac_bits=int(frac_bits or 0)) for w in raw_words
@@ -780,7 +793,14 @@ class HeadlessDebuggerCore(DebuggerContextBase):
         duration_s = round(len(decoded_vals) / fs, 6) if fs else None
 
         ch_dict = {expr_clean: decoded_vals}
-        csv_out = export_capture_csv(save_csv_path, ch_dict, sample_rate_hz=fs) if save_csv_path else None
+        csv_out = None
+        if save_csv_path:
+            try:
+                csv_out = export_capture_csv(save_csv_path, ch_dict, sample_rate_hz=fs)
+            except OSError as csv_err:
+                csv_out = None
+                log_note = f"CSV export failed ({csv_err}); capture stored in memory."
+                del log_note
 
         cap_id = self._register_capture(
             {
@@ -992,6 +1012,10 @@ class HeadlessDebuggerCore(DebuggerContextBase):
     # GROUP D — POLICY-GATED SUPERVISOR WRITE & ROLLBACK (TOOLS #10 - #11)
     # =====================================================================
 
+    def _dwarf_var_byte_size(self, types: dict, t_ref: Any) -> int:
+        from core.elf_dwarf import get_dwarf_type_size
+        return int(get_dwarf_type_size(types, t_ref) or 0)
+
     def write_target_values(
         self,
         writes: Sequence[Dict[str, Any]],
@@ -1118,8 +1142,21 @@ class HeadlessDebuggerCore(DebuggerContextBase):
             if t_info.get("is_const_dwarf"):
                 warnings.append(f"'{expr}' is qualified `const` in DWARF debug info.")
 
+            root_sym = t_info.get("root_symbol")
+            root_bounds: Optional[Tuple[int, int]] = None
+            if root_sym and root_sym in self.var_symbols:
+                try:
+                    r_base = int(self.var_symbols[root_sym], 16)
+                    r_tref = (self.elf_info.get("var_types") or {}).get(root_sym)
+                    r_types = self.elf_info.get("types") or {}
+                    r_sz = int(self._dwarf_var_byte_size(r_types, r_tref)) if (r_types and r_tref is not None) else 0
+                    if r_sz > 0:
+                        root_bounds = (r_base, r_sz)
+                except Exception:
+                    root_bounds = None
+
             allowed, deny_msg = self.write_policy.check_target_allowed(
-                expr, t_info.get("root_symbol"), static_addr_int, eb
+                expr, root_sym, static_addr_int, eb, root_symbol_bounds=root_bounds
             )
             if not allowed and not dry_run:
                 return {"ok": False, "dry_run": False, "transaction_id": None, "applied": [], "warnings": warnings, "error": deny_msg}
@@ -1252,7 +1289,9 @@ class HeadlessDebuggerCore(DebuggerContextBase):
                                 }
 
                             tcl_cmd = f"{st['write_cmd']} {a_hex} {st['raw_hex']}"
-                            ocd.send(tcl_cmd)
+                            w_resp = (ocd.send(tcl_cmd) or "").strip()
+                            if any(err in w_resp.lower() for err in ("error:", "error ", "failed", "invalid command")):
+                                raise RuntimeError(f"OpenOCD rejected '{tcl_cmd}': {w_resp}")
 
                             rb_val = None
                             verified: Optional[bool] = None
@@ -1300,15 +1339,30 @@ class HeadlessDebuggerCore(DebuggerContextBase):
                         if was_running:
                             ocd.send("resume")
             except Exception as e:
-                return {
-                    "ok": False,
-                    "dry_run": False,
-                    "transaction_id": None,
-                    "hart_indicator": self.get_hart_indicator_status(),
-                    "applied": applied_records,
-                    "warnings": warnings,
-                    "error": f"JTAG write transaction failed: {e}",
-                }
+                partial_tx_id = None
+                if tx_rollback_entries:
+                    self._tx_seq += 1
+                    partial_tx_id = f"tx_{self._tx_seq:03d}"
+                    self._transactions.append(
+                        {
+                            "transaction_id": partial_tx_id,
+                            "timestamp": time.time(),
+                            "target_hart": self.get_hart_indicator_status().get("active_hart"),
+                            "reason": f"{reason} [partial_failed]".strip(),
+                            "entries": tx_rollback_entries,
+                        }
+                    )
+                return json_safe(
+                    {
+                        "ok": False,
+                        "dry_run": False,
+                        "transaction_id": partial_tx_id,
+                        "hart_indicator": self.get_hart_indicator_status(),
+                        "applied": applied_records,
+                        "warnings": warnings,
+                        "error": f"JTAG write transaction failed: {e}",
+                    }
+                )
 
         self._tx_seq += 1
         tx_id = f"tx_{self._tx_seq:03d}"

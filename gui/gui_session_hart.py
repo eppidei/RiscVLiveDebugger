@@ -4,7 +4,7 @@ import re
 import threading
 from tkinter import filedialog, messagebox
 
-from ocd_backend import (
+from core.ocd_backend import (
     AUTO_HART_LABEL,
     OpenOCDSession,
     build_openocd_command,
@@ -21,8 +21,8 @@ from ocd_backend import (
     stop_openocd_console,
     wait_for_openocd_ready,
 )
-from ocd_logger import debug_logger
-from widgets_breakpoints import BaseBreakpointWidget
+from core.ocd_logger import debug_logger
+from widgets.widgets_breakpoints import BaseBreakpointWidget
 
 debug_logger.register_module("gui_session", __file__)
 
@@ -294,8 +294,10 @@ class SessionHartMixin:
                 self.log_msg("Hart Probe blocked: OpenOCD session is detached. Click 'Resume Session' first.")
             return
         if self._hart_probe_busy:
+            self._hart_probe_pending = (silent_if_offline, user_switched)
             return
 
+        self._hart_probe_pending = None
         self._refresh_cfg_smp_hint()
         self._hart_probe_busy = True
 
@@ -306,6 +308,16 @@ class SessionHartMixin:
             def _finish():
                 self._hart_probe_busy = False
                 if self._closing or not self.winfo_exists():
+                    return
+
+                pending = getattr(self, "_hart_probe_pending", None)
+                if pending is not None:
+                    self._hart_probe_pending = None
+                    p_silent, p_user = pending
+                    self.probe_target_harts(
+                        silent_if_offline=bool(silent_if_offline and p_silent),
+                        user_switched=bool(user_switched or p_user),
+                    )
                     return
 
                 if not res.get("ok"):
@@ -321,6 +333,7 @@ class SessionHartMixin:
                         self.log_msg(f"Hart Probe: OpenOCD not reachable on port 6666 ({res.get('error', 'offline')}).")
                     return
 
+                self.abort_transfers = False
                 prev_active = self._last_hart_evt.get("active_hart") if self._last_hart_evt else None
                 self._apply_hart_event_ui(res)
 
@@ -379,13 +392,19 @@ class SessionHartMixin:
     def toggle_openocd(self):
         # Escape hatch if user wants to abandon a detached session without reconnecting
         if self.session_detached:
+            ctx_widgets = {
+                b["widget"]
+                for b in ((self.detached_context or {}).get("armed_bps") or [])
+                if b.get("widget") is not None
+            }
             set_session_detached(False)
             clear_openocd_target_cache()
             self.session_detached = False
             self.detached_context = None
             self.stop_all_activity()
+            self.abort_transfers = False
             for w in self.scrollable_frame.winfo_children():
-                if hasattr(w, "mark_state_altered"):
+                if w in ctx_widgets and hasattr(w, "mark_state_altered"):
                     w.mark_state_altered("Detach Aborted")
             self.btn_start_ocd.configure(
                 text="Start OpenOCD", fg_color="#00695C", hover_color="#004D40", state="normal"
@@ -451,11 +470,27 @@ class SessionHartMixin:
                     if self._closing or self.ocd_process is not proc or self.session_detached:
                         return
                     if not ready:
-                        self.after(0, lambda: self._set_hart_badge_offline(connecting=False))
-                        if self.target_mode_var.get() != "Attach (Running)":
-                            self.after(0, lambda e=err: self.log_msg(f"Target ELF Auto-Load skipped: {e}"))
-                        else:
-                            self.after(0, lambda e=err: self.log_msg(f"OpenOCD readiness note: {e}"))
+                        exited = proc.poll() is not None
+
+                        def _on_not_ready():
+                            if self._closing or not self.winfo_exists():
+                                return
+                            self._set_hart_badge_offline(connecting=False)
+                            if exited and self.ocd_process is proc:
+                                self.ocd_process = None
+                                self.btn_start_ocd.configure(
+                                    text="Start OpenOCD", fg_color="#00695C", hover_color="#004D40"
+                                )
+                                self._set_prestart_ocd_controls_state(True)
+                            if self.target_mode_var.get() != "Attach (Running)":
+                                self.log_msg(f"Target ELF Auto-Load skipped: {err}")
+                            else:
+                                self.log_msg(f"OpenOCD readiness note: {err}")
+
+                        try:
+                            self.after(0, _on_not_ready)
+                        except Exception:
+                            pass
                         return
 
                     with self.jtag_lock:
@@ -653,6 +688,11 @@ class SessionHartMixin:
 
         self.btn_resume_ocd.configure(text="Reconnecting...", state="disabled")
         self.btn_start_ocd.configure(state="disabled")
+        alive_bp_cmds = [
+            b["set_cmd"]
+            for b in (self.detached_context.get("armed_bps") or [])
+            if b.get("widget") is not None and b["widget"].winfo_exists() and b.get("set_cmd")
+        ]
 
         def _resume_worker():
             spawned_proc = None
@@ -727,10 +767,9 @@ class SessionHartMixin:
 
                         resynced_count = 0
                         if state_intact:
-                            for b in ctx["armed_bps"]:
-                                if b["widget"].winfo_exists() and b["set_cmd"]:
-                                    ocd.send(b["set_cmd"])
-                                    resynced_count += 1
+                            for cmd_s in alive_bp_cmds:
+                                ocd.send(cmd_s)
+                                resynced_count += 1
                 except Exception as e:
                     if spawned_proc is not None:
                         stop_openocd_console(spawned_proc)
@@ -900,6 +939,8 @@ class SessionHartMixin:
         messagebox.showwarning("Target State Altered During JTAG Detach", detail_msg)
 
     def reset_target(self):
+        self.abort_transfers = False
+
         def _task():
             with self.jtag_lock:
                 try:
@@ -910,6 +951,9 @@ class SessionHartMixin:
                     self.target_halted_at_bp = False
 
                     def _after_rst():
+                        for w in self.scrollable_frame.winfo_children():
+                            if isinstance(w, BaseBreakpointWidget) and w.winfo_exists():
+                                w.force_disarm_local(note="CPU Reset")
                         if probe_res.get("ok"):
                             self._apply_hart_event_ui(probe_res)
                         else:

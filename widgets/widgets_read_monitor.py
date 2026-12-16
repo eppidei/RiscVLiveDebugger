@@ -1,6 +1,7 @@
 # widgets_read_monitor.py
 import math
 import re
+import struct
 import threading
 import time
 from collections import deque
@@ -10,11 +11,11 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 from matplotlib.ticker import FuncFormatter
 
-from elf_dwarf import execute_address_plan
-from gui_autocomplete import SymbolAutocomplete
-from ocd_backend import OpenOCDSession
-from ocd_logger import debug_logger
-from widgets_base import (
+from core.elf_dwarf import execute_address_plan
+from gui.gui_autocomplete import SymbolAutocomplete
+from core.ocd_backend import OpenOCDSession, parse_ocd_scalar_word
+from core.ocd_logger import debug_logger
+from widgets.widgets_base import (
     BITFIELD_FORMATS,
     MONITOR_FORMATS,
     BaseWidget,
@@ -817,6 +818,7 @@ class ReadMonitor(BaseWidget):
             if not self.is_var_valid():
                 self.auto_poll.set(False)
                 return
+            self.app.abort_transfers = False
             self._poll_start_time = time.monotonic()
             self._plot_synced = False
             self._sync_gen += 1
@@ -925,7 +927,9 @@ class ReadMonitor(BaseWidget):
                                         read_output = _do_planned_read()
                                     finally:
                                         ocd.send("resume")
-                            ok = (special_tag in ("NULL", "UNALIGNED")) or bool(read_output and ":" in read_output)
+                            ok = (special_tag in ("NULL", "UNALIGNED")) or (
+                                parse_ocd_scalar_word(read_output) is not None
+                            )
                     except Exception:
                         ok = False
                     jtag_ms = (time.perf_counter() - t_lock) * 1000.0
@@ -986,27 +990,35 @@ class ReadMonitor(BaseWidget):
             self.x_data = deque(self.x_data, maxlen=buf_sz)
             self.y_data = deque(self.y_data, maxlen=buf_sz)
 
-        match = re.search(r":\s*([0-9a-fA-F]+)", response or "")
-        if match:
+        parsed_word = parse_ocd_scalar_word(response)
+        if parsed_word is not None:
             try:
                 v_type = self.var_type.get()
                 is_signed = v_type.startswith("int")
                 bits = self._get_data_bits()
-                raw_val = int(match.group(1), 16) & ((1 << bits) - 1)
+                raw_val = parsed_word & ((1 << bits) - 1)
                 self._last_raw_val = raw_val
 
                 val = raw_val
                 if is_signed and (raw_val & (1 << (bits - 1))):
                     val = raw_val - (1 << bits)
 
-                f_bits = self._get_frac_bits()
-                numeric_val = val / (1 << f_bits) if f_bits > 0 else val
+                fmt = self.display_fmt.get()
+                if fmt == "Float" and bits in (16, 32):
+                    if bits == 32:
+                        f_val = struct.unpack("<f", struct.pack("<I", raw_val))[0]
+                    else:
+                        f_val = struct.unpack("<e", struct.pack("<H", raw_val))[0]
+                    numeric_val = f_val if math.isfinite(f_val) else float("nan")
+                    ratio = 0.0
+                else:
+                    f_bits = self._get_frac_bits()
+                    numeric_val = val / (1 << f_bits) if f_bits > 0 else val
+                    min_v = -(1 << (bits - 1)) if is_signed else 0
+                    max_v = (1 << (bits - 1)) - 1 if is_signed else (1 << bits) - 1
+                    ratio = (val - min_v) / (max_v - min_v) if max_v > min_v else 0
 
                 self._render_main_value(raw_val)
-
-                min_v = -(1 << (bits - 1)) if is_signed else 0
-                max_v = (1 << (bits - 1)) - 1 if is_signed else (1 << bits) - 1
-                ratio = (val - min_v) / (max_v - min_v) if max_v > min_v else 0
                 self.progress.set(max(0.0, min(ratio, 1.0)))
 
                 if self.show_bitfields.get():
@@ -1171,4 +1183,9 @@ class ReadMonitor(BaseWidget):
             except Exception:
                 pass
             self._bf_count_timer = None
+        if hasattr(self, "fig") and self.fig is not None:
+            try:
+                self.fig.clear()
+            except Exception:
+                pass
         super().destroy()

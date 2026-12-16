@@ -121,37 +121,43 @@ Although **`Load .elf`** (native `ELF32` and optional `ELF64 (.bin)`) replaces G
 
 ## 3. Modular Architecture & Symbol Files (.elf, .map, .lst)
 
-The codebase is organized into **twenty-three focused Python modules**—splitting the interactive GUI (`customtkinter` + `matplotlib`) into a slim entry point, four GUI mixins, a floating symbol autocomplete/legend controller, and six modular widget files (~400–650 lines each), backed by a zero-GUI-dependency shared core (`elf_dwarf.py`, `dwarf_lines.py`, `elf_expr_planner.py`, `symbol_safety.py`, `ocd_backend.py`, `ocd_logger.py`, `waveform_analysis.py`) and the 4-layer headless MCP server (`mcp_server.py`, `mcp_core.py`, `mcp_context.py`, `mcp_support.py`):
+The codebase is organized into **four focused subpackages** (`core/`, `gui/`, `widgets/`, and `mcp_stack/`) plus **two root-level entry points** (`RiscVDebugger.py` and `mcp_server.py`)—splitting the interactive GUI (`customtkinter` + `matplotlib`) into a slim shell, four GUI mixins, a floating symbol autocomplete/legend controller, and six modular widget tiles, backed by a zero-GUI-dependency shared `core/` package and the 4-layer headless `mcp_stack/` server:
 
 ```text
 RiscVLiveDebugger/
-├── RiscVDebugger.py         # Slim GUI entry point, ToolTip, 3-bar capsule UI builder, footer Debug Log controls & shutdown
-├── gui_session_hart.py      # SessionHartMixin: OpenOCD start/stop, OCD ARGS/clock, Global Hart probe/badge, Reset & Detach/Resume
-├── gui_symbols_loader.py    # SymbolsLoaderMixin: .elf/.map/.lst merging, Target Mode gating, ELF64 objcopy UI & target loader
-├── gui_polling_sync.py      # PollingSyncMixin: Read All / Auto micro-halt engine, 4-Layer Refresh Guard, Align Plots & Sync Target
-├── gui_workspace.py         # WorkspaceMixin: 2D grid Arrange, Delete All (with hw trigger cleanup), Save/Load JSON layouts
-├── gui_autocomplete.py      # Floating dark-mode autocomplete popup, 4-color safety legend footer & red-border input lock
-├── symbol_safety.py         # Headless symbol validator, ISO-C volatile/const propagation & ELF section cacheability advisor
-├── ocd_backend.py           # OpenOCD TCP client, checked load_image, trigger cleanup, hart sync, .map/.lst, RV32IMC step & ELF32/64 loader
-├── ocd_logger.py            # Optional zero-overhead thread-safe diagnostic logger (./logs/ocd_debug_*.log, Standard & Verbose TCL)
-├── elf_dwarf.py             # Pure-Python ELF32/ELF64 section/symtab + DWARF (v2-v5) .debug_info parser & unified re-exports
-├── dwarf_lines.py           # LEB128/string binary readers & DWARF (v2-v5) .debug_line state-machine parser
-├── elf_expr_planner.py      # DWARF qualifier/type graph queries & C struct/array/pointer static/dynamic expression planner
-├── waveform_analysis.py     # Pure-Python stats, signal health, step-response solver, radix-2 FFT, and spec verifier
-├── mcp_server.py            # Headless stdio MCP entry point, 4-tier JSON/CLI config loader, 11-tool schemas & transport
-├── mcp_core.py              # HeadlessDebuggerCore: live JTAG status/reads, waveform capture store & write/rollback (Tools #5-#11)
-├── mcp_context.py           # DebuggerContextBase: symbols/source correlation, hart indicator & OCD launch config (Tools #1-#4)
-├── mcp_support.py           # Offline DWARF qualifier/type introspection, word/Q-format/bitfield codecs & startup WritePolicy
-├── widgets_base.py          # BaseWidget (2D grid snap, drag/resize, scrollbars, symbol-controller lifecycle) & word/format codecs
-├── widgets_read_monitor.py  # ReadMonitor (independent Type/Fmt, Q-format Frac, dynamic 1..32 bitfields, plot & portrait reflow)
-├── widgets_writers.py       # Active RAM writers: VarSlider, EnumSelectorWidget & MemFileLoader
-├── widgets_telemetry.py     # Passive monitors (MemBlockPlotter, AliveLightWidget) & backwards-compatible widget re-exports
-├── widgets_breakpoints.py   # BaseBreakpointWidget (STOPPED/NEXT inspector, Step Over/Into), BreakOnFunc, BreakOnLine, BreakOnVar
-├── widgets_roi.py           # RoiCropWidget (2D rectangular region selector, linear formula evaluator & 4x4 target sync)
-├── mcp_server_config.json   # (Optional) MCP startup config with multi-board profiles & inline supervisor write_policy
-├── requirements.txt         # customtkinter, matplotlib (optional: mcp for official SDK transport)
+├── RiscVDebugger.py                 # Root GUI launcher (`python RiscVDebugger.py`)
+├── mcp_server.py                    # Root headless MCP launcher (`python mcp_server.py`)
+├── core/                            # Shared zero-GUI-dependency backend, ELF/DWARF, safety & DSP math
+│   ├── ocd_backend.py               # OpenOCD TCP client, checked load_image, hart sync, RV32/RV64 step & ELF loader
+│   ├── ocd_logger.py                # Optional thread-safe diagnostic logger (./logs/ocd_debug_*.log) & ANSI viewer
+│   ├── elf_dwarf.py                 # Pure-Python ELF32/ELF64 section/symtab + DWARF (v2-v5) .debug_info parser
+│   ├── dwarf_lines.py               # LEB128/string binary readers & DWARF (v2-v5) .debug_line state-machine parser
+│   ├── elf_expr_planner.py          # DWARF qualifier/type graph queries & C struct/array/pointer expression planner
+│   ├── symbol_safety.py             # Headless symbol validator, ISO-C volatile/const & ELF section cache advisor
+│   └── waveform_analysis.py         # Pure-Python stats, signal health, step-response solver, radix-2 FFT & grading
+├── gui/                             # CustomTkinter dashboard shell, toolbar/session mixins & autocomplete
+│   ├── app.py                       # ModernOpenOCD_GUI, ToolTip, 3-bar capsule UI builder & footer Debug Log controls
+│   ├── gui_session_hart.py          # SessionHartMixin: OpenOCD start/stop, OCD ARGS/clock, Hart probe & Detach/Resume
+│   ├── gui_symbols_loader.py        # SymbolsLoaderMixin: .elf/.map/.lst merging, Target Mode gating & ELF64 loader UI
+│   ├── gui_polling_sync.py          # PollingSyncMixin: Read All / Auto micro-halt engine, Refresh Guard & Sync Target
+│   ├── gui_workspace.py             # WorkspaceMixin: 2D grid Arrange, Delete All (hw trigger cleanup), Save/Load JSON
+│   └── gui_autocomplete.py          # Floating dark-mode autocomplete popup, 4-color safety legend & red-border lock
+├── widgets/                         # Modular 2D workspace tiles (monitors, writers, ROI & breakpoints)
+│   ├── widgets_base.py              # BaseWidget (2D grid snap, drag/resize, scrollbars) & word/Q-format codecs
+│   ├── widgets_read_monitor.py      # ReadMonitor (independent Type/Fmt, Q-format Frac, 1..32 bitfields, plot/portrait)
+│   ├── widgets_writers.py           # Active RAM writers: VarSlider, EnumSelectorWidget & MemFileLoader
+│   ├── widgets_telemetry.py         # Passive monitors: MemBlockPlotter & AliveLightWidget
+│   ├── widgets_breakpoints.py       # BaseBreakpointWidget (STOPPED/NEXT inspector, Step Over/Into), Func/Line/Var BPs
+│   └── widgets_roi.py               # RoiCropWidget (2D rectangular region selector, linear formulas & 4x4 target sync)
+├── mcp_stack/                       # Headless Model Context Protocol (MCP) server stack (avoids shadowing PyPI `mcp`)
+│   ├── mcp_server.py                # 4-tier JSON/CLI config loader, 11-tool schemas & dual SDK/stdlib stdio transport
+│   ├── mcp_core.py                  # HeadlessDebuggerCore: live JTAG status/reads, waveform store & write/rollback
+│   ├── mcp_context.py               # DebuggerContextBase: symbols/source correlation, hart indicator & OCD config
+│   └── mcp_support.py               # Offline DWARF qualifier/type introspection, codecs & startup WritePolicy
+├── mcp_server_config.json           # Multi-board MCP startup config template & inline supervisor write_policy
+├── requirements.txt                 # customtkinter, matplotlib (optional: mcp for official SDK transport)
 ├── README.md
-├── LICENSE                  # Apache 2.0
+├── LICENSE                          # Apache 2.0
 └── NOTICE
 ```
 
@@ -159,21 +165,21 @@ RiscVLiveDebugger/
 
 ```text
 +---------------------------------------------+   +-----------------------------------------------+
-|   Modular GUI (RiscVDebugger.py + Mixins)   |   |   AI Client (VS Code / Claude / Cursor)       |
+|   Modular GUI (RiscVDebugger.py -> gui/)    |   |   AI Client (VS Code / Claude / Cursor)       |
 |   gui_session_hart   | gui_symbols_loader   |   |   "Verify loop vs spec" / "Analyze buffer"    |
 |   gui_polling_sync   | gui_workspace        |   +-----------------------+-----------------------+
-|   gui_autocomplete   | symbol_safety        |                           | stdio (JSON-RPC 2.0)
+|   gui_autocomplete   | widgets/*            |                           | stdio (JSON-RPC 2.0)
 |   [Monitors] [Writers/ROI] [Breakpoints]    |                           v
 +----------------------+----------------------+   +-----------------------------------------------+
-                       |                          |   Modular Headless MCP Server                 |
+                       |                          |   Modular Headless MCP Server (mcp_stack/)    |
                        |                          |   mcp_server.py  + mcp_server_config.json     |
-                       |                          |   mcp_core.py    + waveform_analysis.py       |
+                       |                          |   mcp_core.py    + core/waveform_analysis.py  |
                        |                          |   mcp_context.py + mcp_support.py (Policy)    |
                        |                          +-----------------------+-----------------------+
                        +------------------------+-------------------------+
                                                 |
                                                 v
-    Shared Core (elf_dwarf / dwarf_lines / elf_expr_planner + ocd_backend + ocd_logger / Port 6666)
+    Shared Core (core/: elf_dwarf / dwarf_lines / elf_expr_planner / symbol_safety / ocd_backend / ocd_logger)
   - Thread-safe Mutex Lock & Halted-State Preservation (never resumes human-halted cores)
   - Live Autocomplete, Red-Border Invalid Lock & 4-Color Volatile / Cache Coherency Advisor
   - Global Target Hart / Core Sync with Automatic Discovery & Graceful Fallback

@@ -9,7 +9,6 @@ returned dictionaries are strictly JSON-safe (no raw NaN or Infinity).
 """
 from __future__ import annotations
 
-import cmath
 import csv
 import math
 import os
@@ -121,9 +120,14 @@ def export_capture_csv(
 
     ch_names = list(channels.keys())
     n_rows = max((len(v) for v in channels.values()), default=0)
-    has_time = (timestamps_s is not None and len(timestamps_s) == n_rows) or (
-        _is_finite(sample_rate_hz) and float(sample_rate_hz) > 0.0
+    valid_ts = (
+        timestamps_s is not None
+        and len(timestamps_s) == n_rows
+        and n_rows > 0
+        and _is_finite(timestamps_s[0])
     )
+    valid_fs = _is_finite(sample_rate_hz) and float(sample_rate_hz) > 0.0
+    has_time = valid_ts or valid_fs
 
     header = ["sample_index"]
     if has_time:
@@ -136,11 +140,13 @@ def export_capture_csv(
         for i in range(n_rows):
             row: List[Any] = [i]
             if has_time:
-                if timestamps_s is not None and len(timestamps_s) == n_rows and _is_finite(timestamps_s[i]):
-                    t_val = float(timestamps_s[i]) - float(timestamps_s[0])
-                else:
+                if valid_ts and _is_finite(timestamps_s[i]):
+                    t_val: Optional[float] = float(timestamps_s[i]) - float(timestamps_s[0])
+                elif valid_fs:
                     t_val = i / float(sample_rate_hz)
-                row.append(f"{t_val:.6f}")
+                else:
+                    t_val = None
+                row.append("" if t_val is None else f"{t_val:.6f}")
             for ch in ch_names:
                 seq = channels[ch]
                 val = seq[i] if i < len(seq) else None
@@ -833,11 +839,19 @@ def _compute_step_response(
 
     # Decide if an actual step transient occurred
     if setpoint_val is not None:
-        detected_step = abs(cmd_span) > max(1e-9, 0.08 * max(pk2pk, abs(setpoint_val) * 0.01))
+        cmd_exceeds_floor = abs(cmd_span) > max(1e-9, 0.08 * max(pk2pk, abs(setpoint_val) * 0.01))
+        signal_actually_moved = pk2pk > max(1e-9, 0.03 * abs(cmd_span))
+        detected_step = cmd_exceeds_floor and signal_actually_moved
     else:
         detected_step = pk2pk > 1e-9 and abs(resp_span) >= 0.35 * pk2pk
 
     if not detected_step:
+        at_target = (
+            abs(target_val - steady_state) <= max(1e-9, (settling_band_pct / 100.0) * max(1.0, abs(target_val)))
+            if setpoint_val is not None
+            else pk2pk <= max(1e-9, (settling_band_pct / 100.0) * max(1.0, abs(target_val)))
+        )
+        no_resp = setpoint_val is not None and not at_target
         return (
             {
                 "detected_step": False,
@@ -850,12 +864,12 @@ def _compute_step_response(
                 "rise_time_10_90_s": None,
                 "rise_time_10_90_samples": None,
                 "peak_value": _json_float(max(series)),
-                "overshoot_pct": 0.0 if setpoint_val is not None else None,
+                "overshoot_pct": None if no_resp else (0.0 if setpoint_val is not None else None),
                 "settling_band_pct": _json_float(settling_band_pct, 2),
                 "settling_time_2pct_s": None,
                 "settling_time_s": None,
-                "settled": pk2pk <= max(1e-9, (settling_band_pct / 100.0) * max(1.0, abs(target_val))),
-                "damping_regime": "steady_state_no_step",
+                "settled": at_target,
+                "damping_regime": "no_response" if no_resp else "steady_state_no_step",
             },
             {"detected_step": False},
         )
@@ -1199,7 +1213,7 @@ def _synthesize_diagnostics(
             )
     elif spectral.get("oscillation_sustained"):
         f_hz = spectral.get("dominant_freq_hz")
-        if f_hz is not None:
+        if f_hz is not None and f_hz > 0.0:
             notes.append(f"Periodic/oscillatory waveform dominated by {f_hz:.4f} Hz (period {1.0 / f_hz:.4f} s).")
         else:
             notes.append(

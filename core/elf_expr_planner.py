@@ -218,6 +218,9 @@ class _ExprParser:
         raise ValueError(f"Unexpected token '{t}'.")
 
 
+_OCD_ADDR_WORD_RE = re.compile(r"^\s*0x[0-9a-fA-F]+\s*:\s*([0-9a-fA-F]+)\b", re.MULTILINE)
+
+
 def _lookup_symbol_hex(name: str, symbol_table: dict, var_symbols: dict, func_symbols: dict):
     if var_symbols and name in var_symbols:
         return var_symbols[name]
@@ -225,7 +228,7 @@ def _lookup_symbol_hex(name: str, symbol_table: dict, var_symbols: dict, func_sy
         return symbol_table[name]
     if func_symbols and name in func_symbols:
         return func_symbols[name]
-    if re.fullmatch(r"0[xX][0-9a-fA-F]+|\d[0-9a-fA-F]*|[0-9a-fA-F]{8,}", name):
+    if re.fullmatch(r"0[xX][0-9a-fA-F]+", name):
         return f"0x{int(name, 16):08X}"
     return None
 
@@ -256,10 +259,21 @@ def plan_c_expression(
     if not raw:
         return None, "Wait: Enter a variable name, array[idx], struct.field, *ptr, ptr->field, or 0x hex address."
 
-    types = (elf_info or {}).get("types") or {}
+    raw_types = (elf_info or {}).get("types") or {}
+    types = dict(raw_types)
+    synth_counter = 0
+
+    def _alloc_synth_type(synth_dict: dict) -> int:
+        nonlocal synth_counter
+        synth_counter -= 1
+        while synth_counter in types:
+            synth_counter -= 1
+        types[synth_counter] = synth_dict
+        return synth_counter
+
     var_types = (elf_info or {}).get("var_types") or {}
     has_elf = bool(elf_info)
-    has_dwarf_types = bool(types and var_types)
+    has_dwarf_types = bool(raw_types and var_types)
     ptr_default_sz = (elf_info or {}).get("addr_size", 4)
 
     direct = _lookup_symbol_hex(raw, symbol_table, var_symbols, func_symbols)
@@ -358,9 +372,8 @@ def plan_c_expression(
                 if t_unw["kind"] == "array":
                     rem_dims = t_unw.get("dims", [])[1:]
                     if rem_dims:
-                        synth = {"kind": "array", "target": t_unw.get("target"), "dims": rem_dims}
-                        types[-id(synth)] = synth
-                        return base_a, steps, -id(synth), None
+                        synth_id = _alloc_synth_type({"kind": "array", "target": t_unw.get("target"), "dims": rem_dims})
+                        return base_a, steps, synth_id, None
                     return base_a, steps, t_unw.get("target"), None
                 raise LookupError(f"Type Error: Cannot dereference non-pointer '{raw}' (type is {t_unw['kind']}).")
             steps.append(("deref", ptr_default_sz, raw))
@@ -385,9 +398,8 @@ def plan_c_expression(
                             sub_count *= d
                         stride = sub_count * get_dwarf_type_size(types, elem_t)
                         _append_offset_step(steps, idx * stride)
-                        synth = {"kind": "array", "target": elem_t, "dims": dims[1:]}
-                        types[-id(synth)] = synth
-                        return base_a, steps, -id(synth), None
+                        synth_id = _alloc_synth_type({"kind": "array", "target": elem_t, "dims": dims[1:]})
+                        return base_a, steps, synth_id, None
                     stride = get_dwarf_type_size(types, elem_t)
                     _append_offset_step(steps, idx * stride)
                     return base_a, steps, elem_t, None
@@ -497,15 +509,16 @@ def execute_address_plan(plan: dict, ocd, final_align: int = 1):
             if (cur_addr % min(4, ptr_sz)) != 0:
                 return None, "UNALIGNED"
             resp = ocd.send(f"mdw 0x{cur_addr:08X}")
-            m = re.search(r":\s*([0-9a-fA-F]+)", resp or "")
+            m = _OCD_ADDR_WORD_RE.search(resp or "")
             if not m:
                 return None, "ERR"
             ptr_val = int(m.group(1), 16)
             if ptr_sz == 8:
                 resp_hi = ocd.send(f"mdw 0x{(cur_addr + 4):08X}")
-                m_hi = re.search(r":\s*([0-9a-fA-F]+)", resp_hi or "")
-                if m_hi:
-                    ptr_val |= int(m_hi.group(1), 16) << 32
+                m_hi = _OCD_ADDR_WORD_RE.search(resp_hi or "")
+                if not m_hi:
+                    return None, "ERR"
+                ptr_val |= int(m_hi.group(1), 16) << 32
             if ptr_val == 0:
                 return None, "NULL"
             cur_addr = ptr_val
