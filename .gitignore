@@ -13,7 +13,8 @@ logs/
 venv/
 env/
 
-#Temporary flat-binary & waveform capture artifacts
+# Temporary flat-binary, local GUI session state & waveform capture artifacts
+.gui_session.json
 *.tmp
 captures/
 

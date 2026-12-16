@@ -1,4 +1,5 @@
 # gui/app.py
+import json
 import os
 import sys
 import threading
@@ -10,13 +11,18 @@ _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _PROJECT_ROOT not in sys.path:
     sys.path.insert(0, _PROJECT_ROOT)
 
+SESSION_CONFIG_PATH = os.path.join(_PROJECT_ROOT, ".gui_session.json")
+
 import matplotlib
 matplotlib.use("TkAgg")
 
 from core.ocd_backend import (
     AUTO_HART_LABEL,
     DEFAULT_SOFTCONSOLE_GCC_BIN,
+    get_requested_target_hart,
+    normalize_hart_spec,
     set_hart_event_callback,
+    set_requested_target_hart,
     stop_openocd_console,
 )
 from core.ocd_logger import debug_logger, open_log_file_external
@@ -203,12 +209,19 @@ class ModernOpenOCD_GUI(
         self._suppress_hart_cb = False
         self._cfg_has_smp = False
         self._closing = False
+        self._loading_session_cfg = False
+        self._session_save_timer = None
 
         self.protocol("WM_DELETE_WINDOW", self.on_closing)
 
         self.build_ui()
+        restored = self._load_session_config()
+        self._install_session_persistence_traces()
         set_hart_event_callback(self._schedule_backend_hart_event)
-        self.log_msg("Ready. Load a .elf or .map file (and optional .lst file for Break on Line).")
+        if restored:
+            self.log_msg("Ready. Restored OpenOCD & menu settings from last session.")
+        else:
+            self.log_msg("Ready. Load a .elf or .map file (and optional .lst file for Break on Line).")
         self.after(300, lambda: self.probe_target_harts(silent_if_offline=True))
 
     def _tip(self, widget, text: str):
@@ -402,8 +415,9 @@ class ModernOpenOCD_GUI(
             placeholder_text='Optional pre-CFG Tcl / CLI args — e.g.  set DEVICE MPFS  or  --command "set DEVICE MPFS"',
         )
         self.ent_ocd_extra.pack(side="left", fill="x", expand=True, padx=(0, 4))
-        self.ent_ocd_extra.bind("<Return>", lambda e: self._refresh_cfg_smp_hint(), add="+")
-        self.ent_ocd_extra.bind("<FocusOut>", lambda e: self._refresh_cfg_smp_hint(), add="+")
+        self.ent_ocd_extra.bind("<Return>", lambda e: (self._refresh_cfg_smp_hint(), self.save_session_config()), add="+")
+        self.ent_ocd_extra.bind("<FocusOut>", lambda e: (self._refresh_cfg_smp_hint(), self._schedule_save_session_config()), add="+")
+        self.ent_ocd_extra.bind("<KeyRelease>", lambda e: self._schedule_save_session_config(), add="+")
         self._tip(
             self.ent_ocd_extra,
             "Optional Pre-Start OpenOCD Commands / CLI Overrides (applied BEFORE -f <.cfg>):\n"
@@ -574,11 +588,16 @@ class ModernOpenOCD_GUI(
         )
         self.ent_objcopy_path.pack(side="left", fill="x", expand=True, padx=(0, 4))
         self.ent_objcopy_path.bind(
-            "<Return>", lambda e: self._refresh_objcopy_status(auto_fill=False, log_result=True), add="+"
+            "<Return>",
+            lambda e: (self._refresh_objcopy_status(auto_fill=False, log_result=True), self.save_session_config()),
+            add="+",
         )
         self.ent_objcopy_path.bind(
-            "<FocusOut>", lambda e: self._refresh_objcopy_status(auto_fill=False, log_result=False), add="+"
+            "<FocusOut>",
+            lambda e: (self._refresh_objcopy_status(auto_fill=False, log_result=False), self._schedule_save_session_config()),
+            add="+",
         )
+        self.ent_objcopy_path.bind("<KeyRelease>", lambda e: self._schedule_save_session_config(), add="+")
         self._tip(
             self.ent_objcopy_path,
             "Path to RISC-V GNU objcopy executable OR toolchain 'bin' directory:\n"
@@ -1043,7 +1062,138 @@ class ModernOpenOCD_GUI(
             "Optional file logger (./logs/ocd_debug_*.log). OFF by default for zero polling overhead.",
         )
 
+    # --- PERSISTENT LAST-SESSION MENU CONFIGURATION ---
+    def _load_session_config(self) -> bool:
+        """Restores OpenOCD exe, cfg, extra args, JTAG speed, target hart, objcopy & poll period from last session."""
+        if not os.path.isfile(SESSION_CONFIG_PATH):
+            return False
+        self._loading_session_cfg = True
+        try:
+            with open(SESSION_CONFIG_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return False
+
+            exe_p = str(data.get("ocd_exe_path") or "").strip()
+            cfg_p = str(data.get("ocd_cfg_path") or "").strip()
+            extra_s = str(data.get("extra_ocd_cmds") or "").strip()
+            spd_s = str(data.get("jtag_speed") or "").strip()
+            hart_s = str(data.get("target_hart") or "").strip()
+            objcopy_s = str(data.get("objcopy_path") or "").strip()
+            iv_s = str(data.get("read_all_interval") or "").strip()
+
+            if exe_p:
+                self.ocd_exe_path.set(exe_p)
+            if cfg_p:
+                self.ocd_cfg_path.set(cfg_p)
+            if extra_s:
+                self.set_ocd_extra_cmds(extra_s)
+            if spd_s:
+                self.ocd_jtag_speed.set(spd_s)
+            if objcopy_s:
+                self.set_objcopy_input_path(objcopy_s)
+            if iv_s.isdigit():
+                self.read_all_interval.set(str(max(250, min(60000, int(iv_s)))))
+
+            if hart_s:
+                norm_hart = normalize_hart_spec(hart_s)
+                set_requested_target_hart(norm_hart)
+                if norm_hart == "auto":
+                    self._set_hart_combo_display(AUTO_HART_LABEL)
+                else:
+                    cur_vals = list(self.DEFAULT_HART_CHOICES)
+                    if hart_s not in cur_vals:
+                        cur_vals.insert(1, hart_s)
+                        self.hart_combo.configure(values=cur_vals)
+                    self._set_hart_combo_display(hart_s)
+                self._set_hart_badge_offline(connecting=False)
+
+            self._refresh_cfg_smp_hint()
+            return bool(exe_p or cfg_p or extra_s or (spd_s and spd_s != "Default (.cfg)") or (hart_s and normalize_hart_spec(hart_s) != "auto"))
+        except Exception as exc:
+            debug_logger.log_exception("GUI", "Could not load .gui_session.json", exc)
+            return False
+        finally:
+            self._loading_session_cfg = False
+
+    def _install_session_persistence_traces(self):
+        def _on_cfg_var_changed(*_args):
+            if self._loading_session_cfg:
+                return
+            self._refresh_cfg_smp_hint()
+            self._schedule_save_session_config()
+
+        def _on_var_changed(*_args):
+            if self._loading_session_cfg:
+                return
+            self._schedule_save_session_config()
+
+        def _on_hart_var_changed(*_args):
+            if self._loading_session_cfg or self._suppress_hart_cb:
+                return
+            self._schedule_save_session_config()
+
+        self.ocd_exe_path.trace_add("write", _on_var_changed)
+        self.ocd_cfg_path.trace_add("write", _on_cfg_var_changed)
+        self.ocd_jtag_speed.trace_add("write", _on_var_changed)
+        self.target_hart_var.trace_add("write", _on_hart_var_changed)
+        self.read_all_interval.trace_add("write", _on_var_changed)
+
+    def _schedule_save_session_config(self, delay_ms: int = 250):
+        if self._loading_session_cfg or self._closing:
+            return
+        if self._session_save_timer is not None:
+            try:
+                self.after_cancel(self._session_save_timer)
+            except Exception:
+                pass
+            self._session_save_timer = None
+        try:
+            self._session_save_timer = self.after(delay_ms, self.save_session_config)
+        except Exception:
+            pass
+
+    def save_session_config(self):
+        if self._loading_session_cfg:
+            return
+        if self._session_save_timer is not None:
+            try:
+                self.after_cancel(self._session_save_timer)
+            except Exception:
+                pass
+            self._session_save_timer = None
+
+        req_hart = get_requested_target_hart()
+        if req_hart == "auto":
+            hart_to_save = AUTO_HART_LABEL
+        else:
+            typed_hart = self.target_hart_var.get().strip()
+            hart_to_save = typed_hart if (typed_hart and normalize_hart_spec(typed_hart) != "auto") else req_hart
+
+        payload = {
+            "ocd_exe_path": self.ocd_exe_path.get().strip(),
+            "ocd_cfg_path": self.ocd_cfg_path.get().strip(),
+            "extra_ocd_cmds": self.get_ocd_extra_cmds(),
+            "jtag_speed": self.ocd_jtag_speed.get().strip() or "Default (.cfg)",
+            "target_hart": hart_to_save,
+            "objcopy_path": self.get_objcopy_input_path(),
+            "read_all_interval": self.read_all_interval.get().strip() or "1000",
+        }
+        tmp_path = SESSION_CONFIG_PATH + ".tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+            os.replace(tmp_path, SESSION_CONFIG_PATH)
+        except Exception as exc:
+            debug_logger.log_exception("GUI", "Failed saving .gui_session.json", exc)
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+
     def on_closing(self):
+        self.save_session_config()
         self._closing = True
         set_hart_event_callback(None)
         try:

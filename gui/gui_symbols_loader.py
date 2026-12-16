@@ -47,13 +47,15 @@ class SymbolsLoaderMixin:
         if text:
             self.ent_objcopy_path.insert(0, text)
         else:
-            if self.focus_get() is not self.ent_objcopy_path._entry:
+            if self.focus_get() is not getattr(self.ent_objcopy_path, "_entry", None):
                 try:
                     self.ent_objcopy_path._activate_placeholder()
                 except Exception:
                     pass
         if prev_state == "disabled":
             self.ent_objcopy_path.configure(state="disabled")
+        if hasattr(self, "_schedule_save_session_config"):
+            self._schedule_save_session_config()
 
     def _refresh_objcopy_status(self, auto_fill: bool = False, log_result: bool = False) -> str:
         user_val = self.get_objcopy_input_path()

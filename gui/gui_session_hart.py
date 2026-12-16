@@ -31,23 +31,39 @@ class SessionHartMixin:
     """OpenOCD server lifecycle, pre-start CLI/clock controls, global hart sync, and JTAG detach/resume."""
 
     def browse_exe(self):
+        cur_exe = self.ocd_exe_path.get().strip()
+        init_dir = os.path.dirname(cur_exe) if (cur_exe and os.path.isdir(os.path.dirname(cur_exe))) else None
         fp = filedialog.askopenfilename(
             title="Select openocd.exe",
+            initialdir=init_dir,
             filetypes=[("Executable", "*.exe"), ("All Files", "*.*")],
         )
         if fp:
             self.ocd_exe_path.set(fp)
+            if hasattr(self, "save_session_config"):
+                self.save_session_config()
             if self.elf64_loader_enabled.get():
                 self._refresh_objcopy_status(auto_fill=not bool(self.get_objcopy_input_path()), log_result=False)
 
     def browse_cfg(self):
+        cur_cfg = self.ocd_cfg_path.get().strip()
+        init_dir = os.path.dirname(cur_cfg) if (cur_cfg and os.path.isdir(os.path.dirname(cur_cfg))) else None
+        if not init_dir:
+            cur_exe = self.ocd_exe_path.get().strip()
+            if cur_exe:
+                scripts_cand = os.path.normpath(os.path.join(os.path.dirname(cur_exe), "..", "share", "openocd", "scripts"))
+                if os.path.isdir(scripts_cand):
+                    init_dir = scripts_cand
         fp = filedialog.askopenfilename(
             title="Select main OpenOCD .cfg",
+            initialdir=init_dir,
             filetypes=[("Config Files", "*.cfg"), ("All Files", "*.*")],
         )
         if fp:
             self.ocd_cfg_path.set(fp)
             self._refresh_cfg_smp_hint()
+            if hasattr(self, "save_session_config"):
+                self.save_session_config()
 
     def get_ocd_extra_cmds(self) -> str:
         if hasattr(self, "ent_ocd_extra") and self.ent_ocd_extra.winfo_exists():
@@ -65,7 +81,7 @@ class SessionHartMixin:
             self.ent_ocd_extra.insert(0, text)
         else:
             # Trigger placeholder_text restoration when unfocused
-            if self.focus_get() is not self.ent_ocd_extra._entry:
+            if self.focus_get() is not getattr(self.ent_ocd_extra, "_entry", None):
                 try:
                     self.ent_ocd_extra._activate_placeholder()
                 except Exception:
@@ -73,6 +89,8 @@ class SessionHartMixin:
         if prev_state == "disabled":
             self.ent_ocd_extra.configure(state="disabled")
         self._refresh_cfg_smp_hint()
+        if hasattr(self, "_schedule_save_session_config"):
+            self._schedule_save_session_config()
 
     def clear_ocd_extra_cmds(self):
         if getattr(self, "ocd_process", None) is not None or getattr(self, "session_detached", False):
@@ -275,6 +293,8 @@ class SessionHartMixin:
         if self._suppress_hart_cb or getattr(self, "session_detached", False):
             return
         set_requested_target_hart(choice)
+        if hasattr(self, "save_session_config"):
+            self.save_session_config()
         self.probe_target_harts(silent_if_offline=True, user_switched=True)
 
     def _on_hart_entry_commit(self, event=None):
@@ -285,6 +305,8 @@ class SessionHartMixin:
         is_return = bool(event is not None and getattr(event, "keysym", "") == "Return")
         if norm != get_requested_target_hart() or is_return:
             set_requested_target_hart(typed)
+            if hasattr(self, "save_session_config"):
+                self.save_session_config()
             self.probe_target_harts(silent_if_offline=True, user_switched=True)
 
     def probe_target_harts(self, silent_if_offline: bool = False, user_switched: bool = False):
@@ -421,6 +443,8 @@ class SessionHartMixin:
             return
 
         if self.ocd_process is None:
+            if hasattr(self, "save_session_config"):
+                self.save_session_config()
             exe = self.ocd_exe_path.get().strip()
             cfg = self.ocd_cfg_path.get().strip()
             extra = self.get_ocd_extra_cmds()
