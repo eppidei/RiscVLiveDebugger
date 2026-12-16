@@ -1,0 +1,7 @@
+# GUI Dashboard dependencies (required for RiscVDebugger.py)
+customtkinter>=5.2.0
+matplotlib>=3.7.0
+
+# Optional: Official MCP SDK transport for mcp_server.py
+# (Not required — mcp_server.py includes a built-in zero-dependency stdlib stdio JSON-RPC 2.0 server)
+# mcp>=1.2.0

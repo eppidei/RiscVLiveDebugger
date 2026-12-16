@@ -1,1 +1,23 @@
-__pycache__
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Diagnostic & session logs
+logs/
+*.log
+*.log.*
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Temporary flat-binary, local GUI session state & waveform capture artifacts
+.gui_session.json
+*.tmp
+captures/
+
+# OS / Editor metadata
+.DS_Store
+Thumbs.db

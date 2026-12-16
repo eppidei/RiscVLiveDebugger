@@ -1,0 +1,40 @@
+{
+  "_comment": "MCP Server startup config template for RISC-V Live Debugger. Set active_profile (or pass --profile <name>) to activate a board preset.",
+  "ocd_host": "127.0.0.1",
+  "ocd_port": 6666,
+  "ocd_exe": "openocd",
+  "jtag_speed_khz": "Default (.cfg)",
+  "active_profile": null,
+
+  "profiles": {
+    "polarfire_soc_hart0": {
+      "ocd_cfg": "C:/Microchip/SoftConsole-v2022.2-RISC-V-747/openocd/share/openocd/scripts/board/microsemi-riscv.cfg",
+      "extra_ocd_cmds": "set DEVICE MPFS",
+      "jtag_speed_khz": 2000,
+      "target_hart": "mpfs.hart0_e51",
+      "elf": "Debug/mpfs_firmware.elf",
+      "source_roots": ["src"]
+    },
+    "miv_fpga": {
+      "ocd_cfg": "C:/Microchip/SoftConsole-v2022.2-RISC-V-747/openocd/share/openocd/scripts/board/microsemi-riscv.cfg",
+      "extra_ocd_cmds": "",
+      "jtag_speed_khz": 6000,
+      "target_hart": "auto",
+      "elf": "Debug/miv_app.elf",
+      "source_roots": ["src"]
+    }
+  },
+
+  "write_policy": {
+    "writes_enabled": false,
+    "require_allowlist": true,
+    "allowed_symbols": ["pid_cfg.kp", "pid_cfg.ki", "pid_cfg.kd", "motor_target_rpm"],
+    "denied_symbols": ["safety_*", "fault_*"],
+    "allowed_address_ranges": [["0x60000000", "0x6000FFFF"]],
+    "clamps": {
+      "pid_cfg.kp": [0.0, 5.0],
+      "pid_cfg.ki": {"min": 0.0, "max": 2.0, "action": "clamp"},
+      "motor_target_rpm": {"min": 0, "max": 3000, "action": "reject"}
+    }
+  }
+}
