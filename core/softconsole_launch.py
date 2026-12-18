@@ -823,7 +823,7 @@ def execute_target_reset_or_restart(
         if target_pc_int is None:
             return {"ok": False, "error": pc_err}
 
-    with OpenOCDSession(timeout=4.0) as ocd:
+    with OpenOCDSession(timeout=15.0) as ocd:
         active_hart = (ocd.send("target current") or "").strip()
         if _is_ocd_target_error(active_hart) or not active_hart:
             active_hart = get_effective_target_hart() or "target"

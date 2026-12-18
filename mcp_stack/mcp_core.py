@@ -58,7 +58,7 @@ class HeadlessDebuggerCore(DebuggerContextBase):
 
     MAX_READS_PER_HALT = 16
     MAX_WORDS_PER_SLICE = 128
-    MAX_HALT_SLICE_MS = 45.0
+    MAX_HALT_SLICE_MS = 450.0
     HALT_BREATHER_S = 0.003
     MAX_JTAG_DUTY_FRAC = 0.65
     MAX_STORED_CAPTURES = 64

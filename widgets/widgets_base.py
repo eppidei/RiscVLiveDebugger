@@ -1,6 +1,7 @@
 # widgets_base.py
 import math
 import struct
+import threading
 import tkinter as tk
 import customtkinter as ctk
 
@@ -184,6 +185,17 @@ class BaseWidget(ctk.CTkFrame):
         self._symbol_controllers = []
 
         self._build_scroll_viewport()
+
+    def after(self, ms, func=None, *args, **kw):
+        if threading.current_thread() is not threading.main_thread():
+            app_ref = getattr(self, "app", None)
+            if getattr(app_ref, "_closing", False):
+                return None
+            try:
+                return super().after(ms, func, *args, **kw)
+            except (RuntimeError, tk.TclError):
+                return None
+        return super().after(ms, func, *args, **kw)
 
     # --- SYMBOL AUTOCOMPLETE & VALIDATION LIFECYCLE HOOKS ---
     def register_symbol_controller(self, controller):

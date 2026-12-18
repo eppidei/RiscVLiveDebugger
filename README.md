@@ -12,7 +12,7 @@ Debugging real-time firmware (motor control, PWM power stages, closed-loop PIDs,
 
 | Traditional GDB / Heavy IDE Pain | How RISC-V Live Debugger Solves It |
 | :--- | :--- |
-| **Long halts crash real-time hardware** (freezing PWMs, communication buses, and watchdogs). | **Micro-Halt Bursts & 4-Layer Refresh Guard:** Slices live reads/writes into microsecond JTAG windows (`<= 45 ms` cap, `<= 65%` bus-load auto-throttle) with an **Attach-First** safety model that never resets a running board unexpectedly. |
+| **Long halts crash real-time hardware** (freezing PWMs, communication buses, and watchdogs). | **Micro-Halt Bursts & 4-Layer Refresh Guard:** Slices live reads/writes into bounded JTAG windows (`<= 450 ms` cap, `<= 65%` bus-load auto-throttle) with an **Attach-First** safety model that never resets a running board unexpectedly. |
 | **Continuous watch polling desynchronizes & locks up GDB.** | **Direct OpenOCD TCL (`port 6666`):** Stateless, mutex-serialized socket transactions that stay rock-solid across hours of live tuning and detach cleanly in one click. |
 | **No native live plots, fixed-point ($Q$-format), or bitfield decoders.** | **2D Modular Instrument Workspace:** Resizable strip-chart monitors, $Q$-format scalers, dynamic 1–32 bitfield decoders, array histograms, sliders, enum switchers, and 2D ROI mappers. |
 | **Multi-GB IDE required just to load a RAM test build or inspect a struct.** | **Zero-Package ELF32/ELF64 & DWARF v2–v5 Engine:** Pure-Python parser resolves `cfg.pid.kp`, `matrix[1][3]`, and `ptr->field`, drives live color-coded autocomplete, and downloads `ELF32` / `ELF64` RAM builds without GDB. |

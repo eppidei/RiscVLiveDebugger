@@ -650,7 +650,7 @@ class SessionHartMixin:
             snap_hart = get_effective_target_hart()
             with self.jtag_lock:
                 try:
-                    with OpenOCDSession(timeout=2.0, ignore_detach=True) as ocd:
+                    with OpenOCDSession(timeout=8.0, ignore_detach=True) as ocd:
                         snap_hart = get_effective_target_hart() or snap_hart
                         if halt_before_detach:
                             ocd.send("halt; wait_halt")
@@ -787,7 +787,7 @@ class SessionHartMixin:
             probe_res = None
             with self.jtag_lock:
                 try:
-                    with OpenOCDSession(timeout=2.5, ignore_detach=True) as ocd:
+                    with OpenOCDSession(timeout=12.0, ignore_detach=True) as ocd:
                         # Ensure we verify registers against the exact hart snapshotted before Detach
                         snap_hart = ctx.get("active_hart")
                         if snap_hart and get_requested_target_hart() == "auto":

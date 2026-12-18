@@ -157,7 +157,7 @@ class WorkspaceMixin:
             def _cleanup_hw_triggers():
                 with self.jtag_lock:
                     try:
-                        with OpenOCDSession(timeout=2.0) as ocd:
+                        with OpenOCDSession(timeout=8.0) as ocd:
                             state = (ocd.send("[target current] curstate") or "").strip().lower()
                             was_running = "running" in state
                             if was_running:

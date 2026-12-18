@@ -1318,6 +1318,16 @@ class ModernOpenOCD_GUI(
             except OSError:
                 pass
 
+    def after(self, ms, func=None, *args, **kw):
+        if threading.current_thread() is not threading.main_thread():
+            if getattr(self, "_closing", False):
+                return None
+            try:
+                return super().after(ms, func, *args, **kw)
+            except (RuntimeError, tk.TclError):
+                return None
+        return super().after(ms, func, *args, **kw)
+
     def on_closing(self):
         self.save_session_config()
         self._closing = True

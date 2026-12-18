@@ -1101,7 +1101,7 @@ class BaseBreakpointWidget(BaseWidget):
                 ctx = None
                 with self.app.jtag_lock:
                     try:
-                        with OpenOCDSession(timeout=2.0) as ocd:
+                        with OpenOCDSession(timeout=6.0) as ocd:
                             ctx = inspect_halted_execution_context(
                                 ocd,
                                 func_symbols=self.app.func_symbols,
@@ -1660,7 +1660,7 @@ class BaseBreakpointWidget(BaseWidget):
                 if not self.is_halted_here or getattr(self.app, "session_detached", False):
                     return
                 try:
-                    with OpenOCDSession(timeout=4.0) as ocd:
+                    with OpenOCDSession(timeout=10.0) as ocd:
                         res = self._read_vars_coalesced_locked(ocd, var_names)
                 except Exception as e:
                     try:
@@ -1836,7 +1836,7 @@ class BaseBreakpointWidget(BaseWidget):
             def _arm_task():
                 with self.app.jtag_lock:
                     try:
-                        with OpenOCDSession(timeout=2.0) as ocd:
+                        with OpenOCDSession(timeout=12.0) as ocd:
                             state = ocd.send("[target current] curstate")
                             was_running = "running" in state
                             if was_running:
@@ -1891,7 +1891,7 @@ class BaseBreakpointWidget(BaseWidget):
         def _disarm_task():
             with self.app.jtag_lock:
                 try:
-                    with OpenOCDSession(timeout=2.0) as ocd:
+                    with OpenOCDSession(timeout=8.0) as ocd:
                         state = ocd.send("[target current] curstate")
                         was_running = "running" in state
                         if was_running:
@@ -1983,7 +1983,7 @@ class BaseBreakpointWidget(BaseWidget):
             hart_lbl = ""
             with self.app.jtag_lock:
                 try:
-                    with OpenOCDSession(timeout=4.0) as ocd:
+                    with OpenOCDSession(timeout=8.0) as ocd:
                         hart_lbl = get_effective_target_hart()
                         ctx = inspect_halted_execution_context(
                             ocd,
@@ -2055,21 +2055,27 @@ class BaseBreakpointWidget(BaseWidget):
         addr_to_line = getattr(self.app, "lst_addr_to_line", None) or get_last_lst_meta().get("addr_to_line")
         clear_cmd = getattr(self, "clear_cmd", None)
         set_cmd = getattr(self, "set_cmd", None)
+        keep_trig = bool(self.keep_armed.get())
+        is_wp_trig = bool(set_cmd and set_cmd.strip().lower().startswith("wp "))
 
         def _step_task():
             step_info = None
             new_ctx = None
             results = {}
             err_str = None
+            disarmed_one_shot = False
             with self.app.jtag_lock:
                 try:
-                    with OpenOCDSession(timeout=5.0) as ocd:
+                    with OpenOCDSession(timeout=15.0) as ocd:
                         state = (ocd.send("[target current] curstate") or "").strip().lower()
                         if "halted" not in state:
                             err_str = f"Target is not halted ({state})."
                         else:
-                            if self.is_armed and clear_cmd:
+                            if self.is_armed and clear_cmd and (not keep_trig or is_wp_trig):
                                 ocd.send(clear_cmd)
+                                if not keep_trig:
+                                    self.is_armed = False
+                                    disarmed_one_shot = True
                             try:
                                 step_info = perform_riscv_step(
                                     ocd,
@@ -2077,7 +2083,7 @@ class BaseBreakpointWidget(BaseWidget):
                                     addr_to_line=addr_to_line,
                                 )
                             finally:
-                                if self.is_armed and set_cmd:
+                                if self.is_armed and keep_trig and is_wp_trig and set_cmd:
                                     try:
                                         ocd.send(set_cmd)
                                     except Exception:
@@ -2095,6 +2101,8 @@ class BaseBreakpointWidget(BaseWidget):
                 self._stepping = False
                 if not self.winfo_exists():
                     return
+                if disarmed_one_shot:
+                    self.arm_btn.configure(text="Arm Breakpoint", fg_color="#00838F", hover_color="#006064")
                 self.arm_btn.configure(state="normal")
                 if not self.is_halted_here:
                     self._sync_arm_and_border_state()
@@ -2219,15 +2227,17 @@ class BaseBreakpointWidget(BaseWidget):
         def _resume_task():
             with self.app.jtag_lock:
                 try:
-                    with OpenOCDSession(timeout=2.0) as ocd:
+                    with OpenOCDSession(timeout=10.0) as ocd:
                         cur_pc = read_riscv_pc(ocd)
-                        ocd.send(self.clear_cmd)
+                        if self.is_armed and getattr(self, "clear_cmd", None):
+                            ocd.send(self.clear_cmd)
                         active_bps = get_active_ocd_bp_addrs(ocd)
                         had_other_bp = cur_pc in active_bps
                         if had_other_bp:
                             ocd.send(f"rbp 0x{cur_pc:08X}")
 
-                        ocd.send("step")
+                        if keep or had_other_bp:
+                            ocd.send("step")
 
                         if had_other_bp:
                             ocd.send(f"bp 0x{cur_pc:08X} 2 hw")

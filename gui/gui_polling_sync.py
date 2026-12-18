@@ -20,7 +20,7 @@ class PollingSyncMixin:
 
     MAX_READS_PER_HALT = 16          # Max scalar commands before brief firmware resume breather
     MAX_WORDS_PER_SLICE = 128        # Max 8/16/32-bit words read in a single halt window
-    MAX_HALT_SLICE_MS = 45.0         # Max wall-clock ms to hold a running CPU halted per slice
+    MAX_HALT_SLICE_MS = 450.0        # Max wall-clock ms to hold a running CPU halted per slice (sized for USB HID JTAG)
     HALT_BREATHER_S = 0.003          # 3 ms CPU execution window between micro-halt slices
     MAX_SAFE_BATCH_WORDS = 1024      # Confirmation threshold for huge manual 'Read All' dumps
     MAX_AUTO_PLOTTER_WORDS = 256     # Safe per-plotter word cap during continuous 'Read All Auto'
@@ -834,7 +834,7 @@ class PollingSyncMixin:
                                     f"Read All: Updated {updated} widget(s) ({len(unique_keys)} unique read(s), "
                                     f"{total_words} words) in {total_ms:.0f} ms."
                                 )
-                            if max_slice_ms > 80.0:
+                            if max_slice_ms > 600.0:
                                 self.log_msg(
                                     f"[Refresh Guard] Notice: Single JTAG halt lasted {max_slice_ms:.0f} ms "
                                     "(check JTAG TCK speed or reduce block dump sizes if watchdogs trip)."

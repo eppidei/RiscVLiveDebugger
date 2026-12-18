@@ -267,8 +267,8 @@ class DebuggerContextBase:
     def _open_ocd_session(
         self,
         target_hart: Optional[str] = None,
-        timeout: float = 2.5,
-        connect_timeout: float = 0.35,
+        timeout: float = 8.0,
+        connect_timeout: float = 1.5,
         force_probe: bool = False,
     ) -> Iterator[Tuple[OpenOCDSession, Dict[str, Any]]]:
         """
@@ -276,6 +276,8 @@ class DebuggerContextBase:
         Supports optional temporary per-call `target_hart` overrides (with alias/index matching
         and graceful fallback) while restoring the global hart preference afterward.
         """
+        timeout = max(8.0, float(timeout or 8.0))
+        connect_timeout = max(1.5, float(connect_timeout or 1.5))
         prev_req = get_requested_target_hart()
         prev_eff = get_effective_target_hart()
         has_temp_override = target_hart is not None and normalize_hart_spec(target_hart) != prev_req

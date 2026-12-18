@@ -461,8 +461,8 @@ def probe_openocd_targets(ocd=None, host="127.0.0.1", port=6666, emit_event: boo
         with OpenOCDSession(
             host=host,
             port=port,
-            timeout=2.0,
-            connect_timeout=0.3,
+            timeout=5.0,
+            connect_timeout=1.5,
             apply_hart=False,
         ) as sess:
             return _sync_target_hart_on_session(sess, force_probe=True, emit_event=emit_event)
@@ -477,8 +477,8 @@ class OpenOCDSession:
         self,
         host="127.0.0.1",
         port=6666,
-        timeout=2.0,
-        connect_timeout=0.3,
+        timeout=5.0,
+        connect_timeout=1.5,
         ignore_detach=False,
         apply_hart=True,
     ):
@@ -1334,9 +1334,16 @@ def decode_riscv_insn_details(insn: int, insn_len: int, pc_int: int, xlen: int =
 
 def fetch_riscv_insn_at_pc(ocd, pc_int: int):
     """
-    Fetches the 16-bit or 32-bit RISC-V instruction at 2-byte-aligned pc_int via 'mdh'.
+    Fetches the 16-bit or 32-bit RISC-V instruction at 2-byte-aligned pc_int.
+    Uses loaded .elf .text bytes when available (zero JTAG round-trips), falling back to 'mdh'.
     Returns (insn_word, insn_len_bytes, kind).
     """
+    if _LAST_ELF_INFO:
+        ew, elen = read_elf_insn_word(_LAST_ELF_INFO, pc_int)
+        if ew is not None:
+            dec = decode_riscv_insn_details(ew, elen, pc_int)
+            return ew, elen, dec["kind"]
+
     resp = ocd.send(f"mdh 0x{pc_int:08X} 2")
     halfwords = [w & 0xFFFF for w in parse_ocd_dump_words(resp)]
 
@@ -1641,7 +1648,7 @@ def get_active_ocd_bp_addrs(ocd) -> set:
     bp_out = ocd.send("bp") or ""
     return {
         int(m.group(1), 16)
-        for m in re.finditer(r"^\s*0x([0-9a-fA-F]+)", bp_out, re.MULTILINE)
+        for m in re.finditer(r"(?:^\s*|breakpoint[^:\n]*:\s*)0x([0-9a-fA-F]+)", bp_out, re.IGNORECASE | re.MULTILINE)
     }
 
 
@@ -1711,7 +1718,7 @@ def perform_riscv_step(
     mode: str = "over",
     addr_to_line: dict = None,
     max_line_steps: int = 24,
-    call_timeout_s: float = 3.0,
+    call_timeout_s: float = 5.0,
 ) -> dict:
     """Executes 'Step Over' (mode='over') or 'Step Into' (mode='into') on a halted RISC-V target."""
     if not addr_to_line and _LAST_LST_META.get("addr_to_line"):
