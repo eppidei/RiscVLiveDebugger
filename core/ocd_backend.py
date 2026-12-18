@@ -2082,6 +2082,7 @@ def load_elf_to_target(
     objcopy_path: str = "",
     ocd_exe_path: str = "",
     progress_cb=None,
+    launch_profile: dict = None,
 ) -> dict:
     """
     Downloads an ELF32 binary natively via OpenOCD 'load_image', or (when allow_elf64_bin=True)
@@ -2254,8 +2255,25 @@ def load_elf_to_target(
             if wp_cleared > 0:
                 notes.append(f"Cleared {wp_cleared} active hardware watchpoint(s) prior to load.")
 
-            if load_mode == "reset_run":
-                rst_out = ocd.send("reset init") or ""
+            prof = launch_profile or {}
+            use_launch_prof = (load_mode == "launch_profile")
+
+            want_init_reset = (load_mode == "reset_run") or (
+                use_launch_prof and bool(prof.get("do_first_reset", True))
+            )
+            init_rst_type = (
+                (prof.get("first_reset_type") or "init").strip().lower()
+                if use_launch_prof
+                else "init"
+            )
+            if init_rst_type not in ("init", "halt", "run"):
+                init_rst_type = "init"
+
+            if want_init_reset:
+                rst_cmd = "reset init" if init_rst_type == "init" else (
+                    "reset halt" if init_rst_type == "halt" else "reset run; halt; wait_halt 1000"
+                )
+                rst_out = ocd.send(rst_cmd) or ""
                 state = (ocd.send("[target current] curstate") or "").strip().lower()
                 if "halted" not in state:
                     ocd.send("reset halt")
@@ -2264,12 +2282,16 @@ def load_elf_to_target(
                     ocd.send("halt; wait_halt")
                     state = (ocd.send("[target current] curstate") or "").strip().lower()
                     notes.append(
-                        "reset-init did not halt core (ndmreset/SRST unwired?); fell back to Debug Module halt."
+                        f"'{rst_cmd}' did not halt core (ndmreset/TRST unwired?); fell back to Debug Module halt."
                     )
                 elif "error" in rst_out.lower():
-                    notes.append(f"reset-init note: {rst_out.strip()}")
+                    notes.append(f"Initial reset note: {rst_out.strip()}")
             else:
                 state = (ocd.send("[target current] curstate") or "").strip().lower()
+
+            if use_launch_prof and prof.get("other_init_tcl"):
+                ocd.send(prof["other_init_tcl"])
+                notes.append(f"Ran launch init Tcl: {prof['other_init_tcl']}")
 
             if "halted" not in state:
                 return {
@@ -2330,11 +2352,58 @@ def load_elf_to_target(
                     }
                 verified_hw = got_hw0
 
-            ocd.send(f"reg pc 0x{entry_pc:08X}")
+            from core.softconsole_launch import resolve_pc_target_address, set_pc_across_openocd_targets
+
+            if use_launch_prof and prof.get("do_second_reset"):
+                sec_t = (prof.get("second_reset_type") or "init").strip().lower()
+                if sec_t not in ("init", "halt", "run"):
+                    sec_t = "init"
+                ocd.send(f"reset {sec_t}")
+                st_sec = (ocd.send("[target current] curstate") or "").strip().lower()
+                if "halted" not in st_sec:
+                    ocd.send("halt; wait_halt 1000")
+                notes.append(f"Executed pre-run 'reset {sec_t}'.")
+
+            if use_launch_prof and prof.get("other_run_tcl"):
+                ocd.send(prof["other_run_tcl"])
+                notes.append(f"Ran post-load Tcl: {prof['other_run_tcl']}")
+
+            target_pc = entry_pc
+            if use_launch_prof:
+                if prof.get("set_pc_register") and prof.get("pc_register_hex"):
+                    ov_pc, _, _ = resolve_pc_target_address(
+                        prof["pc_register_hex"], elf_info=elf_info, func_symbols=elf_info.get("func_symbols")
+                    )
+                    if ov_pc is not None:
+                        target_pc = ov_pc
+                elif prof.get("pc_mode") in ("all_harts_start", "active_hart_start") and prof.get("pc_symbol"):
+                    sym_pc, _, _ = resolve_pc_target_address(
+                        prof["pc_symbol"], elf_info=elf_info, func_symbols=elf_info.get("func_symbols")
+                    )
+                    if sym_pc is not None:
+                        target_pc = sym_pc
+
+            pc_all_harts = bool(prof.get("pc_mode") == "all_harts_start")
+            restore_hart = active_hart
+            if pc_all_harts and get_requested_target_hart() == "auto" and "u54_" in active_hart.lower():
+                raw_names = (ocd.send("target names") or "").strip()
+                for t in raw_names.split():
+                    if "e51" in t.lower() or "hart0" in t.lower():
+                        restore_hart = t
+                        break
+
+            if not use_launch_prof or prof.get("pc_mode") != "none" or prof.get("set_pc_register"):
+                updated_harts, active_hart = set_pc_across_openocd_targets(
+                    ocd, target_pc, all_harts=pc_all_harts, preferred_restore_hart=restore_hart
+                )
+            else:
+                updated_harts = [active_hart]
+
             if is_64:
                 ver_txt = f"verified 0x{verified_hw:04X}, " if verified_hw is not None else ""
+                hart_scope = f"{len(updated_harts)} harts" if len(updated_harts) > 1 else f"'{active_hart}'"
                 _emit(
-                    f"[ELF64 Load 4/4] Entry @ 0x{entry_pc:08X} ({ver_txt}PC updated on '{active_hart}')."
+                    f"[ELF64 Load 4/4] Entry @ 0x{target_pc:08X} ({ver_txt}PC updated on {hart_scope})."
                 )
 
             base_result = {
@@ -2344,8 +2413,9 @@ def load_elf_to_target(
                 "load_method": "elf64_objcopy_bin" if is_64 else "elf32_native",
                 "objcopy_exe": objcopy_exe or "",
                 "active_hart": active_hart,
+                "updated_harts": updated_harts,
                 "base_lma": base_lma,
-                "entry_pc": entry_pc,
+                "entry_pc": target_pc,
                 "total_bytes": transfer_bytes,
                 "elapsed_s": elapsed_s,
                 "load_output": load_out.strip(),
@@ -2358,30 +2428,57 @@ def load_elf_to_target(
                 base_result["halted"] = False
                 return base_result
 
-            # Mode C: Run _start startup routine (_bss/_data/sp init) and catch execution at main()
+            # Mode C (`break_main`) OR Mode D (`launch_profile`)
             func_syms = elf_info.get("func_symbols") or {}
-            main_hex = func_syms.get("main")
-            if main_hex:
-                main_int = int(main_hex, 16)
-                bp_resp = (ocd.send(f"bp 0x{main_int:08X} 2 hw") or "").lower()
+            if use_launch_prof:
+                want_bp = bool(prof.get("set_stop_at")) and bool((prof.get("stop_at") or "").strip())
+                stop_sym = (prof.get("stop_at") or "").strip() if want_bp else ""
+                do_continue = bool(prof.get("do_continue", True))
+            else:
+                want_bp = True
+                stop_sym = "main" if ("main" in func_syms or "e51" not in func_syms) else "e51"
+                do_continue = True
+
+            stop_addr_int = None
+            if want_bp and stop_sym:
+                stop_addr_int, _, _ = resolve_pc_target_address(
+                    stop_sym, elf_info=elf_info, func_symbols=func_syms
+                )
+
+            if want_bp and stop_addr_int is not None:
+                bp_resp = (ocd.send(f"bp 0x{stop_addr_int:08X} 2 hw") or "").lower()
                 if any(err in bp_resp for err in ("error", "can't add", "failed", "resource")):
-                    notes.append("Could not allocate hardware trigger for main(); left halted at _start entry.")
+                    notes.append(f"Could not allocate hardware trigger for '{stop_sym}'; left halted at entry.")
                     base_result.update(
                         {
                             "halted": True,
                             "halt_sym": "_start",
-                            "halt_addr": f"0x{entry_pc:08X}",
+                            "halt_addr": f"0x{target_pc:08X}",
                             "bp_armed": False,
                         }
                     )
                     return base_result
 
-                if main_int == entry_pc:
+                if not do_continue:
+                    notes.append(
+                        f"Continue=OFF: Left halted at entry 0x{target_pc:08X} with hw breakpoint armed at '{stop_sym}' (0x{stop_addr_int:08X})."
+                    )
                     base_result.update(
                         {
                             "halted": True,
-                            "halt_sym": "main",
-                            "halt_addr": f"0x{main_int:08X}",
+                            "halt_sym": stop_sym,
+                            "halt_addr": f"0x{stop_addr_int:08X}",
+                            "bp_armed": True,
+                        }
+                    )
+                    return base_result
+
+                if stop_addr_int == target_pc:
+                    base_result.update(
+                        {
+                            "halted": True,
+                            "halt_sym": stop_sym,
+                            "halt_addr": f"0x{stop_addr_int:08X}",
                             "bp_armed": True,
                         }
                     )
@@ -2389,39 +2486,61 @@ def load_elf_to_target(
 
                 ocd.send("resume")
                 deadline = time.monotonic() + 2.5
-                hit_main = False
+                hit_stop = False
                 while time.monotonic() < deadline:
                     st = (ocd.send("[target current] curstate") or "").strip().lower()
                     if "halted" in st:
-                        hit_main = True
+                        hit_stop = True
                         break
                     time.sleep(0.025)
 
-                if not hit_main:
+                if not hit_stop:
                     ocd.send("halt; wait_halt")
                     cur_pc = read_riscv_pc(ocd)
                     notes.append(
-                        f"Startup on '{active_hart}' did not reach main() within 2.5s "
-                        f"(paused at 0x{cur_pc:08X}; bp @ main kept armed — verify '{active_hart}' executes main())."
+                        f"Startup on '{active_hart}' did not reach {stop_sym}() within 2.5s "
+                        f"(paused at 0x{cur_pc:08X}; bp @ {stop_sym} kept armed — verify '{active_hart}' executes {stop_sym}())."
                     )
+                else:
+                    cur_pc = read_riscv_pc(ocd)
+                    if cur_pc is not None and abs(cur_pc - stop_addr_int) > 4:
+                        notes.append(
+                            f"Target halted early at PC=0x{cur_pc:08X} before reaching {stop_sym}() (0x{stop_addr_int:08X}) — "
+                            "check for startup ebreak/trap (e.g. Mi-V mtvec / linker address or RVC ISA mismatch)."
+                        )
 
                 base_result.update(
                     {
                         "halted": True,
-                        "halt_sym": "main",
-                        "halt_addr": f"0x{main_int:08X}",
+                        "halt_sym": stop_sym,
+                        "halt_addr": f"0x{stop_addr_int:08X}",
                         "bp_armed": True,
                     }
                 )
                 return base_result
 
-            # Fallback when binary has no 'main' symbol (e.g. pure assembly test)
-            notes.append("No 'main' symbol found in .elf; left halted at entry point.")
+            # No breakpoint requested (or symbol absent) in launch_profile / break_main
+            if use_launch_prof and not want_bp:
+                if do_continue:
+                    ocd.send("resume")
+                    base_result["halted"] = False
+                    return base_result
+                base_result.update(
+                    {
+                        "halted": True,
+                        "halt_sym": "_start",
+                        "halt_addr": f"0x{target_pc:08X}",
+                        "bp_armed": False,
+                    }
+                )
+                return base_result
+
+            notes.append(f"Symbol '{stop_sym or 'main'}' not found in .elf; left halted at entry point.")
             base_result.update(
                 {
                     "halted": True,
-                    "halt_sym": f"0x{entry_pc:08X}",
-                    "halt_addr": f"0x{entry_pc:08X}",
+                    "halt_sym": f"0x{target_pc:08X}",
+                    "halt_addr": f"0x{target_pc:08X}",
                     "bp_armed": False,
                 }
             )

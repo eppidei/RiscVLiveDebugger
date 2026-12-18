@@ -19,10 +19,12 @@ RiscVLiveDebugger/
 │   ├── dwarf_lines.py               # LEB128/string binary readers & DWARF (v2-v5) .debug_line state-machine parser
 │   ├── elf_expr_planner.py          # DWARF qualifier/type graph queries & C struct/array/pointer expression planner
 │   ├── symbol_safety.py             # Headless symbol validator, ISO-C volatile/const & ELF section cache advisor
+│   ├── softconsole_launch.py        # SoftConsole (.launch) XML parser & multi-hart Reset / Soft-Restart engine
 │   └── waveform_analysis.py         # Pure-Python stats, signal health, step-response solver, radix-2 FFT & grading
 ├── gui/                             # CustomTkinter dashboard shell, toolbar/session mixins & autocomplete
 │   ├── app.py                       # ModernOpenOCD_GUI, ToolTip, 3-bar capsule UI, session persistence & footer log
-│   ├── gui_session_hart.py          # SessionHartMixin: OpenOCD start/stop, OCD ARGS/clock, Hart probe & Detach/Resume
+│   ├── gui_session_hart.py          # SessionHartMixin: OpenOCD start/stop, .launch/reset actions & Detach/Resume
+│   ├── gui_launch_dialog.py         # SoftConsole (.launch) importer/editor dialog & GDB-vs-OpenOCD Reset Guide
 │   ├── gui_symbols_loader.py        # SymbolsLoaderMixin: .elf/.map/.lst merging, Target Mode gating & ELF64 loader UI
 │   ├── gui_polling_sync.py          # PollingSyncMixin: Read All / Auto micro-halt engine, Refresh Guard & Sync Target
 │   ├── gui_workspace.py             # WorkspaceMixin: 2D grid Arrange, Delete All (hw trigger cleanup), Save/Load JSON

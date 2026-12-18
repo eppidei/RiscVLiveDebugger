@@ -33,8 +33,8 @@ Debugging real-time firmware (motor control, PWM power stages, closed-loop PIDs,
   - **`+ Func`, `+ Line`, `+ Var`:** Native RISC-V hardware execution triggers (`bp ... hw`) and data watchpoints (`wp ... r|w|a`) with a live **`STOPPED ▶` / `NEXT ⏭`** execution predictor, C-statement **`Step Over` / `Step Into`**, and gold highlighting on changed RAM variables.
 - **Catch Optimization & Cache Bugs Before They Bite:**
   - Floating **Symbol Autocomplete** color-codes every variable using DWARF qualifiers and ELF sections—**Green** (`volatile` / uncached-safe), **Amber** (missing `volatile` or cached DMA risk), **Cyan** (raw `0x` hex register), **Gray** (`.map`-only)—and locks invalid inputs in red (`#FF5252`) before any JTAG access occurs.
-- **Persist Workspaces & Sessions Automatically:**
-  - Your OpenOCD paths, `Extra Cmds` (e.g., `set DEVICE MPFS`), JTAG clock, and target hart persist automatically across sessions, and entire 2D widget dashboards save/restore via JSON layouts.
+- **Import SoftConsole `.launch` Configs & Persist Sessions Automatically:**
+  - Click **`⚙ .launch`** to directly import Microchip SoftConsole `.launch` XML files (auto-filling `.cfg`, `set DEVICE MPFS`, `.elf`, `thread apply all set $pc=_start`, and entry breakpoints like `e51` / `main`), choose between **All-Harts RAM Soft-Restart (`_start`)** vs. **Hardware Reset (`init` / `halt` / `run`)** with built-in GDB-vs-OpenOCD reset safety warnings, and save OpenOCD settings & 2D widget layouts automatically across sessions.
 
 ---
 
@@ -54,7 +54,7 @@ python RiscVDebugger.py
 3. **Load Symbols (`SYMBOLS` bar):** Click **Load .elf** *(recommended all-in-one for `ELF32` & `ELF64` compiled with `-g`; standalone `.map` and `.lst` are also supported)*.
 4. **Instrument:** Spawn **`+ Read Var`**, **`+ Slider`**, or **`+ Var` (Watchpoint)**, click the symbol box (or press **`↓`**) to pick from color-coded firmware variables, and click **`Read All`** (or toggle **`Auto`** at `1000 ms`).
 
-*(Want to download a compiled `.elf` directly to target RAM without GDB? Switch Target Mode from `Attach (Running)` to `Load .elf & Run` or `Load .elf & Break @ main`—see [OpenOCD & ELF Loading](docs/openocd-and-elf-loading.md).)*
+*(Want to import a SoftConsole `.launch` XML directly or download a compiled `.elf` to target RAM without GDB? Click **`⚙ .launch`** or switch Target Mode from `Attach (Running)` to `Load .elf & Run` / `Load .elf (Launch Config)`—see [OpenOCD & ELF Loading](docs/openocd-and-elf-loading.md).)*
 
 ### 3. Essential Firmware Tip (`volatile` & Uncached DMA Buffers)
 Mark live-monitored/tuned C globals `volatile` so `-O2` doesn't trap them in CPU registers, and place FPGA/DMA-shared buffers in uncached RAM marked `(NOLOAD)` in your linker script:

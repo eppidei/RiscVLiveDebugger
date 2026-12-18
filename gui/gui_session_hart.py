@@ -22,6 +22,17 @@ from core.ocd_backend import (
     wait_for_openocd_ready,
 )
 from core.ocd_logger import debug_logger
+from core.softconsole_launch import (
+    RESET_MODE_HW_HALT,
+    RESET_MODE_HW_INIT,
+    RESET_MODE_HW_RUN,
+    RESET_MODE_LAUNCH_PROFILE,
+    RESET_MODE_RESTART_ALL_HARTS,
+    default_launch_profile,
+    execute_target_reset_or_restart,
+    inspect_cfg_reset_quirks,
+)
+from gui.gui_launch_dialog import SoftConsoleLaunchDialog, ask_or_show_gdb_vs_openocd_reset_guide
 from widgets.widgets_breakpoints import BaseBreakpointWidget
 
 debug_logger.register_module("gui_session", __file__)
@@ -129,17 +140,17 @@ class SessionHartMixin:
         if hasattr(self, "hart_hint_lbl") and self.hart_hint_lbl.winfo_exists():
             if has_mpfs:
                 self.hart_hint_lbl.configure(
-                    text="[MPFS override ready • PolarFire SoC 5-hart SMP]",
+                    text="[MPFS 5-hart SMP]",
                     text_color="#80CBC4",
                 )
             elif has_smp:
                 self.hart_hint_lbl.configure(
-                    text="[SMP in .cfg: breakpoints halt grouped harts]",
+                    text="[SMP in .cfg]",
                     text_color="#80CBC4",
                 )
             else:
                 self.hart_hint_lbl.configure(
-                    text="Global target for reads, writes & breakpoints",
+                    text="",
                     text_color="#78909C",
                 )
 
@@ -434,6 +445,10 @@ class SessionHartMixin:
             self.btn_detach_ocd.configure(text="Detach Session", state="normal")
             self.btn_resume_ocd.configure(text="Resume Session", state="disabled")
             self.btn_rst.configure(state="normal")
+            if hasattr(self, "reset_mode_menu"):
+                self.reset_mode_menu.configure(state="normal")
+            if hasattr(self, "btn_launch_cfg"):
+                self.btn_launch_cfg.configure(state="normal")
             self.hart_combo.configure(state="normal")
             self.btn_probe_harts.configure(state="normal")
             self._set_prestart_ocd_controls_state(True)
@@ -679,6 +694,10 @@ class SessionHartMixin:
                 self.btn_detach_ocd.configure(text="Detached", state="disabled")
                 self.btn_resume_ocd.configure(text="Resume Session", state="normal")
                 self.btn_rst.configure(state="disabled")
+                if hasattr(self, "reset_mode_menu"):
+                    self.reset_mode_menu.configure(state="disabled")
+                if hasattr(self, "btn_launch_cfg"):
+                    self.btn_launch_cfg.configure(state="disabled")
                 self.hart_combo.configure(state="disabled")
                 self.btn_probe_harts.configure(state="disabled")
                 self._set_prestart_ocd_controls_state(False)
@@ -866,6 +885,10 @@ class SessionHartMixin:
         self.btn_detach_ocd.configure(text="Detach Session", state="normal")
         self.btn_resume_ocd.configure(text="Resume Session", state="disabled")
         self.btn_rst.configure(state="normal")
+        if hasattr(self, "reset_mode_menu"):
+            self.reset_mode_menu.configure(state="normal")
+        if hasattr(self, "btn_launch_cfg"):
+            self.btn_launch_cfg.configure(state="normal")
         self.hart_combo.configure(state="normal")
         self.btn_probe_harts.configure(state="normal")
         self._set_prestart_ocd_controls_state(self.ocd_process is None)
@@ -962,32 +985,320 @@ class SessionHartMixin:
         self.log_msg(f"[STATE ALTERED] {reason} detected on Resume Session! Triggers left disarmed.")
         messagebox.showwarning("Target State Altered During JTAG Detach", detail_msg)
 
+    # --- SOFTCONSOLE (.LAUNCH) IMPORTER & MULTI-MODE RESET / SOFT-RESTART ---
+    def open_softconsole_launch_dialog(self):
+        if getattr(self, "session_detached", False):
+            self.log_msg("SoftConsole Launch Dialog blocked while session is detached. Click 'Resume Session' first.")
+            return
+        SoftConsoleLaunchDialog(self)
+
+    def open_reset_behavior_guide(self):
+        ask_or_show_gdb_vs_openocd_reset_guide(self, requested_hw_mode=None)
+
+    def _on_reset_mode_changed(self, _choice: str = None):
+        self._refresh_reset_button_style()
+        if hasattr(self, "_schedule_save_session_config"):
+            self._schedule_save_session_config()
+
+    def _refresh_launch_btn_badge(self):
+        if not hasattr(self, "btn_launch_cfg") or not self.btn_launch_cfg.winfo_exists():
+            return
+        prof = getattr(self, "launch_profile", None) or {}
+        ln = (prof.get("launch_name") or "").strip()
+        if ln:
+            self.btn_launch_cfg.configure(
+                fg_color="#00695C",
+                hover_color="#004D40",
+                border_width=1,
+                border_color="#4DD0E1",
+            )
+            if hasattr(self, "_launch_btn_tip"):
+                self._launch_btn_tip.text = (
+                    f"Active SoftConsole Profile: {ln}.launch\n"
+                    f"• Initial Reset: {'reset ' + prof.get('first_reset_type', 'init') if prof.get('do_first_reset') else 'OFF'}\n"
+                    f"• PC Restart: {prof.get('pc_mode', 'all_harts_start')} ({prof.get('pc_symbol') or '_start'})\n"
+                    f"• Breakpoint: {prof.get('stop_at') if prof.get('set_stop_at') else 'OFF'}  |  "
+                    f"Continue: {'ON' if prof.get('do_continue') else 'OFF'}\n"
+                    "Click to edit or import another SoftConsole .launch file."
+                )
+        else:
+            self.btn_launch_cfg.configure(
+                fg_color="#00838F",
+                hover_color="#006064",
+                border_width=0,
+            )
+
+    def _refresh_reset_button_style(self):
+        if not hasattr(self, "btn_rst") or not self.btn_rst.winfo_exists():
+            return
+        mode = self.reset_mode_var.get()
+        if mode in (RESET_MODE_HW_INIT, RESET_MODE_HW_HALT, RESET_MODE_HW_RUN):
+            self.btn_rst.configure(fg_color="#C62828", hover_color="#8E0000")
+            if hasattr(self, "_rst_btn_tip"):
+                self._rst_btn_tip.text = (
+                    f"Execute '{mode}':\n"
+                    "⚠ Hardware reset targets silicon Boot Vector / eNVM (or sets PC=0x0 on microsemi-riscv.cfg) "
+                    "and does NOT jump to RAM '_start'."
+                )
+        else:
+            self.btn_rst.configure(fg_color="#E65100", hover_color="#BF360C")
+            if hasattr(self, "_rst_btn_tip"):
+                self._rst_btn_tip.text = (
+                    f"Execute '{mode}':\n"
+                    "Clears stale hardware triggers, moves PC cleanly to firmware entry (preserving RAM code), "
+                    "and resumes/halts per mode."
+                )
+
+    def apply_softconsole_launch_profile(
+        self, prof: dict, imported_ocd_meta: dict = None, execute_now: bool = False
+    ):
+        """Applies an imported or edited SoftConsole launch configuration to the dashboard."""
+        merged = default_launch_profile()
+        if isinstance(prof, dict):
+            merged.update(prof)
+        self.launch_profile = merged
+
+        meta = imported_ocd_meta or {}
+        ocd_running = getattr(self, "ocd_process", None) is not None
+        changed_running_args = False
+
+        if meta.get("ocd_exe_path"):
+            if meta["ocd_exe_path"] != self.ocd_exe_path.get().strip():
+                self.ocd_exe_path.set(meta["ocd_exe_path"])
+                if ocd_running:
+                    changed_running_args = True
+        if meta.get("ocd_cfg_path"):
+            if meta["ocd_cfg_path"] != self.ocd_cfg_path.get().strip():
+                self.ocd_cfg_path.set(meta["ocd_cfg_path"])
+                if ocd_running:
+                    changed_running_args = True
+        if "extra_ocd_cmds" in meta and meta.get("ok"):
+            new_extra = (meta.get("extra_ocd_cmds") or "").strip()
+            if new_extra != self.get_ocd_extra_cmds():
+                self.set_ocd_extra_cmds(new_extra)
+                if ocd_running:
+                    changed_running_args = True
+        if meta.get("jtag_speed_khz"):
+            new_spd = str(meta["jtag_speed_khz"])
+            if new_spd != self.ocd_jtag_speed.get().strip():
+                self.ocd_jtag_speed.set(new_spd)
+                if ocd_running:
+                    changed_running_args = True
+
+        for note in (meta.get("notes") or []):
+            self.log_msg(f"[.launch] {note}")
+
+        if changed_running_args:
+            self.log_msg(
+                "[.launch] Updated OpenOCD path/args in toolbar — Stop and Start OpenOCD for new pre-start args to take effect."
+            )
+
+        # Load symbols & executable .elf if present
+        elf_fp = (merged.get("elf_path") or "").strip()
+        if (merged.get("load_symbols") or merged.get("load_executable")) and elf_fp:
+            if os.path.isfile(elf_fp):
+                cur_elf = (self._symbol_sources.get("elf") or {}).get("filepath", "")
+                if os.path.normcase(os.path.abspath(cur_elf)) != os.path.normcase(os.path.abspath(elf_fp)):
+                    self.load_elf_from_path(elf_fp, quiet_elf64_tip=bool(merged.get("load_executable")))
+            else:
+                self.log_msg(
+                    f"[.launch] ELF binary not found on disk yet: '{elf_fp}' (build project or browse to .elf)."
+                )
+
+        # Auto-reset pinned 'mpfs.*' hart back to Auto if switching to a single-hart Mi-V .launch
+        is_mpfs_extra = bool(re.search(r"\bset\s+DEVICE\s+(?:MPFS|G5SOC)", self.get_ocd_extra_cmds(), re.IGNORECASE))
+        if meta.get("ok") and not is_mpfs_extra and get_requested_target_hart().lower().startswith("mpfs."):
+            set_requested_target_hart("auto")
+            self._set_hart_combo_display(AUTO_HART_LABEL)
+            if not ocd_running:
+                self._set_hart_badge_offline(connecting=False)
+            self.log_msg("[.launch] Switched from PolarFire SoC to non-MPFS target — reset TARGET HART to Auto.")
+
+        # Auto-enable ELF64 (.bin) objcopy loader for RV64 debug launches, or turn OFF for RV32 ELF32 launches
+        elf_src = self._symbol_sources.get("elf")
+        if merged.get("load_executable") and elf_src and elf_src.get("is_elf64"):
+            if not self.elf64_loader_enabled.get():
+                self._elf64_warned_once = True
+                self.elf64_loader_enabled.set(True)
+                self.elf64_bar.grid()
+                found_obj = self._refresh_objcopy_status(
+                    auto_fill=not bool(self.get_objcopy_input_path()),
+                    log_result=False,
+                )
+                if found_obj:
+                    self.log_msg(
+                        f"[.launch] Auto-enabled 'ELF64 (.bin)' loader for 64-bit firmware using {os.path.basename(found_obj)}."
+                    )
+                else:
+                    self.log_msg(
+                        "[.launch] Auto-enabled 'ELF64 (.bin)' for 64-bit firmware — please verify RISC-V objcopy path."
+                    )
+        elif elf_src and not elf_src.get("is_elf64") and self.elf64_loader_enabled.get():
+            self.elf64_loader_enabled.set(False)
+            self.elf64_bar.grid_remove()
+            self.log_msg(
+                "[.launch] 32-bit ELF32 firmware detected — using native OpenOCD load_image (ELF64 .bin loader turned OFF)."
+            )
+
+        is_passive_attach = (
+            not merged.get("load_executable")
+            and merged.get("pc_mode") == "none"
+            and not merged.get("do_second_reset")
+            and not merged.get("set_pc_register")
+        )
+        if merged.get("load_executable") and self._has_loadable_elf():
+            self.target_mode_var.set("Load .elf (Launch Config)")
+        else:
+            self.target_mode_var.set("Attach (Running)")
+
+        # Keep RESET on safe '_start' restart when importing an attach-only .launch (which has no restart PC!)
+        if is_passive_attach:
+            self.reset_mode_var.set(RESET_MODE_RESTART_ALL_HARTS)
+        else:
+            self.reset_mode_var.set(RESET_MODE_LAUNCH_PROFILE)
+        self._refresh_cfg_smp_hint()
+        self._refresh_launch_btn_badge()
+        self._refresh_reset_button_style()
+        self._update_target_mode_ui()
+        if hasattr(self, "save_session_config"):
+            self.save_session_config()
+
+        ln_lbl = f"'{merged['launch_name']}.launch'" if merged.get("launch_name") else "SoftConsole Launch Profile"
+        bp_lbl = f", break @ {merged['stop_at']}" if merged.get("set_stop_at") else ""
+        cont_lbl = "Continue=ON" if merged.get("do_continue") else "Continue=OFF (halt @ entry)"
+        self.log_msg(
+            f"[.launch Applied] {ln_lbl} -> Mode: '{self.target_mode_var.get()}', "
+            f"PC: {merged.get('pc_mode')}{bp_lbl}, {cont_lbl}."
+        )
+
+        if execute_now:
+            if self.ocd_process is not None:
+                if merged.get("load_executable") and self._has_loadable_elf():
+                    self.execute_elf_target_load(from_start_ocd=False)
+                else:
+                    self.probe_target_harts(silent_if_offline=False)
+            else:
+                already_up, _ = wait_for_openocd_ready(proc=None, timeout=0.25)
+                if already_up:
+                    if merged.get("load_executable") and self._has_loadable_elf():
+                        self.execute_elf_target_load(from_start_ocd=False)
+                    else:
+                        self.probe_target_harts(silent_if_offline=False)
+                else:
+                    self.toggle_openocd()
+
     def reset_target(self):
+        if getattr(self, "session_detached", False):
+            self.log_msg("Reset blocked: Session is detached. Click 'Resume Session' first.")
+            return
+        if getattr(self, "_reset_busy", False):
+            return
+
+        mode = self.reset_mode_var.get()
+        if mode in (RESET_MODE_HW_INIT, RESET_MODE_HW_HALT, RESET_MODE_HW_RUN) and not getattr(
+            self, "_suppress_hw_reset_warn", False
+        ):
+            choice = ask_or_show_gdb_vs_openocd_reset_guide(self, requested_hw_mode=mode)
+            if choice == "cancel":
+                return
+            if choice == "restart_start":
+                mode = RESET_MODE_RESTART_ALL_HARTS
+                self.reset_mode_var.set(mode)
+                self._refresh_reset_button_style()
+                if hasattr(self, "save_session_config"):
+                    self.save_session_config()
+
+        self._reset_busy = True
         self.abort_transfers = False
+        self.btn_rst.configure(text="...", state="disabled")
+
+        elf_snap = dict(self.elf_info) if self.elf_info else None
+        func_snap = dict(self.func_symbols) if self.func_symbols else None
+        sym_snap = dict(self.symbol_table) if self.symbol_table else None
+        prof_snap = dict(getattr(self, "launch_profile", None) or default_launch_profile())
+        cfg_snap = self.ocd_cfg_path.get().strip()
+        extra_snap = self.get_ocd_extra_cmds()
 
         def _task():
             with self.jtag_lock:
                 try:
-                    with OpenOCDSession(timeout=2.0) as ocd:
-                        clear_all_ocd_triggers(ocd)
-                        ocd.send("reset run")
-                        probe_res = probe_openocd_targets(ocd=ocd, emit_event=False)
-                    self.target_halted_at_bp = False
-
-                    def _after_rst():
-                        for w in self.scrollable_frame.winfo_children():
-                            if isinstance(w, BaseBreakpointWidget) and w.winfo_exists():
-                                w.force_disarm_local(note="CPU Reset")
-                        if probe_res.get("ok"):
-                            self._apply_hart_event_ui(probe_res)
-                        else:
-                            self.update_hart_badge_state("running")
-                        self.log_msg("Cleared triggers and sent 'reset run' to target.")
-
-                    if not self._closing:
-                        self.after(0, _after_rst)
+                    res = execute_target_reset_or_restart(
+                        mode,
+                        elf_info=elf_snap,
+                        func_symbols=func_snap,
+                        symbol_table=sym_snap,
+                        launch_profile=prof_snap,
+                    )
                 except Exception as e:
-                    if not self._closing:
-                        self.after(0, lambda err=str(e): self.log_msg(f"Reset failed (Is OpenOCD running?): {err}"))
+                    res = {"ok": False, "error": f"{e} (Is OpenOCD running on port 6666?)"}
+
+            def _after_rst():
+                self._reset_busy = False
+                if self._closing or not self.winfo_exists():
+                    return
+                if not getattr(self, "session_detached", False):
+                    self.btn_rst.configure(text="Execute", state="normal")
+
+                if not res.get("ok"):
+                    self.log_msg(f"Reset / Restart ERROR: {res.get('error', 'Unknown error')}")
+                    return
+
+                for w in self.scrollable_frame.winfo_children():
+                    if isinstance(w, BaseBreakpointWidget) and w.winfo_exists():
+                        w.force_disarm_local(note="CPU Reset/Restart")
+
+                probe_res = res.get("probe_res")
+                if probe_res and probe_res.get("ok"):
+                    self._apply_hart_event_ui(probe_res)
+
+                for note in (res.get("notes") or []):
+                    self.log_msg(f"[Reset Info] {note}")
+
+                pc_after = res.get("pc_after")
+                quirks = inspect_cfg_reset_quirks(cfg_snap, extra_snap)
+                if pc_after == 0 and mode in (RESET_MODE_HW_INIT, RESET_MODE_HW_HALT):
+                    self.log_msg(
+                        "[HW Reset Warning] Target halted at PC = 0x00000000 ('microsemi-riscv.cfg' init_regs sets reg pc 0). "
+                        "Do NOT resume from 0x0 — use '↻ Restart @ _start (All Harts)' or 'Load' to set Entry PC!"
+                    )
+                elif mode == RESET_MODE_HW_RUN and quirks.get("has_empty_init_reset"):
+                    self.log_msg(
+                        "[HW Reset Note] Sent 'reset run'. Note: 'microsemi-riscv.cfg' defines an empty init_reset proc — "
+                        "choose '↻ Restart @ _start (All Harts)' to restart RAM firmware from _start."
+                    )
+
+                pc_tag = f" | PC = 0x{pc_after:08X}" if pc_after is not None else ""
+                self.log_msg(
+                    f"[Reset / Restart] {res.get('action', mode)} | Active Hart: '{res.get('active_hart', 'target')}'{pc_tag}."
+                )
+
+                if res.get("halted"):
+                    self.disable_all_auto_poll()
+                    self.update_hart_badge_state("halted")
+                    if hasattr(self, "_sync_breakpoint_inspector_widget") and (
+                        res.get("bp_armed") or mode in (RESET_MODE_LAUNCH_PROFILE, RESET_MODE_HW_INIT, RESET_MODE_HW_HALT)
+                    ):
+                        self._sync_breakpoint_inspector_widget(
+                            halt_sym=res.get("halt_sym") or "_start",
+                            halt_addr=res.get("halt_addr") or f"0x{(pc_after or 0):08X}",
+                            bp_armed=bool(res.get("bp_armed")),
+                            is_halted=True,
+                        )
+                    else:
+                        self.target_halted_at_bp = False
+                        self.refresh_other_widgets_halted()
+                else:
+                    self.target_halted_at_bp = False
+                    self.update_hart_badge_state("running")
+                    if res.get("bp_armed") and hasattr(self, "_sync_breakpoint_inspector_widget"):
+                        self._sync_breakpoint_inspector_widget(
+                            halt_sym=res.get("halt_sym") or "main",
+                            halt_addr=res.get("halt_addr") or "0x00000000",
+                            bp_armed=True,
+                            is_halted=False,
+                        )
+
+            if not self._closing:
+                self.after(0, _after_rst)
 
         threading.Thread(target=_task, daemon=True).start()
