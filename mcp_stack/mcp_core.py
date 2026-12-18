@@ -23,6 +23,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 from core.elf_dwarf import execute_address_plan, plan_c_expression
 from core.ocd_backend import (
     OpenOCDSession,
+    format_ocd_read_cmd,
+    format_ocd_write_cmd,
     inspect_halted_execution_context,
     read_riscv_reg,
 )
@@ -213,10 +215,9 @@ class HeadlessDebuggerCore(DebuggerContextBase):
                                 vt = vt or "uint32"
                                 eb = var_type_elem_bytes(vt)
                                 vaddr = self.var_symbols[gsym]
-                                if eb > 1 and (int(vaddr, 16) % eb) != 0:
+                                if min(eb, 4) > 1 and (int(vaddr, 16) % min(eb, 4)) != 0:
                                     continue
-                                cmd = "mdb" if eb == 1 else ("mdh" if eb == 2 else "mdw")
-                                words = parse_ocd_md_words(ocd.send(f"{cmd} {vaddr}"))
+                                words = parse_ocd_md_words(ocd.send(format_ocd_read_cmd(vaddr, bits=eb * 8)), bits=eb * 8)
                                 if words:
                                     ref_var_snapshot[gsym] = decode_raw_word(words[0], vt)
 
@@ -377,17 +378,18 @@ class HeadlessDebuggerCore(DebuggerContextBase):
             eff_vt = plan["suggested_type"]
             eb = var_type_elem_bytes(eff_vt)
 
-        if plan["is_static"] and eb > 1 and (int(plan["static_addr"], 16) % eb) != 0:
+        access_align = min(eb, 4)
+        if plan["is_static"] and access_align > 1 and (int(plan["static_addr"], 16) % access_align) != 0:
             return {
                 **item,
                 "var_type": eff_vt,
                 "ok": False,
                 "status": "UNALIGNED",
                 "resolved_addr": plan["static_addr"],
-                "error": f"Address {plan['static_addr']} is not {eb}-byte aligned for {eff_vt}.",
+                "error": f"Address {plan['static_addr']} is not {access_align}-byte aligned for {eff_vt}.",
             }
 
-        cmd = "mdb" if eb == 1 else ("mdh" if eb == 2 else "mdw")
+        cmd = "mdb" if eb == 1 else ("mdh" if eb == 2 else ("mdw2" if eb == 8 else "mdw"))
         return {**item, "ok": True, "var_type": eff_vt, "elem_bytes": eb, "mem_cmd": cmd, "plan": plan}
 
     def read_target_values(
@@ -461,13 +463,16 @@ class HeadlessDebuggerCore(DebuggerContextBase):
                     hart_ind = self._sync_hart_indicator_state(hart_status, state)
                     was_running = "halted" not in state
 
+                    def _send_scalar_read(cmd_tok: str, addr_s: str) -> str:
+                        return ocd.send(f"mdw {addr_s} 2" if cmd_tok == "mdw2" else f"{cmd_tok} {addr_s}")
+
                     if not was_running:
                         for addr, cmd in unique_static:
-                            static_raw_out[(addr, cmd)] = ocd.send(f"{cmd} {addr}")
+                            static_raw_out[(addr, cmd)] = _send_scalar_read(cmd, addr)
                         for d_idx in dyn_indices:
                             p = prepared[d_idx]
-                            a_hex, p_err = execute_address_plan(p["plan"], ocd, final_align=p["elem_bytes"])
-                            resp = ocd.send(f"{p['mem_cmd']} {a_hex}") if a_hex else ""
+                            a_hex, p_err = execute_address_plan(p["plan"], ocd, final_align=min(p["elem_bytes"], 4))
+                            resp = _send_scalar_read(p["mem_cmd"], a_hex) if a_hex else ""
                             dyn_raw_out[d_idx] = (a_hex, p_err, resp)
                     else:
                         currently_halted = False
@@ -498,14 +503,14 @@ class HeadlessDebuggerCore(DebuggerContextBase):
                         try:
                             for addr, cmd in unique_static:
                                 _open_slice(1)
-                                static_raw_out[(addr, cmd)] = ocd.send(f"{cmd} {addr}")
+                                static_raw_out[(addr, cmd)] = _send_scalar_read(cmd, addr)
                                 slice_ops += 1
                             for d_idx in dyn_indices:
                                 p = prepared[d_idx]
                                 ops_est = 1 + sum(1 for s in p["plan"]["steps"] if s[0] == "deref")
                                 _open_slice(min(ops_est, self.MAX_READS_PER_HALT))
-                                a_hex, p_err = execute_address_plan(p["plan"], ocd, final_align=p["elem_bytes"])
-                                resp = ocd.send(f"{p['mem_cmd']} {a_hex}") if a_hex else ""
+                                a_hex, p_err = execute_address_plan(p["plan"], ocd, final_align=min(p["elem_bytes"], 4))
+                                resp = _send_scalar_read(p["mem_cmd"], a_hex) if a_hex else ""
                                 dyn_raw_out[d_idx] = (a_hex, p_err, resp)
                                 slice_ops += ops_est
                         finally:
@@ -564,7 +569,7 @@ class HeadlessDebuggerCore(DebuggerContextBase):
                 )
                 continue
 
-            words = parse_ocd_md_words(raw_resp)
+            words = parse_ocd_md_words(raw_resp, bits=bits)
             if not words:
                 results.append(
                     {
@@ -582,17 +587,18 @@ class HeadlessDebuggerCore(DebuggerContextBase):
             raw_word = words[0] & ((1 << bits) - 1)
             val = decode_raw_word(raw_word, vt, frac_bits=p["frac_bits"])
             bf_map = extract_bitfields(raw_word, bits, p.get("bitfields"))
-            results.append(
-                {
-                    "expr": p["expr"],
-                    "status": "OK",
-                    "resolved_addr": res_addr,
-                    "var_type": vt,
-                    "raw_hex": f"0x{raw_word:0{nibbles}X}",
-                    "value": val,
-                    "bitfields": bf_map,
-                }
-            )
+            rec_out: Dict[str, Any] = {
+                "expr": p["expr"],
+                "status": "OK",
+                "resolved_addr": res_addr,
+                "var_type": vt,
+                "raw_hex": f"0x{raw_word:0{nibbles}X}",
+                "value": val,
+                "bitfields": bf_map,
+            }
+            if bits == 64 and isinstance(val, int):
+                rec_out["value_str"] = str(val)
+            results.append(rec_out)
 
         return json_safe(
             {
@@ -697,7 +703,7 @@ class HeadlessDebuggerCore(DebuggerContextBase):
                     def _resolve_base_and_head() -> Optional[str]:
                         nonlocal resolved_base_hex, ring_head_val
                         ptr_sz = int(t_info.get("byte_size") or self.elf_info.get("addr_size", 4) or 4)
-                        ptr_align = min(4, ptr_sz) if is_top_ptr_buffer else eb
+                        ptr_align = min(4, ptr_sz) if is_top_ptr_buffer else min(4, eb)
                         a_hex, p_err = execute_address_plan(plan, ocd, final_align=ptr_align)
                         if not a_hex:
                             return f"Base address resolution failed ({p_err})"
@@ -709,29 +715,33 @@ class HeadlessDebuggerCore(DebuggerContextBase):
                             ptr_addr = ptr_words[0] | ((ptr_words[1] << 32) if n_ptr_words == 2 else 0)
                             if ptr_addr == 0:
                                 return "NULL pointer buffer"
-                            if eb > 1 and (ptr_addr % eb) != 0:
+                            if min(eb, 4) > 1 and (ptr_addr % min(eb, 4)) != 0:
                                 return f"Dereferenced buffer pointer 0x{ptr_addr:08X} is unaligned for {eff_vt}"
                             resolved_base_hex = f"0x{ptr_addr:08X}"
                         else:
                             resolved_base_hex = a_hex
 
                         if head_prep is not None:
+                            h_bits = head_prep["elem_bytes"] * 8
                             ha_hex, hp_err = execute_address_plan(
-                                head_prep["plan"], ocd, final_align=head_prep["elem_bytes"]
+                                head_prep["plan"], ocd, final_align=min(head_prep["elem_bytes"], 4)
                             )
                             if not ha_hex:
                                 return f"ring_head_expr resolution failed ({hp_err})"
-                            hw = parse_ocd_md_words(ocd.send(f"{head_prep['mem_cmd']} {ha_hex}"))
+                            h_cmd_s = f"mdw {ha_hex} 2" if head_prep["mem_cmd"] == "mdw2" else f"{head_prep['mem_cmd']} {ha_hex}"
+                            hw = parse_ocd_md_words(ocd.send(h_cmd_s), bits=h_bits)
                             if not hw:
                                 return "Failed reading ring_head_expr value"
                             ring_head_val = int(decode_raw_word(hw[0], head_prep["var_type"]) or 0)
                         return None
 
+                    ocd_total_words = eff_count * 2 if eb == 8 else eff_count
+                    ocd_step_bytes = 4 if eb == 8 else eb
                     if not was_running:
                         err_rh = _resolve_base_and_head()
                         if err_rh:
                             return {"ok": False, "capture_id": None, "hart_indicator": hart_ind, "error": err_rh}
-                        raw_chunks.append(ocd.send(f"{cmd} {resolved_base_hex} {eff_count}"))
+                        raw_chunks.append(ocd.send(f"{cmd} {resolved_base_hex} {ocd_total_words}"))
                     else:
                         ocd.send("halt; wait_halt")
                         halt_slices = 1
@@ -742,17 +752,18 @@ class HeadlessDebuggerCore(DebuggerContextBase):
                                 return {"ok": False, "capture_id": None, "hart_indicator": hart_ind, "error": err_rh}
                             base_int = int(resolved_base_hex, 16)
                             offset = 0
-                            while offset < eff_count:
+                            slice_cap = (self.MAX_WORDS_PER_SLICE & ~1) if eb == 8 else self.MAX_WORDS_PER_SLICE
+                            while offset < ocd_total_words:
                                 if not currently_halted:
                                     time.sleep(self.HALT_BREATHER_S)
                                     ocd.send("halt; wait_halt")
                                     currently_halted = True
                                     halt_slices += 1
-                                sub_cnt = min(self.MAX_WORDS_PER_SLICE, eff_count - offset)
-                                sub_addr = f"0x{(base_int + offset * eb):08X}"
+                                sub_cnt = min(slice_cap, ocd_total_words - offset)
+                                sub_addr = f"0x{(base_int + offset * ocd_step_bytes):08X}"
                                 raw_chunks.append(ocd.send(f"{cmd} {sub_addr} {sub_cnt}"))
                                 offset += sub_cnt
-                                if offset < eff_count:
+                                if offset < ocd_total_words:
                                     ocd.send("resume")
                                     currently_halted = False
                         finally:
@@ -766,7 +777,7 @@ class HeadlessDebuggerCore(DebuggerContextBase):
                     "error": f"Memory buffer capture failed: {e}",
                 }
 
-        all_raw_words = parse_ocd_md_words("\n".join(raw_chunks))
+        all_raw_words = parse_ocd_md_words("\n".join(raw_chunks), bits=eb * 8)
         if not all_raw_words:
             return {
                 "ok": False,
@@ -890,11 +901,13 @@ class HeadlessDebuggerCore(DebuggerContextBase):
                                     a_hex = p["plan"]["static_addr"]
                                     key = (a_hex, cmd)
                                     if key not in static_cache:
-                                        static_cache[key] = parse_ocd_md_words(ocd.send(f"{cmd} {a_hex}"))
+                                        rd_s = f"mdw {a_hex} 2" if cmd == "mdw2" else f"{cmd} {a_hex}"
+                                        static_cache[key] = parse_ocd_md_words(ocd.send(rd_s), bits=eb * 8)
                                     words = static_cache[key]
                                 else:
-                                    a_hex, _ = execute_address_plan(p["plan"], ocd, final_align=eb)
-                                    words = parse_ocd_md_words(ocd.send(f"{cmd} {a_hex}")) if a_hex else []
+                                    a_hex, _ = execute_address_plan(p["plan"], ocd, final_align=min(eb, 4))
+                                    rd_s = (f"mdw {a_hex} 2" if cmd == "mdw2" else f"{cmd} {a_hex}") if a_hex else ""
+                                    words = parse_ocd_md_words(ocd.send(rd_s), bits=eb * 8) if a_hex else []
 
                                 val = decode_raw_word(words[0], vt, frac_bits=p["frac_bits"]) if words else None
                                 series_map[p["expr"]].append(val)
@@ -1112,14 +1125,15 @@ class HeadlessDebuggerCore(DebuggerContextBase):
                 eb = var_type_elem_bytes(eff_vt)
 
             static_addr_int = int(plan["static_addr"], 16) if plan["is_static"] and plan["static_addr"] else None
-            if static_addr_int is not None and eb > 1 and (static_addr_int % eb) != 0:
+            access_align = min(eb, 4)
+            if static_addr_int is not None and access_align > 1 and (static_addr_int % access_align) != 0:
                 return {
                     "ok": False,
                     "dry_run": bool(dry_run),
                     "transaction_id": None,
                     "applied": [],
                     "warnings": warnings,
-                    "error": f"Address {plan['static_addr']} for '{expr}' is not {eb}-byte aligned for {eff_vt}.",
+                    "error": f"Address {plan['static_addr']} for '{expr}' is not {access_align}-byte aligned for {eff_vt}.",
                 }
 
             if static_addr_int is not None:
@@ -1183,7 +1197,13 @@ class HeadlessDebuggerCore(DebuggerContextBase):
             if type_clamp_note:
                 warnings.append(f"'{expr}': {type_clamp_note}")
 
-            r_cmd = "mdb" if eb == 1 else ("mdh" if eb == 2 else "mdw")
+            if eb == 8:
+                warnings.append(
+                    f"'{expr}' ({eff_vt}): 64-bit write uses two 32-bit 'mww' beats inside a single CPU halt "
+                    "(atomic to halted CPU RAM, not single-beat atomic for live 64-bit MMIO/DMA registers)."
+                )
+
+            r_cmd = "mdb" if eb == 1 else ("mdh" if eb == 2 else ("mdw2" if eb == 8 else "mdw"))
             staged.append(
                 {
                     "expr": expr,
@@ -1214,7 +1234,11 @@ class HeadlessDebuggerCore(DebuggerContextBase):
                     "written_value": st["written_value"],
                     "readback_value": None,
                     "verified": None,
-                    "tcl_cmd": f"{st['write_cmd']} {st['plan']['static_addr'] if st['plan']['is_static'] else '<dynamic_ptr>'} {st['raw_hex']}",
+                    "tcl_cmd": (
+                        format_ocd_write_cmd(st["plan"]["static_addr"], st["raw_u"], bits=st["elem_bytes"] * 8)
+                        if st["plan"]["is_static"]
+                        else f"{st['write_cmd']} <dynamic_ptr> {st['raw_hex']}"
+                    ),
                 }
                 for st in staged
             ]
@@ -1245,7 +1269,7 @@ class HeadlessDebuggerCore(DebuggerContextBase):
                     try:
                         resolved_addrs: List[str] = []
                         for st in staged:
-                            a_hex, p_err = execute_address_plan(st["plan"], ocd, final_align=st["elem_bytes"])
+                            a_hex, p_err = execute_address_plan(st["plan"], ocd, final_align=min(st["elem_bytes"], 4))
                             if not a_hex:
                                 raise RuntimeError(f"Address resolution failed for '{st['expr']}': {p_err}")
                             a_int = int(a_hex, 16)
@@ -1265,7 +1289,8 @@ class HeadlessDebuggerCore(DebuggerContextBase):
                         for st, a_hex in zip(staged, resolved_addrs):
                             bits = st["elem_bytes"] * 8
                             nibbles = bits // 4
-                            before_words = parse_ocd_md_words(ocd.send(f"{st['read_cmd']} {a_hex}"))
+                            rd_before_cmd = format_ocd_read_cmd(a_hex, bits=bits)
+                            before_words = parse_ocd_md_words(ocd.send(rd_before_cmd), bits=bits)
                             before_raw = (before_words[0] & ((1 << bits) - 1)) if before_words else None
                             before_hex = f"0x{before_raw:0{nibbles}X}" if before_raw is not None else None
                             before_val = (
@@ -1288,7 +1313,7 @@ class HeadlessDebuggerCore(DebuggerContextBase):
                                     "before_value": before_val,
                                 }
 
-                            tcl_cmd = f"{st['write_cmd']} {a_hex} {st['raw_hex']}"
+                            tcl_cmd = format_ocd_write_cmd(a_hex, st["raw_u"], bits=bits)
                             w_resp = (ocd.send(tcl_cmd) or "").strip()
                             if any(err in w_resp.lower() for err in ("error:", "error ", "failed", "invalid command")):
                                 raise RuntimeError(f"OpenOCD rejected '{tcl_cmd}': {w_resp}")
@@ -1296,7 +1321,7 @@ class HeadlessDebuggerCore(DebuggerContextBase):
                             rb_val = None
                             verified: Optional[bool] = None
                             if verify_readback:
-                                rb_words = parse_ocd_md_words(ocd.send(f"{st['read_cmd']} {a_hex}"))
+                                rb_words = parse_ocd_md_words(ocd.send(rd_before_cmd), bits=bits)
                                 if rb_words:
                                     rb_raw = rb_words[0] & ((1 << bits) - 1)
                                     rb_val = decode_raw_word(rb_raw, st["var_type"], frac_bits=st["frac_bits"])
@@ -1455,9 +1480,9 @@ class HeadlessDebuggerCore(DebuggerContextBase):
                         for entry in targets_to_restore:
                             a_hex = entry["addr"]
                             raw_hex = entry["before_raw_hex"]
-                            ocd.send(f"{entry['write_cmd']} {a_hex} {raw_hex}")
                             bits = entry["elem_bytes"] * 8
-                            rb_words = parse_ocd_md_words(ocd.send(f"{entry['read_cmd']} {a_hex}"))
+                            ocd.send(format_ocd_write_cmd(a_hex, entry["before_raw"], bits=bits))
+                            rb_words = parse_ocd_md_words(ocd.send(format_ocd_read_cmd(a_hex, bits=bits)), bits=bits)
                             verified = bool(rb_words and ((rb_words[0] & ((1 << bits) - 1)) == entry["before_raw"]))
                             restored_out.append(
                                 {

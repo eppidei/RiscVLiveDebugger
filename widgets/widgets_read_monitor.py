@@ -13,13 +13,15 @@ from matplotlib.ticker import FuncFormatter
 
 from core.elf_dwarf import execute_address_plan
 from gui.gui_autocomplete import SymbolAutocomplete
-from core.ocd_backend import OpenOCDSession, parse_ocd_scalar_word
+from core.ocd_backend import OpenOCDSession, format_ocd_read_cmd, parse_ocd_scalar_word
 from core.ocd_logger import debug_logger
 from widgets.widgets_base import (
     BITFIELD_FORMATS,
     MONITOR_FORMATS,
+    MONITOR_TYPES,
     BaseWidget,
     format_monitor_word,
+    type_bit_width,
 )
 
 debug_logger.register_module("widgets_read_monitor", __file__)
@@ -78,7 +80,7 @@ class ReadMonitor(BaseWidget):
         self.type_combo = ctk.CTkComboBox(
             self.config_frame,
             variable=self.var_type,
-            values=["uint8", "uint16", "uint32", "int8", "int16", "int32"],
+            values=MONITOR_TYPES,
             width=82,
             command=self._on_type_changed,
         )
@@ -298,11 +300,12 @@ class ReadMonitor(BaseWidget):
         self._last_raw_val = None
         if plan:
             if plan.get("is_float"):
-                if self.var_type.get() != "uint32":
-                    self.var_type.set("uint32")
+                target_mt = "uint64" if plan.get("suggested_monitor_type") == "uint64" else "uint32"
+                if self.var_type.get() != target_mt:
+                    self.var_type.set(target_mt)
                     self._sync_bitfield_bounds_for_type()
                 self.display_fmt.set("Float")
-            elif plan.get("suggested_monitor_type") in ("uint8", "uint16", "uint32", "int8", "int16", "int32"):
+            elif plan.get("suggested_monitor_type") in MONITOR_TYPES:
                 if self.var_type.get() != plan["suggested_monitor_type"]:
                     self.var_type.set(plan["suggested_monitor_type"])
                     self._sync_bitfield_bounds_for_type()
@@ -312,8 +315,7 @@ class ReadMonitor(BaseWidget):
 
     # --- DATA WIDTH, DISPLAY FORMATTING & DYNAMIC BITFIELDS ---
     def _get_data_bits(self) -> int:
-        vt = self.var_type.get()
-        return 8 if "8" in vt else (16 if "16" in vt else 32)
+        return type_bit_width(self.var_type.get())
 
     def _get_frac_bits(self) -> int:
         try:
@@ -356,11 +358,15 @@ class ReadMonitor(BaseWidget):
             group_bin=True,
         )
 
-        # Auto-fit font size so 16/32-bit binary & 32-bit octal readouts stay legible without clipping
-        if fmt == "Bin" and bits == 32:
+        # Auto-fit font size so 16/32/64-bit binary, octal, hex & decimal readouts stay legible without clipping
+        if fmt == "Bin" and bits == 64:
+            font_cfg = ("Consolas", 9, "bold")
+        elif fmt == "Bin" and bits == 32:
             font_cfg = ("Consolas", 11, "bold")
         elif fmt == "Bin" and bits == 16:
             font_cfg = ("Consolas", 13, "bold")
+        elif bits == 64 and fmt in ("Oct", "Hex", "Dec"):
+            font_cfg = ("Consolas", 14, "bold")
         elif fmt == "Oct" and bits == 32:
             font_cfg = ("Consolas", 15, "bold")
         else:
@@ -870,7 +876,8 @@ class ReadMonitor(BaseWidget):
                 self.app.log_msg(err_msg)
             return
 
-        if plan["is_static"] and elem_bytes > 1 and (int(plan["static_addr"], 16) % elem_bytes) != 0:
+        access_align = min(elem_bytes, 4)
+        if plan["is_static"] and access_align > 1 and (int(plan["static_addr"], 16) % access_align) != 0:
             sug = plan.get("suggested_type")
             hint = f" Switch Type to '{sug}'." if sug else " Reduce Type width to 8/16-bit."
             self.show_special_status("ALIGN", "#FFB74D")
@@ -879,13 +886,12 @@ class ReadMonitor(BaseWidget):
             self.cancel_poll_timer()
             self.app.log_msg(
                 f"Alignment Guard: '{name.strip()}' resolved to {plan['static_addr']}, "
-                f"which is not {elem_bytes}-byte aligned for {v_type}.{hint}"
+                f"which is not {access_align}-byte aligned for {v_type}.{hint}"
             )
             return
 
         req_interval = self.get_poll_interval_ms()
-        cmd_map = {1: "mdb", 2: "mdh", 4: "mdw"}
-        mem_cmd = cmd_map.get(elem_bytes, "mdw")
+        read_bits = elem_bytes * 8
 
         self._busy = True
         my_gen = self._sync_gen
@@ -907,12 +913,12 @@ class ReadMonitor(BaseWidget):
                         with OpenOCDSession(timeout=2.0) as ocd:
                             def _do_planned_read():
                                 nonlocal resolved_hex, special_tag
-                                addr_hex, p_err = execute_address_plan(plan, ocd, final_align=elem_bytes)
+                                addr_hex, p_err = execute_address_plan(plan, ocd, final_align=access_align)
                                 if not addr_hex:
                                     special_tag = p_err or "ERR"
                                     return None
                                 resolved_hex = addr_hex
-                                return ocd.send(f"{mem_cmd} {addr_hex}")
+                                return ocd.send(format_ocd_read_cmd(addr_hex, bits=read_bits))
 
                             if halted_only or self.app.target_halted_at_bp:
                                 read_output = _do_planned_read()
@@ -928,7 +934,7 @@ class ReadMonitor(BaseWidget):
                                     finally:
                                         ocd.send("resume")
                             ok = (special_tag in ("NULL", "UNALIGNED")) or (
-                                parse_ocd_scalar_word(read_output) is not None
+                                parse_ocd_scalar_word(read_output, bits=read_bits) is not None
                             )
                     except Exception:
                         ok = False
@@ -990,12 +996,12 @@ class ReadMonitor(BaseWidget):
             self.x_data = deque(self.x_data, maxlen=buf_sz)
             self.y_data = deque(self.y_data, maxlen=buf_sz)
 
-        parsed_word = parse_ocd_scalar_word(response)
+        bits = self._get_data_bits()
+        parsed_word = parse_ocd_scalar_word(response, bits=bits)
         if parsed_word is not None:
             try:
                 v_type = self.var_type.get()
                 is_signed = v_type.startswith("int")
-                bits = self._get_data_bits()
                 raw_val = parsed_word & ((1 << bits) - 1)
                 self._last_raw_val = raw_val
 
@@ -1004,8 +1010,10 @@ class ReadMonitor(BaseWidget):
                     val = raw_val - (1 << bits)
 
                 fmt = self.display_fmt.get()
-                if fmt == "Float" and bits in (16, 32):
-                    if bits == 32:
+                if fmt == "Float" and bits in (16, 32, 64):
+                    if bits == 64:
+                        f_val = struct.unpack("<d", struct.pack("<Q", raw_val))[0]
+                    elif bits == 32:
                         f_val = struct.unpack("<f", struct.pack("<I", raw_val))[0]
                     else:
                         f_val = struct.unpack("<e", struct.pack("<H", raw_val))[0]
@@ -1043,7 +1051,8 @@ class ReadMonitor(BaseWidget):
 
     def update_plot_visuals(self):
         xs = list(self.x_data)
-        ys = list(self.y_data)
+        # Convert to float64 for Matplotlib/NumPy so uint64 values >= 2^63 never raise OverflowError in C int64 arrays
+        ys = [float(v) for v in self.y_data]
         if len(xs) != len(ys):
             xs = list(range(len(ys)))
 
@@ -1071,14 +1080,23 @@ class ReadMonitor(BaseWidget):
         fmt = self.display_fmt.get()
         bits = self._get_data_bits()
         f_bits = self._get_frac_bits()
+        is_signed = self.var_type.get().startswith("int")
+        lo_b = -(1 << (bits - 1)) if is_signed else 0
+        hi_b = (1 << (bits - 1)) - 1 if is_signed else (1 << bits) - 1
 
         def _val_tick_fmt(v, _pos):
+            if not math.isfinite(v):
+                return ""
             if fmt in ("Hex", "Bin", "Oct") and f_bits == 0:
+                iv = int(round(v))
+                if iv < lo_b or iv > hi_b:
+                    return ""
+                tick_fmt = "Hex" if (fmt == "Bin" and bits >= 32) else fmt
                 return format_monitor_word(
-                    int(round(v)),
+                    iv,
                     bits=bits,
                     is_signed=False,
-                    fmt=fmt,
+                    fmt=tick_fmt,
                     group_bin=(bits <= 16),
                 )
             return f"{v:g}"

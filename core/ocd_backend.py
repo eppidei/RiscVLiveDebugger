@@ -36,18 +36,31 @@ _OCD_HEX_DUMP_LINE_RE = re.compile(r"^\s*0x[0-9a-fA-F]+\s*:\s*(.+)$")
 _OCD_SCALAR_WORD_RE = re.compile(r"^\s*0x[0-9a-fA-F]+\s*:\s*([0-9a-fA-F]+)\b", re.MULTILINE)
 
 
-def parse_ocd_scalar_word(resp: str):
-    """Extracts the first hex word from an OpenOCD 'mdw/mdh/mdb' dump line ('0xADDR: HEX').
+def parse_ocd_scalar_word(resp: str, bits: int = 32):
+    """Extracts a scalar unsigned integer from an OpenOCD 'mdb/mdh/mdw/mdd' dump line.
+    When bits == 64, reassembles two little-endian 32-bit words from 'mdw <addr> 2'
+    (or accepts a single 64-bit hex token if 'mdd' was used).
     Rejects 'Error: Failed...' lines so English words like 'Failed' never parse as 0xFA.
     """
     if not resp:
+        return None
+    if bits == 64:
+        words = parse_ocd_dump_words(resp)
+        if len(words) >= 2:
+            return ((words[1] & 0xFFFFFFFF) << 32) | (words[0] & 0xFFFFFFFF)
+        # Fallback: single 64-bit token (e.g. >8 hex digits from 'mdd')
+        m = _OCD_SCALAR_WORD_RE.search(resp)
+        if m and len(m.group(1)) > 8:
+            return int(m.group(1), 16) & 0xFFFFFFFFFFFFFFFF
         return None
     m = _OCD_SCALAR_WORD_RE.search(resp)
     return int(m.group(1), 16) if m else None
 
 
-def parse_ocd_dump_words(resp: str) -> list:
-    """Extracts all hex words from OpenOCD 'mdw/mdh/mdb' dump lines ('0xADDR: WORD0 WORD1 ...')."""
+def parse_ocd_dump_words(resp: str, bits: int = 32) -> list:
+    """Extracts all hex words from OpenOCD 'mdw/mdh/mdb' dump lines ('0xADDR: WORD0 WORD1 ...').
+    When bits == 64, pairs adjacent little-endian 32-bit words into 64-bit unsigned ints.
+    """
     words = []
     if not resp:
         return words
@@ -60,7 +73,41 @@ def parse_ocd_dump_words(resp: str) -> list:
                 words.append(int(tok, 16))
             else:
                 break
+    if bits == 64:
+        paired = []
+        for i in range(0, len(words) - 1, 2):
+            paired.append(((words[i + 1] & 0xFFFFFFFF) << 32) | (words[i] & 0xFFFFFFFF))
+        return paired
     return words
+
+
+def format_ocd_read_cmd(addr_hex_or_int, bits: int = 32, count: int = 1) -> str:
+    """Builds an OpenOCD memory-read Tcl command safe across OpenOCD 0.10+ (uses 'mdw <addr> <2*N>' for 64-bit)."""
+    addr_s = addr_hex_or_int if isinstance(addr_hex_or_int, str) else f"0x{int(addr_hex_or_int):08X}"
+    n = max(1, int(count))
+    if bits == 8:
+        return f"mdb {addr_s}" if n == 1 else f"mdb {addr_s} {n}"
+    if bits == 16:
+        return f"mdh {addr_s}" if n == 1 else f"mdh {addr_s} {n}"
+    if bits == 64:
+        return f"mdw {addr_s} {n * 2}"
+    return f"mdw {addr_s}" if n == 1 else f"mdw {addr_s} {n}"
+
+
+def format_ocd_write_cmd(addr_hex_or_int, raw_uval: int, bits: int = 32) -> str:
+    """Builds an OpenOCD memory-write Tcl command (uses paired little-endian 'mww' in one halt for 64-bit)."""
+    addr_int = int(addr_hex_or_int, 16) if isinstance(addr_hex_or_int, str) else int(addr_hex_or_int)
+    addr_s = f"0x{addr_int:08X}"
+    if bits == 8:
+        return f"mwb {addr_s} 0x{int(raw_uval) & 0xFF:02X}"
+    if bits == 16:
+        return f"mwh {addr_s} 0x{int(raw_uval) & 0xFFFF:04X}"
+    if bits == 64:
+        val64 = int(raw_uval) & 0xFFFFFFFFFFFFFFFF
+        lo = val64 & 0xFFFFFFFF
+        hi = (val64 >> 32) & 0xFFFFFFFF
+        return f"mww {addr_s} 0x{lo:08X}; mww 0x{(addr_int + 4):08X} 0x{hi:08X}"
+    return f"mww {addr_s} 0x{int(raw_uval) & 0xFFFFFFFF:08X}"
 
 
 def set_active_elf_info(elf_info: dict):

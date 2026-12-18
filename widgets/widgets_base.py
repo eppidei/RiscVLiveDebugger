@@ -9,19 +9,35 @@ from core.ocd_logger import debug_logger
 
 debug_logger.register_module("widgets_base", __file__)
 
+MONITOR_TYPES = ["uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64"]
 MONITOR_FORMATS = ["Dec", "Hex", "Bin", "Oct", "Float"]
 BITFIELD_FORMATS = ["Dec+Hex", "Dec", "Hex", "Bin"]
 
 
-def decode_ocd_word(raw_u32: int, v_type: str):
+def type_bit_width(v_type: str) -> int:
+    """Returns 8, 16, 32, or 64 for a widget data type string."""
+    vt = (v_type or "").strip().lower()
+    if vt == "double" or "64" in vt:
+        return 64
+    if "8" in vt:
+        return 8
+    if "16" in vt:
+        return 16
+    return 32
+
+
+def decode_ocd_word(raw_uval: int, v_type: str):
     """Converts a raw unsigned hex integer from OpenOCD into a typed Python int or float."""
     if v_type == "float":
-        packed = struct.pack("<I", raw_u32 & 0xFFFFFFFF)
+        packed = struct.pack("<I", raw_uval & 0xFFFFFFFF)
         return struct.unpack("<f", packed)[0]
+    if v_type == "double":
+        packed = struct.pack("<Q", raw_uval & 0xFFFFFFFFFFFFFFFF)
+        return struct.unpack("<d", packed)[0]
 
-    bits = 8 if "8" in v_type else (16 if "16" in v_type else 32)
+    bits = type_bit_width(v_type)
     mask = (1 << bits) - 1
-    val = raw_u32 & mask
+    val = raw_uval & mask
     if v_type.startswith("int") and (val & (1 << (bits - 1))):
         val -= 1 << bits
     return val
@@ -35,7 +51,7 @@ def format_monitor_word(
     frac_bits: int = 0,
     group_bin: bool = True,
 ) -> str:
-    """Formats a raw 8/16/32-bit word independently of its C data type."""
+    """Formats a raw 8/16/32/64-bit word independently of its C data type."""
     if raw_val is None:
         return "---"
     word = int(raw_val) & ((1 << bits) - 1)
@@ -59,6 +75,12 @@ def format_monitor_word(
         return f"0o{word:0{digits}o}"
 
     if fmt == "Float":
+        if bits == 64:
+            try:
+                d_val = struct.unpack("<d", struct.pack("<Q", word))[0]
+                return f"{d_val:.12g}"
+            except Exception:
+                return "NaN"
         if bits == 32:
             try:
                 f_val = struct.unpack("<f", struct.pack("<I", word))[0]
@@ -819,11 +841,10 @@ class BaseWidget(ctk.CTkFrame):
 
     def _get_elem_bytes(self) -> int:
         if hasattr(self, "var_type"):
-            vt = self.var_type.get()
-            return 1 if "8" in vt else (2 if "16" in vt else 4)
+            return type_bit_width(self.var_type.get()) // 8
         if hasattr(self, "word_size"):
             ws = self.word_size.get()
-            return 1 if ws == "8" else (2 if ws == "16" else 4)
+            return 1 if ws == "8" else (2 if ws == "16" else (8 if ws == "64" else 4))
         if hasattr(self, "wp_len"):
             try:
                 return max(1, int(self.wp_len.get()))

@@ -63,7 +63,7 @@ The **`SYMBOLS`** capsule (and `load_firmware_context` in MCP) supports three co
 | `*ptr`, `*(ptr + 2)` | GUI `Read Var` & MCP `read_target_values` / `capture_*` / `write_target_values` | `.map` or **`.elf`** (live two-stage RAM pointer dereference) |
 | `ptr->field`, `ptr[2].gain`, `sys.p_cfg->limit` | GUI `Read Var` & MCP `read_target_values` / `capture_*` / `write_target_values` | **`.elf`** compiled with `-g` (live pointer chain with `NULL` & `ALIGN` guards) |
 
-*Selecting a DWARF-backed symbol from autocomplete or pressing `<Return>` automatically selects its exact C primitive `Type` (`uint8`..`int32`, `Fmt="Float"` for 32-bit floats, array `Count` in `Mem Plotter`, and byte width `1`/`2`/`4` in `Break on Var`). Uninitialized (`0x00000000`) or misaligned pointers safely report `NULL` or `ALIGN`/`UNALIGNED` without faulting the Mi-V Debug Program Buffer.*
+*Selecting a DWARF-backed symbol from autocomplete or pressing `<Return>` automatically selects its exact C primitive `Type` (`uint8`..`int64`, `Fmt="Float"` for 32-bit `float` and 64-bit `double`, array `Count` in `Mem Plotter`, and byte width `1`/`2`/`4`/`8` in `Break on Var`). Uninitialized (`0x00000000`) or misaligned pointers safely report `NULL` or `ALIGN`/`UNALIGNED` without faulting the Mi-V Debug Program Buffer.*
 
 ---
 
@@ -108,29 +108,32 @@ Toggling **`Auto`** next to **`Read All`** polls all workspace monitors inside a
 
 ## 6. Complete Widget Reference (`widgets/`)
 
-### Independent Hardware `Type` vs. Display `Fmt`
+### Independent Hardware `Type` vs. Display `Fmt` (& 64-Bit Boundaries)
 Across all three monitor widgets (**`+ Read Var`**, **`+ Mem Plotter`**, and **`+ Alive Light`**), **memory access type (`Type`)** and **visual display base (`Fmt`)** are completely independent:
-- **`Type` (`uint8`, `uint16`, `uint32`, `int8`, `int16`, `int32`):** Controls JTAG access width (`mdb` / `mdh` / `mdw`), array stride, two's-complement sign extension, and progress-bar bounds.
-- **`Fmt` (`Dec`, `Hex`, `Bin`, `Oct`, `Float`):** Re-renders cached raw words and plot axes **instantly with zero JTAG traffic**—including zero-padded hex (`0x00FF`), nibble-grouped binary (`0b1010_0101`), octal (`0o377`), and IEEE-754 16/32-bit float decoding.
+- **`Type` (`uint8`, `uint16`, `uint32`, `uint64`, `int8`, `int16`, `int32`, `int64`):** Controls JTAG access width (`mdb` / `mdh` / `mdw` / paired `mdw <addr> 2`), array stride, two's-complement sign extension, and progress-bar bounds.
+- **`Fmt` (`Dec`, `Hex`, `Bin`, `Oct`, `Float`):** Re-renders cached raw words and plot axes **instantly with zero JTAG traffic**—including zero-padded hex (`0x00FF` .. 64-bit `0x0000000000000000`), nibble-grouped binary, octal, and IEEE-754 16/32/64-bit (`half` / `float` / `double`) decoding.
+- **64-Bit Hardware & Precision Boundaries:**
+  - *RAM-Atomic vs. Live MMIO/DMA:* 64-bit reads/writes execute paired 32-bit `mdw <addr> 2` / `mww <addr> <lo>; mww <addr+4> <hi>` inside a **single CPU halt** (compatible with SoftConsole OpenOCD `0.10.0+dev` on both RV32 and RV64). They are **100% atomic with respect to halted CPU firmware**, **not** single-beat atomic for free-running 64-bit FPGA MMIO counters or active DMA descriptors.
+  - *53-Bit Float Axis/Slider Guard:* Text readouts, hover values, `Bitfields` (`0..63`), `+ Enum`, and `+ Mem Loader` are 64-bit bit-exact, whereas Matplotlib plot axes quantize raw integers above $2^{53}$, and **`+ Slider` / `+ ROI` are intentionally restricted to 8/16/32-bit** so float slider rounding never corrupts the lower 11 bits of a 64-bit integer.
 
 ### Passive Monitors & Active Writers
 1. **Variable Read Monitor (`+ Read Var` / `widgets/widgets_read_monitor.py`):**
-   - Supports loaded RAM symbols, static DWARF struct/array expressions, runtime pointer chains (`*ptr`, `ptr->field`), and raw `0x` hex addresses.
+   - Supports loaded RAM symbols (`uint8`..`int64`, `float`, `double`), static DWARF struct/array expressions, runtime pointer chains (`*ptr`, `ptr->field`), and raw `0x` hex addresses.
    - **Fixed-Point Scaling (`Frac`):** Converts raw integers ($Q$-format) in `Dec` mode into engineering units ($\text{Displayed Value} = \text{Raw Integer} / 2^{\text{Frac Bits}}$).
-   - **Dynamic Bitfield Inspector (`Bitfields`, `1 .. Data Width`):** Configurable **`Num Bitfields`** scaling up to `8`, `16`, or `32` rows with non-destructive field backup, one-click **`Fill 0..N-1`**, and independent **`BF Fmt`** (`Dec+Hex`, `Dec`, `Hex`, `Bin`).
+   - **Dynamic Bitfield Inspector (`Bitfields`, `1 .. Data Width`):** Configurable **`Num Bitfields`** scaling up to `8`, `16`, `32`, or `64` rows with non-destructive field backup, one-click **`Fill 0..N-1`**, and independent **`BF Fmt`** (`Dec+Hex`, `Dec`, `Hex`, `Bin`).
    - **Live Time-Series Plot (`Plot`):** Configurable buffer depth, `Auto-Y` (or portrait `Auto-X`) scaling, and manual axis bounds.
 2. **Memory Block Plotter (`+ Mem Plotter` / `widgets/widgets_telemetry.py`):**
-   - Dumps contiguous arrays (`uint8`..`int32`) with automatic `128`-word micro-halt slicing when running, rendering **Bar (Histogram)** or **Line (Waveform)** plots with auto-filled DWARF `Type`/`Count`, independent **`Fmt`**, and mouse-hover value inspection (`[index | +0xOffset] = formatted_value`).
+   - Dumps contiguous arrays (`uint8`..`int64`, `float`, `double`) with automatic `128`-word micro-halt slicing when running, rendering **Bar (Histogram)** or **Line (Waveform)** plots with auto-filled DWARF `Type`/`Count`, independent **`Fmt`**, and mouse-hover value inspection (`[index | +0xOffset] = formatted_value`).
 3. **Alive Light Indicator (`+ Alive Light` / `widgets/widgets_telemetry.py`):**
-   - Displays **Green (`TRUE (<val>)`)** when non-zero, **Gray (`FALSE (<val>)`)** when zero, and **Red** on JTAG/locked errors.
+   - Displays **Green (`TRUE (<val>)`)** when non-zero, **Gray (`FALSE (<val>)`)** when zero, and **Red** on JTAG/locked errors (`uint8`..`int64`).
 4. **Variable Write Slider (`+ Slider` / `widgets/widgets_writers.py`):**
-   - Continuous parameter tuning (`uint8`..`int32`) debounced by `200 ms` while dragging, with range clamping and red-border locking on invalid targets.
+   - Continuous parameter tuning (`uint8`..`int32` — intentionally capped at 32-bit to avoid 53-bit float slider rounding on 64-bit ints) debounced by `200 ms` while dragging, with range clamping and red-border locking on invalid targets.
 5. **Discrete Choice / Enum Switcher (`+ Enum` / `widgets/widgets_writers.py`):**
-   - Single-click state switcher supporting `uint8`..`int32` and IEEE-754 `float` via `Label1:Val1, Label2:Val2` pairs (e.g., `IDLE:0, CLOSED_LOOP:1, FAULT_TEST:2`).
+   - Single-click state switcher supporting `uint8`..`int64`, IEEE-754 `float`, and 64-bit `double` via `Label1:Val1, Label2:Val2` pairs (e.g., `IDLE:0, CLOSED_LOOP:1, MASK64:0x0123456789ABCDEF`).
 6. **2D Rectangular Region Selector (`+ ROI` / `widgets/widgets_roi.py`):**
-   - Interactive 2D virtual frame (`Frame W` × `Frame H`) with mouse pan/corner/edge resize, manual vertex entries (`UL_X..LR_Y`), linear formula evaluation mapped to up to 4 RAM outputs in one batch write, and $4 \times 4$ inverse **`Sync Target`** reconstruction.
+   - Interactive 2D virtual frame (`Frame W` × `Frame H`) with mouse pan/corner/edge resize, manual vertex entries (`UL_X..LR_Y`), linear formula evaluation mapped to up to 4 RAM outputs in one batch write (`uint8`..`int32`), and $4 \times 4$ inverse **`Sync Target`** reconstruction.
 7. **Memory File Loader (`+ Mem Loader` / `widgets/widgets_writers.py`):**
-   - Batch-uploads Intel HEX (`.hex`) or raw `.dat`/`.txt` hex word sequences (supporting `0x` prefixes and `//`, `#`, `/*...*/` comments) into target RAM or FPGA BRAM in 30-word chunks.
+   - Batch-uploads 8/16/32/64-bit Intel HEX (`.hex`) or raw `.dat`/`.txt` hex word sequences (supporting `0x` prefixes and `//`, `#`, `/*...*/` comments) into target RAM or FPGA BRAM.
 
 ### Hardware Breakpoint, Stepping & Execution Inspector Widgets (`widgets/widgets_breakpoints.py`)
 All three breakpoint widgets (`+ Func`, `+ Line`, `+ Var`) use native RISC-V Debug Triggers (`hw`) and share a unified **Execution Inspector & Split-Pane Snapshot** UI:
@@ -139,7 +142,7 @@ All three breakpoint widgets (`+ Func`, `+ Line`, `+ Var`) use native RISC-V Deb
 | :--- | :--- | :--- |
 | **`+ Func`** | `bp <addr> 2 hw` | Autocomplete or scroll & click any function from `.elf` or `.map` (or enter a `0x` hex address). |
 | **`+ Line`** | `bp <addr> 2 hw` | Autocomplete or scroll & click any `file.c:line` from `.elf` DWARF `.debug_line` or `.lst` (or enter a `0x` hex address). |
-| **`+ Var`** | `wp <addr> <len> <r\|w\|a>` | Autocomplete or scroll & click any variable (or enter `struct.field` / `arr[i]` / `0x` hex) to halt on **Write (`w`)**, **Read (`r`)**, or **Access (`a`)**. |
+| **`+ Var`** | `wp <addr> <len> <r\|w\|a>` | Autocomplete or scroll & click any variable (`1`/`2`/`4`/`8` bytes; `8`-byte auto-selected on RV64 and capped at `4`-byte on RV32 triggers) to halt on **Write (`w`)**, **Read (`r`)**, or **Access (`a`)**. |
 
 - **3-Row Visual Execution & Next-Step Inspector (`exec_card`):**
   - **State Badge & Step Confirmation Header:** Live status pills (`● ARMED — WAITING`, `● STOPPED AT BREAKPOINT [<active_hart>]`, `⏳ STEP OVER...`, `✔ STEP #N CONFIRMED`, `✔ ENTERED <func>`, `✔ RETURNED`, `↻ SAME C LINE`) with exact transition telemetry.

@@ -15,6 +15,7 @@ from core.ocd_backend import (
     perform_riscv_step,
     read_riscv_pc,
 )
+from core.elf_expr_planner import get_dwarf_type_size, unwrap_dwarf_type
 from core.ocd_logger import debug_logger
 from widgets.widgets_base import BaseWidget
 
@@ -23,7 +24,20 @@ debug_logger.register_module("widgets_breakpoints", __file__)
 
 class BaseBreakpointWidget(BaseWidget):
     # --- SHARED BASE CLASS FOR ALL 3 BREAKPOINT WIDGETS ---
-    FORMATS = ["Hex", "uint32", "int32", "uint16", "int16", "uint8", "int8", "float", "bin"]
+    FORMATS = [
+        "Hex",
+        "uint64",
+        "int64",
+        "uint32",
+        "int32",
+        "uint16",
+        "int16",
+        "uint8",
+        "int8",
+        "float",
+        "double",
+        "bin",
+    ]
 
     def __init__(self, parent, app, border_color="#00ACC1", selector_title="Select Target"):
         self._base_border_color = border_color
@@ -498,9 +512,20 @@ class BaseBreakpointWidget(BaseWidget):
     def _read_all_vars_locked(self, ocd) -> dict:
         results = {}
         for var_name, info in list(self.var_rows.items()):
-            out = ocd.send(f"mdw {info['addr']}")
-            val = parse_ocd_scalar_word(out)
+            addr = info["addr"]
+            try:
+                aligned4 = (int(addr, 16) % 4) == 0
+            except ValueError:
+                aligned4 = False
+            if not aligned4:
+                continue
+            fmt_cur = info["fmt_var"].get()
+            want_64 = (info.get("bits", 32) == 64) or (fmt_cur in ("uint64", "int64", "double"))
+            eff_bits = 64 if want_64 else 32
+            out = ocd.send(f"mdw {addr} 2" if eff_bits == 64 else f"mdw {addr}")
+            val = parse_ocd_scalar_word(out, bits=eff_bits)
             if val is not None:
+                info["read_bits"] = eff_bits
                 results[var_name] = val
         return results
 
@@ -613,8 +638,20 @@ class BaseBreakpointWidget(BaseWidget):
             ).pack(pady=20)
             return
 
+        var_types = (self.app.elf_info or {}).get("var_types") or {}
+        dwarf_types = (self.app.elf_info or {}).get("types") or {}
+
         for var_name in sorted(source_vars.keys()):
             addr = source_vars[var_name]
+            t_ref = var_types.get(var_name)
+            t_unw, _ = unwrap_dwarf_type(dwarf_types, t_ref) if (t_ref is not None and dwarf_types) else (None, None)
+            is_8b_scalar = bool(
+                t_unw
+                and t_unw.get("kind") in ("base", "pointer", "union")
+                and get_dwarf_type_size(dwarf_types, t_ref) == 8
+            )
+            row_bits = 64 if is_8b_scalar else 32
+
             row = ctk.CTkFrame(self.var_scroll, fg_color="transparent")
             row.pack(fill="x", pady=1, padx=2)
 
@@ -626,7 +663,7 @@ class BaseBreakpointWidget(BaseWidget):
             )
 
             val_lbl = ctk.CTkLabel(
-                row, text="---", font=("Consolas", 12, "bold"), text_color="#00E676", width=130, anchor="w"
+                row, text="---", font=("Consolas", 12, "bold"), text_color="#00E676", width=150, anchor="w"
             )
             val_lbl.pack(side="left", padx=6)
 
@@ -643,6 +680,8 @@ class BaseBreakpointWidget(BaseWidget):
 
             self.var_rows[var_name] = {
                 "addr": addr,
+                "bits": row_bits,
+                "read_bits": row_bits,
                 "raw": None,
                 "fmt_var": fmt_var,
                 "val_lbl": val_lbl,
@@ -660,17 +699,75 @@ class BaseBreakpointWidget(BaseWidget):
                 info["frame"].pack_forget()
 
     def apply_global_format(self, fmt_choice):
+        need_64_upgrade = []
         for var_name, info in self.var_rows.items():
             info["fmt_var"].set(fmt_choice)
-            self.update_single_row_display(var_name)
+            if (
+                fmt_choice in ("uint64", "int64", "double")
+                and info.get("read_bits", 32) < 64
+                and info["raw"] is not None
+                and self.is_halted_here
+                and not getattr(self.app, "session_detached", False)
+            ):
+                need_64_upgrade.append(var_name)
+            else:
+                self.update_single_row_display(var_name, allow_halted_upgrade=False)
+        if need_64_upgrade:
+            self._upgrade_halted_rows_to_64(need_64_upgrade)
+
+    def _upgrade_halted_rows_to_64(self, var_names: list):
+        """On-demand 64-bit re-read when a .map-only row (initially 32-bit) is switched to uint64/int64/double while halted."""
+        def _task():
+            upgraded = {}
+            with self.app.jtag_lock:
+                if not self.is_halted_here or getattr(self.app, "session_detached", False):
+                    return
+                try:
+                    with OpenOCDSession(timeout=2.0) as ocd:
+                        for vn in var_names:
+                            info = self.var_rows.get(vn)
+                            if not info:
+                                continue
+                            try:
+                                if (int(info["addr"], 16) % 4) != 0:
+                                    continue
+                            except ValueError:
+                                continue
+                            val = parse_ocd_scalar_word(ocd.send(f"mdw {info['addr']} 2"), bits=64)
+                            if val is not None:
+                                upgraded[vn] = val
+                except Exception:
+                    pass
+
+            def _apply():
+                if not self.winfo_exists():
+                    return
+                for vn, val64 in upgraded.items():
+                    info = self.var_rows.get(vn)
+                    if info:
+                        info["raw"] = val64
+                        info["read_bits"] = 64
+                        self.update_single_row_display(vn, allow_halted_upgrade=False)
+
+            try:
+                self.after(0, _apply)
+            except Exception:
+                pass
+
+        threading.Thread(target=_task, daemon=True).start()
 
     @staticmethod
-    def format_raw_value(raw_u32, fmt):
-        if raw_u32 is None:
+    def format_raw_value(raw_uval, fmt, bits: int = 32):
+        if raw_uval is None:
             return "---"
-        raw_u32 &= 0xFFFFFFFF
+        raw_u64 = int(raw_uval) & 0xFFFFFFFFFFFFFFFF
+        raw_u32 = raw_u64 & 0xFFFFFFFF
         if fmt == "Hex":
-            return f"0x{raw_u32:08X}"
+            return f"0x{raw_u64:016X}" if bits == 64 else f"0x{raw_u32:08X}"
+        elif fmt == "uint64":
+            return str(raw_u64)
+        elif fmt == "int64":
+            return str(raw_u64 - (1 << 64) if (raw_u64 & (1 << 63)) else raw_u64)
         elif fmt == "uint32":
             return str(raw_u32)
         elif fmt == "int32":
@@ -692,15 +789,33 @@ class BaseBreakpointWidget(BaseWidget):
                 return f"{f_val:.6g}"
             except Exception:
                 return "NaN"
+        elif fmt == "double":
+            try:
+                d_val = struct.unpack("<d", struct.pack("<Q", raw_u64))[0]
+                return f"{d_val:.10g}"
+            except Exception:
+                return "NaN"
         elif fmt == "bin":
-            return f"0b{raw_u32:032b}"
-        return f"0x{raw_u32:08X}"
+            return f"0b{raw_u64:064b}" if bits == 64 else f"0b{raw_u32:032b}"
+        return f"0x{raw_u64:016X}" if bits == 64 else f"0x{raw_u32:08X}"
 
-    def update_single_row_display(self, var_name):
+    def update_single_row_display(self, var_name, allow_halted_upgrade: bool = True):
         info = self.var_rows.get(var_name)
         if not info:
             return
-        formatted = self.format_raw_value(info["raw"], info["fmt_var"].get())
+        fmt_cur = info["fmt_var"].get()
+        if (
+            allow_halted_upgrade
+            and fmt_cur in ("uint64", "int64", "double")
+            and info.get("read_bits", 32) < 64
+            and info["raw"] is not None
+            and self.is_halted_here
+            and not getattr(self.app, "session_detached", False)
+        ):
+            self._upgrade_halted_rows_to_64([var_name])
+            return
+        eff_bits = max(info.get("bits", 32), info.get("read_bits", 32))
+        formatted = self.format_raw_value(info["raw"], fmt_cur, bits=eff_bits)
         info["val_lbl"].configure(text=formatted)
 
     # --- BREAKPOINT ARM / HALT / STEP / RESUME LIFECYCLE ---
@@ -752,8 +867,14 @@ class BaseBreakpointWidget(BaseWidget):
                         except Exception:
                             pass
                     except Exception as e:
+                        err_msg = str(e)
+                        if "wp " in (self.set_cmd or "") and " 8 " in (self.set_cmd or ""):
+                            err_msg += (
+                                " (Tip: 8-byte watchpoints require RV64 NAPOT trigger support & 8-byte alignment — "
+                                "set Bytes='4' on RV32 / exact-match triggers.)"
+                            )
                         try:
-                            self.after(0, lambda err=str(e): self.app.log_msg(f"Breakpoint Arm ERROR: {err}"))
+                            self.after(0, lambda err=err_msg: self.app.log_msg(f"Breakpoint Arm ERROR: {err}"))
                         except Exception:
                             pass
 
@@ -1417,7 +1538,7 @@ class BreakOnVarWidget(BaseBreakpointWidget):
         self.wp_len_combo = ctk.CTkComboBox(
             parent,
             variable=self.wp_len,
-            values=["1", "2", "4"],
+            values=["1", "2", "4", "8"],
             width=60,
             command=lambda _c: self.sym_ctrl and self.sym_ctrl.revalidate(),
         )
@@ -1463,9 +1584,22 @@ class BreakOnVarWidget(BaseBreakpointWidget):
             self.addr_preview.configure(text=hint, text_color="#FF5252")
         self._refresh_selector_highlights()
 
+    def _auto_pick_wp_len(self, info: dict):
+        if not info:
+            return
+        eb = info.get("suggested_elem_bits")
+        if eb in ("8", "16", "32"):
+            self.wp_len.set(str(int(eb) // 8))
+        elif eb == "64":
+            is_rv64 = (self.app.elf_info or {}).get("addr_size") == 8
+            self.wp_len.set("8" if is_rv64 else "4")
+            if not is_rv64:
+                self.app.log_msg(
+                    "[Watchpoint Note] 64-bit variable on RV32 target: defaulted Bytes='4' (RV32 hardware triggers are 32-bit)."
+                )
+
     def _on_target_committed(self, expr: str, info, _trigger: str):
-        if info and info.get("suggested_elem_bits") in ("8", "16", "32"):
-            self.wp_len.set(str(int(info["suggested_elem_bits"]) // 8))
+        self._auto_pick_wp_len(info)
         if expr in self.selector_buttons:
             self._scroll_selector_to_key(expr)
 
@@ -1478,9 +1612,7 @@ class BreakOnVarWidget(BaseBreakpointWidget):
     def on_selector_item_clicked(self, key, addr):
         self.var_target.set(key)
         if self.sym_ctrl and self.sym_ctrl.last_plan:
-            eb = self.sym_ctrl.last_plan.get("suggested_elem_bits")
-            if eb in ("8", "16", "32"):
-                self.wp_len.set(str(int(eb) // 8))
+            self._auto_pick_wp_len(self.sym_ctrl.last_plan)
         self.addr_preview.configure(text=f"-> {addr}", text_color="#FFAB91")
 
     def resolve_trigger_command(self):

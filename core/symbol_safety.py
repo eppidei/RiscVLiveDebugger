@@ -506,28 +506,29 @@ def _extract_type_suggestions(types: dict, t_ref, t_unw: dict) -> dict:
 
     if kind == "base":
         sz = t_unw.get("byte_size", 4)
-        if sz in (1, 2, 4):
+        if sz in (1, 2, 4, 8):
             meta["suggested_elem_bits"] = str(sz * 8)
-        if t_unw.get("is_float") and sz == 4:
+        if t_unw.get("is_float") and sz in (4, 8):
             meta["is_float"] = True
-            meta["suggested_type"] = "float"
-            meta["suggested_monitor_type"] = "uint32"
-        elif sz in (1, 2, 4):
+            meta["suggested_type"] = "double" if sz == 8 else "float"
+            meta["suggested_monitor_type"] = "uint64" if sz == 8 else "uint32"
+        elif sz in (1, 2, 4, 8):
             wt = f"{'int' if t_unw.get('signed') else 'uint'}{sz * 8}"
             meta["suggested_type"] = wt
             meta["suggested_monitor_type"] = wt
         return meta
 
     if kind == "pointer":
-        wt = dwarf_type_to_widget_type(types, t_ref) or "uint32"
+        sz = t_unw.get("byte_size", 4)
+        wt = dwarf_type_to_widget_type(types, t_ref) or ("uint64" if sz == 8 else "uint32")
         meta["suggested_type"] = wt
         meta["suggested_monitor_type"] = wt
-        meta["suggested_elem_bits"] = "32"
+        meta["suggested_elem_bits"] = "64" if sz == 8 else "32"
         return meta
 
     if kind == "union":
         sz = t_unw.get("byte_size", 0)
-        if sz in (1, 2, 4):
+        if sz in (1, 2, 4, 8):
             wt = f"uint{sz * 8}"
             meta["suggested_type"] = wt
             meta["suggested_monitor_type"] = wt

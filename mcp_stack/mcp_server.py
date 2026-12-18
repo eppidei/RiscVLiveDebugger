@@ -32,6 +32,7 @@ from mcp_stack.mcp_support import (
     SERVER_VERSION,
     ValidVarType,
     WritePolicy,
+    _parse_numeric_or_hex_input,
     json_safe,
     log_stderr,
 )
@@ -162,14 +163,14 @@ def _apply_inline_write_policy(
             for pat, rule in raw_clamps.items():
                 if isinstance(rule, (list, tuple)) and len(rule) == 2:
                     policy.clamps[str(pat)] = {
-                        "min": float(rule[0]) if rule[0] is not None else None,
-                        "max": float(rule[1]) if rule[1] is not None else None,
+                        "min": _parse_numeric_or_hex_input(rule[0]) if rule[0] is not None else None,
+                        "max": _parse_numeric_or_hex_input(rule[1]) if rule[1] is not None else None,
                         "action": "clamp",
                     }
                 elif isinstance(rule, dict):
                     policy.clamps[str(pat)] = {
-                        "min": float(rule["min"]) if rule.get("min") is not None else None,
-                        "max": float(rule["max"]) if rule.get("max") is not None else None,
+                        "min": _parse_numeric_or_hex_input(rule["min"]) if rule.get("min") is not None else None,
+                        "max": _parse_numeric_or_hex_input(rule["max"]) if rule.get("max") is not None else None,
                         "action": str(rule.get("action", "clamp")).lower(),
                     }
     except Exception as e:
@@ -445,7 +446,10 @@ _READ_ITEM_SCHEMA: Dict[str, Any] = {
         },
         "var_type": {
             "type": "string",
-            "enum": ["auto", "uint8", "uint16", "uint32", "int8", "int16", "int32", "float"],
+            "enum": [
+                "auto", "uint8", "uint16", "uint32", "uint64",
+                "int8", "int16", "int32", "int64", "float", "double",
+            ],
             "default": "auto",
         },
         "frac_bits": {
@@ -471,12 +475,15 @@ _WRITE_ITEM_SCHEMA: Dict[str, Any] = {
             "description": "Target C variable, struct.field, ptr->field, array[idx], or 0x hex RAM address.",
         },
         "value": {
-            "type": "number",
-            "description": "Numeric engineering or integer value to write.",
+            "type": ["number", "string"],
+            "description": "Numeric value or exact decimal / 0x-hex string (use string for 64-bit ints > 2^53 to avoid JS float rounding).",
         },
         "var_type": {
             "type": "string",
-            "enum": ["auto", "uint8", "uint16", "uint32", "int8", "int16", "int32", "float"],
+            "enum": [
+                "auto", "uint8", "uint16", "uint32", "uint64",
+                "int8", "int16", "int32", "int64", "float", "double",
+            ],
             "default": "auto",
         },
         "frac_bits": {
@@ -780,7 +787,10 @@ def build_tool_registry(core: HeadlessDebuggerCore) -> List[Dict[str, Any]]:
                     "count": {"type": ["integer", "null"], "default": None},
                     "var_type": {
                         "type": "string",
-                        "enum": ["auto", "uint8", "uint16", "uint32", "int8", "int16", "int32", "float"],
+                        "enum": [
+                            "auto", "uint8", "uint16", "uint32", "uint64",
+                            "int8", "int16", "int32", "int64", "float", "double",
+                        ],
                         "default": "auto",
                     },
                     "frac_bits": {"type": "integer", "default": 0},

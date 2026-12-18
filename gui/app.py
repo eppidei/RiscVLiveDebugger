@@ -955,7 +955,11 @@ class ModernOpenOCD_GUI(
             command=lambda: ReadMonitor(self.scrollable_frame, self),
         )
         b_read.pack(side="left", padx=(0, 5), pady=4)
-        self._tip(b_read, "Read single variable with fixed-point scaling, bitfields, and live plot")
+        self._tip(
+            b_read,
+            "Read single variable (8/16/32/64-bit ints, float & double) with Q-format scaling, 1..64 bitfields, & plot\n"
+            "(Note: 64-bit reads use paired 32-bit 'mdw <addr> 2' while CPU is halted — RAM-exact, not atomic for live 64b MMIO counters)",
+        )
 
         b_plot = ctk.CTkButton(
             mon_cap,
@@ -996,7 +1000,10 @@ class ModernOpenOCD_GUI(
             command=lambda: VarSlider(self.scrollable_frame, self),
         )
         b_slider.pack(side="left", padx=(0, 5), pady=4)
-        self._tip(b_slider, "Debounced continuous numeric write slider")
+        self._tip(
+            b_slider,
+            "Debounced continuous numeric write slider (8/16/32-bit integers — restricted from 64-bit to prevent float slider rounding)",
+        )
 
         b_enum = ctk.CTkButton(
             wrt_cap,
@@ -1008,7 +1015,10 @@ class ModernOpenOCD_GUI(
             command=lambda: EnumSelectorWidget(self.scrollable_frame, self),
         )
         b_enum.pack(side="left", padx=(0, 5), pady=4)
-        self._tip(b_enum, "Discrete mode/choice segmented button writer (ints or floats)")
+        self._tip(
+            b_enum,
+            "Discrete mode/choice segmented button writer (uint8..int64, float & double; 64-bit writes paired mww in 1 CPU halt)",
+        )
 
         b_roi = ctk.CTkButton(
             wrt_cap,
@@ -1033,7 +1043,7 @@ class ModernOpenOCD_GUI(
             command=lambda: MemFileLoader(self.scrollable_frame, self),
         )
         b_loader.pack(side="left", padx=(0, 8), pady=4)
-        self._tip(b_loader, "Batch-upload .hex/.dat/.txt buffer data into target RAM")
+        self._tip(b_loader, "Batch-upload 8/16/32/64-bit .hex/.dat/.txt buffer data into target RAM")
 
         # Group 3C: Hardware Breakpoints & Watchpoints (CPU Halting)
         bp_cap = self._make_capsule(palette_bar, "BREAKPOINTS", tag_color="#FF8A65", border_color="#4A2C23")
@@ -1073,7 +1083,11 @@ class ModernOpenOCD_GUI(
             command=lambda: BreakOnVarWidget(self.scrollable_frame, self),
         )
         b_bpv.pack(side="left", padx=(0, 8), pady=4)
-        self._tip(b_bpv, "Hardware data watchpoint on variable read/write/access (.map)")
+        self._tip(
+            b_bpv,
+            "Hardware data watchpoint on variable read/write/access (.elf/.map, 1/2/4/8B)\n"
+            "(Note: 8-byte watchpoints require RV64 NAPOT trigger support & 8B alignment; RV32 defaults to 4B)",
+        )
 
         # =====================================================================
         # 2D WIDGET WORKSPACE, LOG CONSOLE & FOOTER
