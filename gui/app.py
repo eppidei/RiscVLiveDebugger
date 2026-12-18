@@ -26,6 +26,14 @@ from core.ocd_backend import (
     stop_openocd_console,
 )
 from core.ocd_logger import debug_logger, open_log_file_external
+from core.softconsole_launch import (
+    RESET_MODES,
+    RESET_MODE_HW_HALT,
+    RESET_MODE_HW_INIT,
+    RESET_MODE_HW_RUN,
+    RESET_MODE_RESTART_ALL_HARTS,
+    default_launch_profile,
+)
 
 from widgets.widgets_breakpoints import (
     BreakOnFuncWidget,
@@ -153,8 +161,12 @@ class ModernOpenOCD_GUI(
             "Load .elf & Run (Soft)",
             "Load .elf & Run (Reset)",
             "Load .elf & Break @ main",
+            "Load .elf (Launch Config)",
         ]
         self.target_mode_var = ctk.StringVar(value=self.TARGET_MODES[0])
+        self.reset_mode_var = ctk.StringVar(value=RESET_MODE_RESTART_ALL_HARTS)
+        self.launch_profile = default_launch_profile()
+        self._suppress_hw_reset_warn = False
         self._elf_load_busy = False
         self.elf64_loader_enabled = ctk.BooleanVar(value=False)
         self._resolved_objcopy_exe = ""
@@ -277,7 +289,7 @@ class ModernOpenOCD_GUI(
         ).grid(row=0, column=0, padx=(10, 6), pady=5)
 
         ctk.CTkLabel(ocd_frame, text="Exe:").grid(row=0, column=1, padx=(4, 4), pady=5)
-        ctk.CTkEntry(ocd_frame, textvariable=self.ocd_exe_path, width=130, height=26).grid(
+        ctk.CTkEntry(ocd_frame, textvariable=self.ocd_exe_path, width=115, height=26).grid(
             row=0, column=2, padx=2, pady=5, sticky="ew"
         )
         btn_exe = ctk.CTkButton(ocd_frame, text="Browse", width=54, height=26, command=self.browse_exe)
@@ -285,7 +297,7 @@ class ModernOpenOCD_GUI(
         self._tip(btn_exe, "Select openocd executable")
 
         ctk.CTkLabel(ocd_frame, text="CFG:").grid(row=0, column=4, padx=(4, 4), pady=5)
-        ctk.CTkEntry(ocd_frame, textvariable=self.ocd_cfg_path, width=130, height=26).grid(
+        ctk.CTkEntry(ocd_frame, textvariable=self.ocd_cfg_path, width=115, height=26).grid(
             row=0, column=5, padx=2, pady=5, sticky="ew"
         )
         btn_cfg = ctk.CTkButton(ocd_frame, text="Browse", width=54, height=26, command=self.browse_cfg)
@@ -335,17 +347,24 @@ class ModernOpenOCD_GUI(
             "Reconnect OpenOCD after closing external JTAG client, verify halted PC/SP/RA state, and restore breakpoint controls.",
         )
 
-        self.btn_rst = ctk.CTkButton(
+        self.btn_launch_cfg = ctk.CTkButton(
             ocd_frame,
-            text="Reset CPU",
-            width=80,
+            text="⚙ .launch",
+            width=84,
             height=26,
-            fg_color="#D84315",
-            hover_color="#BF360C",
-            command=self.reset_target,
+            fg_color="#00838F",
+            hover_color="#006064",
+            font=("Consolas", 11, "bold"),
+            command=self.open_softconsole_launch_dialog,
         )
-        self.btn_rst.grid(row=0, column=10, padx=(0, 8), pady=5)
-        self._tip(self.btn_rst, "Clear all hardware triggers and issue 'reset run'")
+        self.btn_launch_cfg.grid(row=0, column=10, padx=(0, 6), pady=5)
+        self._launch_btn_tip = self._tip(
+            self.btn_launch_cfg,
+            "SoftConsole (.launch) Importer & Startup/Reset Options:\n"
+            "• Directly import a Microchip SoftConsole / Eclipse '.launch' XML file.\n"
+            "• Auto-fills OpenOCD .cfg, Extra Cmds (e.g. 'set DEVICE MPFS'), .elf path, Initial Reset,\n"
+            "  'thread apply all set $pc=_start', custom entry breakpoint (e.g. 'e51' / 'main'), & Continue.",
+        )
 
         # Target Mode Dropdown + Load Button (gridded into ocd_frame's next free column)
         next_col = ocd_frame.grid_size()[0]
@@ -359,7 +378,7 @@ class ModernOpenOCD_GUI(
             mode_box,
             variable=self.target_mode_var,
             values=self.TARGET_MODES,
-            width=162,
+            width=182,
             height=26,
             fg_color="#263238",
             button_color="#37474F",
@@ -374,8 +393,9 @@ class ModernOpenOCD_GUI(
             "• Attach (Running): Default passive attach — never writes code or resets target.\n"
             "• Load .elf & Run (Soft): Halts, downloads .elf to RAM, jumps to entry, and runs (no fabric reset).\n"
             "• Load .elf & Run (Reset): Runs 'reset init', downloads .elf, and runs.\n"
-            "• Load .elf & Break @ main: Downloads .elf, runs _start init, and halts at main().\n"
-            "(Load options are greyed out until a valid .elf file is loaded in SYMBOLS.)",
+            "• Load .elf & Break @ main: Downloads .elf, runs _start init, and halts at main() / e51().\n"
+            "• Load .elf (Launch Config): Executes the SoftConsole Startup sequence configured in '⚙ .launch'.\n"
+            "(Load options are greyed out until a valid .elf file is loaded in SYMBOLS or '⚙ .launch'.)",
         )
 
         self.btn_load_target = ctk.CTkButton(
@@ -509,7 +529,7 @@ class ModernOpenOCD_GUI(
             hart_bar,
             variable=self.target_hart_var,
             values=self.DEFAULT_HART_CHOICES,
-            width=195,
+            width=185,
             height=24,
             font=("Consolas", 11),
             command=self._on_hart_selected,
@@ -531,7 +551,7 @@ class ModernOpenOCD_GUI(
         self.btn_probe_harts = ctk.CTkButton(
             hart_bar,
             text="⟳ Probe",
-            width=68,
+            width=66,
             height=24,
             fg_color="#37474F",
             hover_color="#263238",
@@ -550,7 +570,7 @@ class ModernOpenOCD_GUI(
             corner_radius=5,
             height=24,
         )
-        self.hart_indicator_badge.pack(side="left", padx=(0, 8))
+        self.hart_indicator_badge.pack(side="left", padx=(0, 6))
         self._hart_badge_tip = self._tip(
             self.hart_indicator_badge,
             "OpenOCD not connected yet. Start OpenOCD (or click '⟳ Probe' if external OpenOCD is running).",
@@ -558,12 +578,82 @@ class ModernOpenOCD_GUI(
 
         self.hart_hint_lbl = ctk.CTkLabel(
             hart_bar,
-            text="Global target for reads, writes & breakpoints",
+            text="",
             font=("Consolas", 10),
             text_color="#78909C",
-            anchor="e",
+            anchor="w",
         )
-        self.hart_hint_lbl.pack(side="right", padx=(4, 2))
+        self.hart_hint_lbl.pack(side="left", padx=(2, 4))
+
+        # Self-Explaining Reset / Soft-Restart Group (Right side of Row 2)
+        rst_box = ctk.CTkFrame(hart_bar, fg_color="transparent")
+        rst_box.pack(side="right", padx=(4, 0))
+
+        sep_rst = ctk.CTkFrame(rst_box, width=1, height=16, fg_color="#333333")
+        sep_rst.pack(side="left", padx=(0, 8), pady=2)
+
+        ctk.CTkLabel(
+            rst_box, text="RESET:", font=("Consolas", 10, "bold"), text_color="#FFAB91"
+        ).pack(side="left", padx=(0, 5))
+
+        self.reset_mode_menu = ctk.CTkOptionMenu(
+            rst_box,
+            variable=self.reset_mode_var,
+            values=RESET_MODES,
+            width=226,
+            height=24,
+            fg_color="#263238",
+            button_color="#37474F",
+            button_hover_color="#455A64",
+            font=("Consolas", 11),
+            command=self._on_reset_mode_changed,
+        )
+        self.reset_mode_menu.pack(side="left", padx=(0, 4))
+        self._tip(
+            self.reset_mode_menu,
+            "Choose Soft-Restart (RAM Entry PC) vs. Hardware Reset (Silicon Boot Vector):\n"
+            "• ↻ Restart @ _start (All Harts): [Recommended for RAM / MPFS] Halts, sets PC=_start on ALL harts\n"
+            "  ('thread apply all set $pc=_start'), and resumes — preserves firmware downloaded to RAM!\n"
+            "• ↻ Restart @ _start (Active Hart): Sets PC=_start only on the selected hart and resumes.\n"
+            "• ⚙ Restart (Launch Config): Runs the Run/Restart sequence configured in '⚙ .launch'\n"
+            "  (optional reset, multi-hart PC, breakpoint @ e51/main, Continue ON/OFF).\n"
+            "• ⚡ HW Reset: init (Halted): OpenOCD 'reset init' — WARNING: on microsemi-riscv.cfg sets PC=0x0!\n"
+            "• ⚡ HW Reset: halt (Halted): OpenOCD 'reset halt' — halts after hardware reset without init_regs.\n"
+            "• ⚡ HW Reset: run (Boot Vector): OpenOCD 'reset run' — boots from eNVM / Boot ROM (abandons RAM builds!).",
+        )
+
+        self.btn_rst = ctk.CTkButton(
+            rst_box,
+            text="Execute",
+            width=68,
+            height=24,
+            fg_color="#E65100",
+            hover_color="#BF360C",
+            font=("Consolas", 11, "bold"),
+            command=self.reset_target,
+        )
+        self.btn_rst.pack(side="left", padx=(0, 4))
+        self._rst_btn_tip = self._tip(
+            self.btn_rst,
+            "Execute the selected Reset or Soft-Restart mode (clears stale hardware triggers first)",
+        )
+
+        self.btn_rst_help = ctk.CTkButton(
+            rst_box,
+            text="?",
+            width=24,
+            height=24,
+            fg_color="#37474F",
+            hover_color="#455A64",
+            font=("Consolas", 11, "bold"),
+            command=self.open_reset_behavior_guide,
+        )
+        self.btn_rst_help.pack(side="left")
+        self._tip(
+            self.btn_rst_help,
+            "Explain GDB (SoftConsole) vs. Direct OpenOCD Reset differences\n"
+            "(Entry _start vs. Hardware Reset Vector, microsemi-riscv.cfg PC=0x0, & Multi-Hart SMP)",
+        )
 
         # Sub-row 3 inside ocd_frame: Collapsible ELF64 Objcopy Path Selector (shown only when ELF64 (.bin) is ON)
         self.elf64_bar = ctk.CTkFrame(ocd_frame, fg_color="transparent")
@@ -865,7 +955,11 @@ class ModernOpenOCD_GUI(
             command=lambda: ReadMonitor(self.scrollable_frame, self),
         )
         b_read.pack(side="left", padx=(0, 5), pady=4)
-        self._tip(b_read, "Read single variable with fixed-point scaling, bitfields, and live plot")
+        self._tip(
+            b_read,
+            "Read single variable (8/16/32/64-bit ints, float & double) with Q-format scaling, 1..64 bitfields, & plot\n"
+            "(Note: 64-bit reads use paired 32-bit 'mdw <addr> 2' while CPU is halted — RAM-exact, not atomic for live 64b MMIO counters)",
+        )
 
         b_plot = ctk.CTkButton(
             mon_cap,
@@ -906,7 +1000,10 @@ class ModernOpenOCD_GUI(
             command=lambda: VarSlider(self.scrollable_frame, self),
         )
         b_slider.pack(side="left", padx=(0, 5), pady=4)
-        self._tip(b_slider, "Debounced continuous numeric write slider")
+        self._tip(
+            b_slider,
+            "Debounced continuous numeric write slider (8/16/32-bit integers — restricted from 64-bit to prevent float slider rounding)",
+        )
 
         b_enum = ctk.CTkButton(
             wrt_cap,
@@ -918,7 +1015,10 @@ class ModernOpenOCD_GUI(
             command=lambda: EnumSelectorWidget(self.scrollable_frame, self),
         )
         b_enum.pack(side="left", padx=(0, 5), pady=4)
-        self._tip(b_enum, "Discrete mode/choice segmented button writer (ints or floats)")
+        self._tip(
+            b_enum,
+            "Discrete mode/choice segmented button writer (uint8..int64, float & double; 64-bit writes paired mww in 1 CPU halt)",
+        )
 
         b_roi = ctk.CTkButton(
             wrt_cap,
@@ -943,7 +1043,7 @@ class ModernOpenOCD_GUI(
             command=lambda: MemFileLoader(self.scrollable_frame, self),
         )
         b_loader.pack(side="left", padx=(0, 8), pady=4)
-        self._tip(b_loader, "Batch-upload .hex/.dat/.txt buffer data into target RAM")
+        self._tip(b_loader, "Batch-upload 8/16/32/64-bit .hex/.dat/.txt buffer data into target RAM")
 
         # Group 3C: Hardware Breakpoints & Watchpoints (CPU Halting)
         bp_cap = self._make_capsule(palette_bar, "BREAKPOINTS", tag_color="#FF8A65", border_color="#4A2C23")
@@ -983,7 +1083,11 @@ class ModernOpenOCD_GUI(
             command=lambda: BreakOnVarWidget(self.scrollable_frame, self),
         )
         b_bpv.pack(side="left", padx=(0, 8), pady=4)
-        self._tip(b_bpv, "Hardware data watchpoint on variable read/write/access (.map)")
+        self._tip(
+            b_bpv,
+            "Hardware data watchpoint on variable read/write/access (.elf/.map, 1/2/4/8B)\n"
+            "(Note: 8-byte watchpoints require RV64 NAPOT trigger support & 8B alignment; RV32 defaults to 4B)",
+        )
 
         # =====================================================================
         # 2D WIDGET WORKSPACE, LOG CONSOLE & FOOTER
@@ -1081,6 +1185,8 @@ class ModernOpenOCD_GUI(
             hart_s = str(data.get("target_hart") or "").strip()
             objcopy_s = str(data.get("objcopy_path") or "").strip()
             iv_s = str(data.get("read_all_interval") or "").strip()
+            rst_mode_s = str(data.get("reset_mode") or "").strip()
+            saved_prof = data.get("launch_profile")
 
             if exe_p:
                 self.ocd_exe_path.set(exe_p)
@@ -1094,6 +1200,14 @@ class ModernOpenOCD_GUI(
                 self.set_objcopy_input_path(objcopy_s)
             if iv_s.isdigit():
                 self.read_all_interval.set(str(max(250, min(60000, int(iv_s)))))
+            if rst_mode_s in RESET_MODES:
+                self.reset_mode_var.set(rst_mode_s)
+            if isinstance(saved_prof, dict):
+                merged_prof = default_launch_profile()
+                for k in merged_prof:
+                    if k in saved_prof:
+                        merged_prof[k] = saved_prof[k]
+                self.launch_profile = merged_prof
 
             if hart_s:
                 norm_hart = normalize_hart_spec(hart_s)
@@ -1109,7 +1223,16 @@ class ModernOpenOCD_GUI(
                 self._set_hart_badge_offline(connecting=False)
 
             self._refresh_cfg_smp_hint()
-            return bool(exe_p or cfg_p or extra_s or (spd_s and spd_s != "Default (.cfg)") or (hart_s and normalize_hart_spec(hart_s) != "auto"))
+            self._refresh_launch_btn_badge()
+            self._refresh_reset_button_style()
+            return bool(
+                exe_p
+                or cfg_p
+                or extra_s
+                or (spd_s and spd_s != "Default (.cfg)")
+                or (hart_s and normalize_hart_spec(hart_s) != "auto")
+                or self.launch_profile.get("launch_name")
+            )
         except Exception as exc:
             debug_logger.log_exception("GUI", "Could not load .gui_session.json", exc)
             return False
@@ -1138,6 +1261,7 @@ class ModernOpenOCD_GUI(
         self.ocd_jtag_speed.trace_add("write", _on_var_changed)
         self.target_hart_var.trace_add("write", _on_hart_var_changed)
         self.read_all_interval.trace_add("write", _on_var_changed)
+        self.reset_mode_var.trace_add("write", _on_var_changed)
 
     def _schedule_save_session_config(self, delay_ms: int = 250):
         if self._loading_session_cfg or self._closing:
@@ -1178,6 +1302,8 @@ class ModernOpenOCD_GUI(
             "target_hart": hart_to_save,
             "objcopy_path": self.get_objcopy_input_path(),
             "read_all_interval": self.read_all_interval.get().strip() or "1000",
+            "reset_mode": self.reset_mode_var.get().strip() or RESET_MODE_RESTART_ALL_HARTS,
+            "launch_profile": dict(self.launch_profile) if isinstance(self.launch_profile, dict) else default_launch_profile(),
         }
         tmp_path = SESSION_CONFIG_PATH + ".tmp"
         try:
@@ -1191,6 +1317,16 @@ class ModernOpenOCD_GUI(
                     os.remove(tmp_path)
             except OSError:
                 pass
+
+    def after(self, ms, func=None, *args, **kw):
+        if threading.current_thread() is not threading.main_thread():
+            if getattr(self, "_closing", False):
+                return None
+            try:
+                return super().after(ms, func, *args, **kw)
+            except (RuntimeError, tk.TclError):
+                return None
+        return super().after(ms, func, *args, **kw)
 
     def on_closing(self):
         self.save_session_config()

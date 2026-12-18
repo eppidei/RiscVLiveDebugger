@@ -11,9 +11,11 @@ This guide covers the interactive dashboard layout, symbol management (`.elf`, `
 Controls are organized into seven labeled capsules across three compact top bars—plus an optional diagnostic logger bar in the footer—with hover tooltips on every control:
 
 1. **Bar 1 — `OPENOCD` (3 Compact Sub-Rows + 1 Collapsible `ELF64 BIN` Row):**
-   - **Connection Row:** `openocd.exe` and `.cfg` selectors, **Start / Stop OpenOCD**, **Detach / Resume Session** (external JTAG handoff), **Reset CPU**, **Target Mode Dropdown** (`Attach (Running)` / `Load .elf & Run (Soft)` / `Load .elf & Run (Reset)` / `Load .elf & Break @ main`), and **Load**.
+   - **Connection Row:** `openocd.exe` and `.cfg` selectors, **Start / Stop OpenOCD**, **Detach / Resume Session** (external JTAG handoff), **`⚙ .launch`** (Microchip SoftConsole `.launch` XML importer & Startup/Restart editor), **Target Mode Dropdown** (`Attach (Running)` / `Load .elf & Run (Soft)` / `Load .elf & Run (Reset)` / `Load .elf & Break @ main` / `Load .elf (Launch Config)`), and **Load**.
    - **`OCD ARGS` Sub-Row:** Pre-start **Extra Cmds** entry (for Tcl/CLI overrides applied *before* `-f <.cfg>`, such as `set DEVICE MPFS` on PolarFire SoC) + **`✕`** clear button, pre-start **JTAG Clock (`kHz`)** selector (`Default (.cfg)` or custom integer kHz applied *after* `-f <.cfg>` via `adapter_khz <khz>`), and the optional **`ELF64 (.bin)`** switch (`OFF` by default). Pre-start fields lock automatically while a managed OpenOCD instance is running.
-   - **`TARGET HART` Sub-Row:** Global target hart/core selector (`Auto (OCD Current)`, discovered target names such as `mpfs.hart0_e51`, or hart indices `0..4` / `hart0..hart4`), **`⟳ Probe`** live target discovery button, color-coded **Live Hart Status Badge** (showing active hart, running/halted state, total hart count, and a per-hart state table on hover), and `.cfg` / `MPFS` **`SMP` hint** indicator.
+   - **`TARGET HART` & `RESET` Sub-Row:**
+     - *Left (`TARGET HART`):* Global target hart/core selector (`Auto (OCD Current)`, discovered target names such as `mpfs.hart0_e51`, or hart indices `0..4` / `hart0..hart4`), **`⟳ Probe`** live target discovery button, color-coded **Live Hart Status Badge** (showing active hart, running/halted state, total hart count, and a per-hart state table on hover), and `.cfg` / `MPFS` **`SMP` hint** indicator.
+     - *Right (`RESET`):* Self-explaining 6-mode **Reset / Soft-Restart Dropdown** (`↻ Restart @ _start (All Harts)`, `↻ Restart @ _start (Active Hart)`, `⚙ Restart (Launch Config)`, `⚡ HW Reset: init`, `⚡ HW Reset: halt`, `⚡ HW Reset: run`), color-coded **`Execute`** button (amber for RAM-safe Soft-Restarts, red with a pre-reset safety confirmation dialog for Hardware Resets), and **`?`** interactive guide explaining SoftConsole (GDB) vs. Direct OpenOCD reset differences.
    - **`ELF64 BIN` Sub-Row *(Collapsible — visible only when `ELF64 (.bin)` is `ON`)*:** **`Objcopy / Bin`** path entry (accepts either a toolchain `bin/` directory like `C:\Microchip\SoftConsole-v2022.2-RISC-V-747\riscv-unknown-elf-gcc\bin` or a direct `*objcopy.exe` path), **`Auto`** discovery button, **`Browse`** button, and a live **`✔ <objcopy.exe>` / `⚠ Objcopy Missing`** resolution badge.
 2. **Bar 2 — `SYMBOLS` | `LIVE SYNC` | `LAYOUT`:**
    - **`SYMBOLS`:** **Load .elf**, **Load .map**, **Load .lst**, and **`✕`** (clear symbols).
@@ -23,7 +25,7 @@ Controls are organized into seven labeled capsules across three compact top bars
 4. **Footer — Optional Diagnostic Logger (`Debug Log` | `Standard` / `Verbose TCL` | `Open Log`):** Right-aligned footer controls (`OFF` by default for zero polling overhead) to toggle timestamped session logging into `./logs/ocd_debug_*.log`, switch verbosity on the fly, and open the active `.log` file in your system editor.
 
 ### Automatic Last-Session Menu Persistence (`.gui_session.json`)
-Your OpenOCD `Exe:`, `CFG:`, `Extra Cmds:`, `JTAG Clock:`, `TARGET HART`, `Objcopy / Bin:` path, and `Read All` interval (`ms`) are saved automatically to a git-ignored `.gui_session.json` file whenever modified, when OpenOCD starts, and on window close—and restored on the next launch (seeding `Browse` dialogs to your last-used directories). For hardware safety, `Target Mode` always starts in passive **`Attach (Running)`**, and **`ELF64 (.bin)`** / **`Read All Auto`** always start **`OFF`**.
+Your OpenOCD `Exe:`, `CFG:`, `Extra Cmds:`, `JTAG Clock:`, `TARGET HART`, `Objcopy / Bin:` path, `Read All` interval (`ms`), selected `RESET` mode, and `⚙ .launch` profile settings are saved automatically to a git-ignored `.gui_session.json` file whenever modified, when OpenOCD starts, and on window close—and restored on the next launch (seeding `Browse` dialogs to your last-used directories). For hardware safety, `Target Mode` always starts in passive **`Attach (Running)`**, and **`ELF64 (.bin)`** / **`Read All Auto`** always start **`OFF`**.
 
 ---
 
@@ -61,7 +63,7 @@ The **`SYMBOLS`** capsule (and `load_firmware_context` in MCP) supports three co
 | `*ptr`, `*(ptr + 2)` | GUI `Read Var` & MCP `read_target_values` / `capture_*` / `write_target_values` | `.map` or **`.elf`** (live two-stage RAM pointer dereference) |
 | `ptr->field`, `ptr[2].gain`, `sys.p_cfg->limit` | GUI `Read Var` & MCP `read_target_values` / `capture_*` / `write_target_values` | **`.elf`** compiled with `-g` (live pointer chain with `NULL` & `ALIGN` guards) |
 
-*Selecting a DWARF-backed symbol from autocomplete or pressing `<Return>` automatically selects its exact C primitive `Type` (`uint8`..`int32`, `Fmt="Float"` for 32-bit floats, array `Count` in `Mem Plotter`, and byte width `1`/`2`/`4` in `Break on Var`). Uninitialized (`0x00000000`) or misaligned pointers safely report `NULL` or `ALIGN`/`UNALIGNED` without faulting the Mi-V Debug Program Buffer.*
+*Selecting a DWARF-backed symbol from autocomplete or pressing `<Return>` automatically selects its exact C primitive `Type` (`uint8`..`int64`, `Fmt="Float"` for 32-bit `float` and 64-bit `double`, array `Count` in `Mem Plotter`, and byte width `1`/`2`/`4`/`8` in `Break on Var`). Uninitialized (`0x00000000`) or misaligned pointers safely report `NULL` or `ALIGN`/`UNALIGNED` without faulting the Mi-V Debug Program Buffer.*
 
 ---
 
@@ -93,7 +95,7 @@ Collects every active, valid **`Read Var`**, **`Alive Light`**, and **`Mem Plott
 Toggling **`Auto`** next to **`Read All`** polls all workspace monitors inside a single unified timer loop:
 - **Safe Defaults & Explicit Hardware Warning:** Defaults to **`OFF`** at **`1000 ms`** (`1 Hz`) with a hard **`250 ms` minimum floor** (`4 Hz` max). Displays a hardware usage-limitations confirmation dialog on first activation (and whenever `< 500 ms` is chosen), consolidates individual widget `Auto` or `Align Plots` timers to eliminate duplicate CPU halts, and prompts to skip heavy `Mem Plotter` dumps (`> 256` words) during continuous ticks.
 - **4-Layer Refresh-Time Safety Guard:**
-  1. **Micro-Halt Slicing (`<= 16` reads, `<= 128` words, `<= 45 ms` max halt):** Automatically releases the running CPU (`resume`) for a `3 ms` execution breather between slices so PWM/PID ISRs and software watchdogs continue servicing hardware.
+  1. **Micro-Halt Slicing (`<= 16` reads, `<= 128` words, `<= 450 ms` max halt):** Automatically releases the running CPU (`resume`) for a `3 ms` execution breather between slices so PWM/PID ISRs and software watchdogs continue servicing hardware.
   2. **Oversized Batch Confirmation (`> 1024` words):** Warns before executing huge manual block dumps on a running target.
   3. **Overrun & JTAG Duty-Cycle Auto-Throttling (`> 65%` bus load):** Tracks wall-clock lock + JTAG transfer times across a rolling 1-second window. If refresh duration exceeds budget for 3 consecutive ticks or cumulative JTAG occupancy exceeds `650 ms/s`, poll periods automatically scale upward (`1.5x`) with a `[Refresh Guard]` log notice.
   4. **3-Strike Failure Circuit Breaker:** Automatically pauses `Auto` polling after 3 consecutive JTAG communication errors.
@@ -106,29 +108,32 @@ Toggling **`Auto`** next to **`Read All`** polls all workspace monitors inside a
 
 ## 6. Complete Widget Reference (`widgets/`)
 
-### Independent Hardware `Type` vs. Display `Fmt`
+### Independent Hardware `Type` vs. Display `Fmt` (& 64-Bit Boundaries)
 Across all three monitor widgets (**`+ Read Var`**, **`+ Mem Plotter`**, and **`+ Alive Light`**), **memory access type (`Type`)** and **visual display base (`Fmt`)** are completely independent:
-- **`Type` (`uint8`, `uint16`, `uint32`, `int8`, `int16`, `int32`):** Controls JTAG access width (`mdb` / `mdh` / `mdw`), array stride, two's-complement sign extension, and progress-bar bounds.
-- **`Fmt` (`Dec`, `Hex`, `Bin`, `Oct`, `Float`):** Re-renders cached raw words and plot axes **instantly with zero JTAG traffic**—including zero-padded hex (`0x00FF`), nibble-grouped binary (`0b1010_0101`), octal (`0o377`), and IEEE-754 16/32-bit float decoding.
+- **`Type` (`uint8`, `uint16`, `uint32`, `uint64`, `int8`, `int16`, `int32`, `int64`):** Controls JTAG access width (`mdb` / `mdh` / `mdw` / paired `mdw <addr> 2`), array stride, two's-complement sign extension, and progress-bar bounds.
+- **`Fmt` (`Dec`, `Hex`, `Bin`, `Oct`, `Float`):** Re-renders cached raw words and plot axes **instantly with zero JTAG traffic**—including zero-padded hex (`0x00FF` .. 64-bit `0x0000000000000000`), nibble-grouped binary, octal, and IEEE-754 16/32/64-bit (`half` / `float` / `double`) decoding.
+- **64-Bit Hardware & Precision Boundaries:**
+  - *RAM-Atomic vs. Live MMIO/DMA:* 64-bit reads/writes execute paired 32-bit `mdw <addr> 2` / `mww <addr> <lo>; mww <addr+4> <hi>` inside a **single CPU halt** (compatible with SoftConsole OpenOCD `0.10.0+dev` on both RV32 and RV64). They are **100% atomic with respect to halted CPU firmware**, **not** single-beat atomic for free-running 64-bit FPGA MMIO counters or active DMA descriptors.
+  - *53-Bit Float Axis/Slider Guard:* Text readouts, hover values, `Bitfields` (`0..63`), `+ Enum`, and `+ Mem Loader` are 64-bit bit-exact, whereas Matplotlib plot axes quantize raw integers above $2^{53}$, and **`+ Slider` / `+ ROI` are intentionally restricted to 8/16/32-bit** so float slider rounding never corrupts the lower 11 bits of a 64-bit integer.
 
 ### Passive Monitors & Active Writers
 1. **Variable Read Monitor (`+ Read Var` / `widgets/widgets_read_monitor.py`):**
-   - Supports loaded RAM symbols, static DWARF struct/array expressions, runtime pointer chains (`*ptr`, `ptr->field`), and raw `0x` hex addresses.
+   - Supports loaded RAM symbols (`uint8`..`int64`, `float`, `double`), static DWARF struct/array expressions, runtime pointer chains (`*ptr`, `ptr->field`), and raw `0x` hex addresses.
    - **Fixed-Point Scaling (`Frac`):** Converts raw integers ($Q$-format) in `Dec` mode into engineering units ($\text{Displayed Value} = \text{Raw Integer} / 2^{\text{Frac Bits}}$).
-   - **Dynamic Bitfield Inspector (`Bitfields`, `1 .. Data Width`):** Configurable **`Num Bitfields`** scaling up to `8`, `16`, or `32` rows with non-destructive field backup, one-click **`Fill 0..N-1`**, and independent **`BF Fmt`** (`Dec+Hex`, `Dec`, `Hex`, `Bin`).
+   - **Dynamic Bitfield Inspector (`Bitfields`, `1 .. Data Width`):** Configurable **`Num Bitfields`** scaling up to `8`, `16`, `32`, or `64` rows with non-destructive field backup, one-click **`Fill 0..N-1`**, and independent **`BF Fmt`** (`Dec+Hex`, `Dec`, `Hex`, `Bin`).
    - **Live Time-Series Plot (`Plot`):** Configurable buffer depth, `Auto-Y` (or portrait `Auto-X`) scaling, and manual axis bounds.
 2. **Memory Block Plotter (`+ Mem Plotter` / `widgets/widgets_telemetry.py`):**
-   - Dumps contiguous arrays (`uint8`..`int32`) with automatic `128`-word micro-halt slicing when running, rendering **Bar (Histogram)** or **Line (Waveform)** plots with auto-filled DWARF `Type`/`Count`, independent **`Fmt`**, and mouse-hover value inspection (`[index | +0xOffset] = formatted_value`).
+   - Dumps contiguous arrays (`uint8`..`int64`, `float`, `double`) with automatic `128`-word micro-halt slicing when running, rendering **Bar (Histogram)** or **Line (Waveform)** plots with auto-filled DWARF `Type`/`Count`, independent **`Fmt`**, and mouse-hover value inspection (`[index | +0xOffset] = formatted_value`).
 3. **Alive Light Indicator (`+ Alive Light` / `widgets/widgets_telemetry.py`):**
-   - Displays **Green (`TRUE (<val>)`)** when non-zero, **Gray (`FALSE (<val>)`)** when zero, and **Red** on JTAG/locked errors.
+   - Displays **Green (`TRUE (<val>)`)** when non-zero, **Gray (`FALSE (<val>)`)** when zero, and **Red** on JTAG/locked errors (`uint8`..`int64`).
 4. **Variable Write Slider (`+ Slider` / `widgets/widgets_writers.py`):**
-   - Continuous parameter tuning (`uint8`..`int32`) debounced by `200 ms` while dragging, with range clamping and red-border locking on invalid targets.
+   - Continuous parameter tuning (`uint8`..`int32` — intentionally capped at 32-bit to avoid 53-bit float slider rounding on 64-bit ints) debounced by `200 ms` while dragging, with range clamping and red-border locking on invalid targets.
 5. **Discrete Choice / Enum Switcher (`+ Enum` / `widgets/widgets_writers.py`):**
-   - Single-click state switcher supporting `uint8`..`int32` and IEEE-754 `float` via `Label1:Val1, Label2:Val2` pairs (e.g., `IDLE:0, CLOSED_LOOP:1, FAULT_TEST:2`).
+   - Single-click state switcher supporting `uint8`..`int64`, IEEE-754 `float`, and 64-bit `double` via `Label1:Val1, Label2:Val2` pairs (e.g., `IDLE:0, CLOSED_LOOP:1, MASK64:0x0123456789ABCDEF`).
 6. **2D Rectangular Region Selector (`+ ROI` / `widgets/widgets_roi.py`):**
-   - Interactive 2D virtual frame (`Frame W` × `Frame H`) with mouse pan/corner/edge resize, manual vertex entries (`UL_X..LR_Y`), linear formula evaluation mapped to up to 4 RAM outputs in one batch write, and $4 \times 4$ inverse **`Sync Target`** reconstruction.
+   - Interactive 2D virtual frame (`Frame W` × `Frame H`) with mouse pan/corner/edge resize, manual vertex entries (`UL_X..LR_Y`), linear formula evaluation mapped to up to 4 RAM outputs in one batch write (`uint8`..`int32`), and $4 \times 4$ inverse **`Sync Target`** reconstruction.
 7. **Memory File Loader (`+ Mem Loader` / `widgets/widgets_writers.py`):**
-   - Batch-uploads Intel HEX (`.hex`) or raw `.dat`/`.txt` hex word sequences (supporting `0x` prefixes and `//`, `#`, `/*...*/` comments) into target RAM or FPGA BRAM in 30-word chunks.
+   - Batch-uploads 8/16/32/64-bit Intel HEX (`.hex`) or raw `.dat`/`.txt` hex word sequences (supporting `0x` prefixes and `//`, `#`, `/*...*/` comments) into target RAM or FPGA BRAM.
 
 ### Hardware Breakpoint, Stepping & Execution Inspector Widgets (`widgets/widgets_breakpoints.py`)
 All three breakpoint widgets (`+ Func`, `+ Line`, `+ Var`) use native RISC-V Debug Triggers (`hw`) and share a unified **Execution Inspector & Split-Pane Snapshot** UI:
@@ -137,7 +142,7 @@ All three breakpoint widgets (`+ Func`, `+ Line`, `+ Var`) use native RISC-V Deb
 | :--- | :--- | :--- |
 | **`+ Func`** | `bp <addr> 2 hw` | Autocomplete or scroll & click any function from `.elf` or `.map` (or enter a `0x` hex address). |
 | **`+ Line`** | `bp <addr> 2 hw` | Autocomplete or scroll & click any `file.c:line` from `.elf` DWARF `.debug_line` or `.lst` (or enter a `0x` hex address). |
-| **`+ Var`** | `wp <addr> <len> <r\|w\|a>` | Autocomplete or scroll & click any variable (or enter `struct.field` / `arr[i]` / `0x` hex) to halt on **Write (`w`)**, **Read (`r`)**, or **Access (`a`)**. |
+| **`+ Var`** | `wp <addr> <len> <r\|w\|a>` | Autocomplete or scroll & click any variable (`1`/`2`/`4`/`8` bytes; `8`-byte auto-selected on RV64 and capped at `4`-byte on RV32 triggers) to halt on **Write (`w`)**, **Read (`r`)**, or **Access (`a`)**. |
 
 - **3-Row Visual Execution & Next-Step Inspector (`exec_card`):**
   - **State Badge & Step Confirmation Header:** Live status pills (`● ARMED — WAITING`, `● STOPPED AT BREAKPOINT [<active_hart>]`, `⏳ STEP OVER...`, `✔ STEP #N CONFIRMED`, `✔ ENTERED <func>`, `✔ RETURNED`, `↻ SAME C LINE`) with exact transition telemetry.
@@ -146,5 +151,10 @@ All three breakpoint widgets (`+ Func`, `+ Line`, `+ Var`) use native RISC-V Deb
 - **`Step Over` & `Step Into` Engine (RV32 & RV64 Aware):**
   - Steps across complete multi-instruction C statements when `.elf` (DWARF) or `.lst` line tables are loaded, or single `16`/`32`-bit RISC-V instructions otherwise.
   - **`Step Over`** executes `call` / `jal` / `jalr` subroutines at full CPU speed using a temporary hardware trigger at `PC + insn_len` (with a `3.0 s` safety timeout halt if a callee blocks).
+- **Lightweight Selective Watchlist & 1-Click Whole-Context Snapshot:**
+  - **Virtualized Zero-Lag Lists:** Both the left target selector (`+ Func` / `+ Line` / `+ Var`) and the right snapshot watchlist use virtualized dark lists so firmware images with 1,000+ globals and 2,000+ source lines open and filter instantaneously.
+  - **Selective `☑` Watchlist (Fast Hit & Step):** By default, only checked (`☑`) variables are read on Breakpoint Hit and `Step Over` / `Step Into` (`+ Var` automatically checks its watched target variable). Click `+ Tiles` to import variables from your active dashboard widgets, or type/autocomplete any `struct.field`, `arr[idx]`, or `0x` hex address in `+ var / struct.field / arr[i]`. Checking a variable while already halted reads its live value immediately to establish a diff baseline.
+  - **1-Click Whole Context (`☑ All Globals`, `☑ Filter (K)`, `⚡ Read All`):** Click `☑ All Globals` (or `☑ Filter (K)` when filtering) to select all scalar RAM globals, or click `⚡ Read All` while halted for a one-shot full-context dump without adding hundreds of variables to subsequent steps.
+  - **Hardware-Safe RAM Block Coalescing:** Nearby 32/64-bit globals are coalesced into bounded `mdw <base> <count>` bursts (`<= 64` words). Gaps (`<= 32` bytes) are bridged **only** within the same ELF `.data`/`.bss` RAM section (never across `.map`-only gaps or MMIO/peripheral sections), and raw `struct`/`array` aggregate blobs are skipped during bulk `All Globals` selection unless checked individually.
 - **Multi-Core / Hart Switch Awareness & Changed-Variable Highlighting:**
-  - Switching **`TARGET HART`** while halted re-reads the newly selected halted hart's `PC`, C line, preview, and variable snapshot (or parks step controls if switching to a running AMP core). Changed RAM snapshot variables highlight in gold (`#FFD740`).
+  - Switching **`TARGET HART`** while halted re-reads the newly selected halted hart's `PC`, C line, preview, and watched variable snapshot (or parks step controls if switching to a running AMP core). Changed variables highlight in gold (`#FFD740` with `Δ` marker), and watchlist selections/formats persist in saved layout `.json` files.

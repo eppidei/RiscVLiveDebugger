@@ -96,12 +96,12 @@ def find_struct_member(types: dict, struct_type: dict, field_name: str, depth: i
 
 
 def dwarf_type_to_widget_type(types: dict, type_ref):
-    """Maps a resolved primitive DWARF type to ReadMonitor's var_type ('uint8'..'int32') if exact."""
+    """Maps a resolved primitive DWARF type to ReadMonitor's var_type ('uint8'..'int64') if exact."""
     t, _ = unwrap_dwarf_type(types, type_ref)
     if not t:
         return None
     if t["kind"] == "pointer":
-        return "uint32"
+        return "uint64" if t.get("byte_size") == 8 else "uint32"
     if t["kind"] == "base" and not t.get("is_float"):
         sz = t.get("byte_size")
         prefix = "int" if t.get("signed") else "uint"
@@ -111,6 +111,8 @@ def dwarf_type_to_widget_type(types: dict, type_ref):
             return f"{prefix}16"
         if sz == 4:
             return f"{prefix}32"
+        if sz == 8:
+            return f"{prefix}64"
     return None
 
 
@@ -508,17 +510,34 @@ def execute_address_plan(plan: dict, ocd, final_align: int = 1):
                 return None, "NULL"
             if (cur_addr % min(4, ptr_sz)) != 0:
                 return None, "UNALIGNED"
-            resp = ocd.send(f"mdw 0x{cur_addr:08X}")
-            m = _OCD_ADDR_WORD_RE.search(resp or "")
-            if not m:
-                return None, "ERR"
-            ptr_val = int(m.group(1), 16)
             if ptr_sz == 8:
-                resp_hi = ocd.send(f"mdw 0x{(cur_addr + 4):08X}")
-                m_hi = _OCD_ADDR_WORD_RE.search(resp_hi or "")
-                if not m_hi:
+                resp = ocd.send(f"mdw 0x{cur_addr:08X} 2")
+                words = []
+                for ln in (resp or "").splitlines():
+                    m_ln = re.match(r"^\s*0x[0-9a-fA-F]+\s*:\s*(.+)$", ln)
+                    if m_ln:
+                        for tok in m_ln.group(1).split():
+                            if re.fullmatch(r"(?:0[xX])?[0-9a-fA-F]+", tok):
+                                words.append(int(tok, 16))
+                            else:
+                                break
+                if len(words) >= 2:
+                    ptr_val = (words[0] & 0xFFFFFFFF) | ((words[1] & 0xFFFFFFFF) << 32)
+                elif len(words) == 1:
+                    # Fallback if a custom stub ignored count=2 on 'mdw'
+                    resp_hi = ocd.send(f"mdw 0x{(cur_addr + 4):08X}")
+                    m_hi = _OCD_ADDR_WORD_RE.search(resp_hi or "")
+                    if not m_hi:
+                        return None, "ERR"
+                    ptr_val = (words[0] & 0xFFFFFFFF) | ((int(m_hi.group(1), 16) & 0xFFFFFFFF) << 32)
+                else:
                     return None, "ERR"
-                ptr_val |= int(m_hi.group(1), 16) << 32
+            else:
+                resp = ocd.send(f"mdw 0x{cur_addr:08X}")
+                m = _OCD_ADDR_WORD_RE.search(resp or "")
+                if not m:
+                    return None, "ERR"
+                ptr_val = int(m.group(1), 16)
             if ptr_val == 0:
                 return None, "NULL"
             cur_addr = ptr_val

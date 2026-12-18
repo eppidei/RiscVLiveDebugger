@@ -343,6 +343,12 @@ class SymbolsLoaderMixin:
         )
         if not filepath:
             return
+        self.load_elf_from_path(filepath, quiet_elf64_tip=False)
+
+    def load_elf_from_path(self, filepath: str, quiet_elf64_tip: bool = False) -> bool:
+        if not filepath or not os.path.isfile(filepath):
+            self.log_msg(f"ERROR reading .elf file: File not found: {filepath}")
+            return False
         try:
             info = parse_elf_file(filepath)
             layout = inspect_elf_binary_layout(filepath)
@@ -384,13 +390,15 @@ class SymbolsLoaderMixin:
                         f"[ELF64 Warning] Loadable segments span {span_kb / 1024.0:.1f} MB (> 32 MB flat-binary limit). "
                         "Ensure uncached/fabric RAM sections use (NOLOAD) in your linker script."
                     )
-                elif not self.elf64_loader_enabled.get():
+                elif not self.elf64_loader_enabled.get() and not quiet_elf64_tip:
                     self.log_msg(
                         "[ELF64 Tip] Symbols & DWARF work immediately in Attach mode. "
                         "To download this 64-bit ELF into target RAM, toggle 'ELF64 (.bin)' ON in OPENOCD."
                     )
+            return True
         except Exception as e:
             self.log_msg(f"ERROR reading .elf file: {e}")
+            return False
 
     def load_map_file(self):
         filepath = filedialog.askopenfilename(
@@ -508,10 +516,57 @@ class SymbolsLoaderMixin:
                 if (is_64 and not self.elf64_loader_enabled.get())
                 else ""
             )
+            prof_tag = ""
+            if choice == "Load .elf (Launch Config)":
+                ln = (getattr(self, "launch_profile", None) or {}).get("launch_name")
+                prof_tag = f" [Profile: {ln}.launch]" if ln else " [Profile: ⚙ .launch]"
             self.log_msg(
-                f"Target Mode: '{choice}' selected for {elf_fn}.{extra_note} "
+                f"Target Mode: '{choice}'{prof_tag} selected for {elf_fn}.{extra_note} "
                 "Click 'Load' (if OpenOCD is running) or 'Start OpenOCD' to download & start."
             )
+
+    def _sync_breakpoint_inspector_widget(
+        self, halt_sym: str, halt_addr: str, bp_armed: bool, is_halted: bool = True
+    ):
+        """Attaches or updates a BreakOnFuncWidget to reflect a startup/restart halt or armed trigger."""
+        bp_w = next(
+            (
+                w
+                for w in self.scrollable_frame.winfo_children()
+                if isinstance(w, BreakOnFuncWidget) and w.winfo_exists()
+            ),
+            None,
+        )
+        if bp_w is None:
+            bp_w = (
+                self._spawn_widget(BreakOnFuncWidget)
+                if hasattr(self, "_spawn_widget")
+                else BreakOnFuncWidget(self.scrollable_frame, self)
+            )
+
+        bp_w.is_armed = bp_armed
+        bp_w.is_halted_here = is_halted
+        self.target_halted_at_bp = is_halted
+        bp_w.func_name.set(halt_sym)
+        bp_w.addr_preview.configure(text=f"-> {halt_addr}")
+        bp_w.active_bp_addr = halt_addr
+        bp_w.set_cmd = f"bp {halt_addr} 2 hw" if bp_armed else ""
+        bp_w.clear_cmd = f"rbp {halt_addr}"
+        bp_w.bp_desc = f"Func: {halt_sym} @ {halt_addr}"
+        if bp_armed:
+            bp_w.arm_btn.configure(state="normal", text="Disarm", fg_color="#C62828", hover_color="#b71c1c")
+        else:
+            bp_w.arm_btn.configure(state="normal", text="Arm Breakpoint", fg_color="#00838F", hover_color="#006064")
+        if hasattr(bp_w, "_refresh_selector_highlights"):
+            bp_w._refresh_selector_highlights()
+
+        if is_halted:
+            bp_w.on_breakpoint_hit()
+        elif bp_armed:
+            bp_w._set_halt_action_buttons(False)
+            bp_w.status_lbl.configure(text=f"Armed ({bp_w.bp_desc})", text_color="#FFD740")
+            bp_w._set_banner_idle(armed=True)
+            bp_w._schedule_halt_poll(200)
 
     def execute_elf_target_load(self, from_start_ocd: bool = False):
         """Downloads the loaded .elf image to target memory and starts execution according to the selected mode."""
@@ -615,6 +670,21 @@ class SymbolsLoaderMixin:
                 messagebox.showerror("Sparse Multi-Region ELF64 Layout", msg)
                 return
 
+        prof = dict(getattr(self, "launch_profile", None) or {})
+        init_s = f"reset {prof.get('first_reset_type', 'init')}" if prof.get("do_first_reset", True) else "Soft Halt"
+        pc_s = (
+            f"set PC={prof.get('pc_register_hex') or prof.get('pc_symbol') or '_start'} on ALL harts"
+            if prof.get("pc_mode") == "all_harts_start"
+            else (
+                f"set PC={prof.get('pc_register_hex') or prof.get('pc_symbol') or '_start'} on active hart"
+                if (prof.get("pc_mode") == "active_hart_start" or prof.get("set_pc_register"))
+                else "keep PC"
+            )
+        )
+        bp_s = f" -> hw bp @ {prof.get('stop_at')}" if (prof.get("set_stop_at") and prof.get("stop_at")) else ""
+        cont_s = " -> resume" if prof.get("do_continue", True) else " -> stay HALTED"
+        launch_desc = f"{init_s} -> load_image -> {pc_s}{bp_s}{cont_s}"
+
         mode_map = {
             "Load .elf & Run (Soft)": (
                 "soft_run",
@@ -626,7 +696,11 @@ class SymbolsLoaderMixin:
             ),
             "Load .elf & Break @ main": (
                 "break_main",
-                "Soft Halt -> load_image -> run _start init -> halt at main()",
+                "Soft Halt -> load_image -> run _start init -> halt at main() / e51()",
+            ),
+            "Load .elf (Launch Config)": (
+                "launch_profile",
+                launch_desc,
             ),
         }
         backend_mode, strategy_desc = mode_map.get(mode_label, ("soft_run", mode_label))
@@ -648,11 +722,14 @@ class SymbolsLoaderMixin:
         )
 
         # Warn if PolarFire SoC 'Auto' is still on OpenOCD's default hart4_u54_4 instead of hart0_e51
+        # (unless Launch Config sets PC across ALL harts, which updates hart0_e51..hart4_u54_4 together!)
+        all_harts_launch = (backend_mode == "launch_profile" and prof.get("pc_mode") == "all_harts_start")
         hart0_candidates = [
             t for t in self._known_ocd_targets if ("hart0" in t.lower() or "e51" in t.lower())
         ]
         show_mpfs_hart_warn = bool(
-            len(self._known_ocd_targets) > 1
+            not all_harts_launch
+            and len(self._known_ocd_targets) > 1
             and req_hart == "auto"
             and hart0_candidates
             and eff_hart
@@ -746,6 +823,7 @@ class SymbolsLoaderMixin:
                         objcopy_path=objcopy_in,
                         ocd_exe_path=ocd_exe_in,
                         progress_cb=_progress_to_gui,
+                        launch_profile=prof,
                     )
                 except Exception as e:
                     res = {"ok": False, "error": str(e)}
@@ -775,50 +853,25 @@ class SymbolsLoaderMixin:
                 if not res.get("halted"):
                     self.target_halted_at_bp = False
                     self.update_hart_badge_state("running")
+                    upd_h = res.get("updated_harts") or []
+                    hart_scope = f"{len(upd_h)} harts (active '{hart_used}')" if len(upd_h) > 1 else f"'{hart_used}'"
                     self.log_msg(
                         f"[Load Complete] '{fname}' ({method_tag}, {tot_kb:.1f} KB in {dt:.2f}s, "
-                        f"{rate_kbs:.1f} KB/s) -> running from {entry_hex} on '{hart_used}'."
+                        f"{rate_kbs:.1f} KB/s) -> running from 0x{res.get('entry_pc', entry_pc):08X} on {hart_scope}."
                     )
                 else:
                     self.update_hart_badge_state("halted")
                     halt_sym = res.get("halt_sym", "main")
                     halt_addr = res.get("halt_addr", entry_hex)
                     bp_armed = bool(res.get("bp_armed", False))
-
-                    # Find or create a BreakOnFuncWidget to own the initial halt at main()
-                    bp_w = next(
-                        (
-                            w
-                            for w in self.scrollable_frame.winfo_children()
-                            if isinstance(w, BreakOnFuncWidget) and w.winfo_exists()
-                        ),
-                        None,
+                    self._sync_breakpoint_inspector_widget(
+                        halt_sym=halt_sym, halt_addr=halt_addr, bp_armed=bp_armed, is_halted=True
                     )
-                    if bp_w is None:
-                        bp_w = (
-                            self._spawn_widget(BreakOnFuncWidget)
-                            if hasattr(self, "_spawn_widget")
-                            else BreakOnFuncWidget(self.scrollable_frame, self)
-                        )
-
-                    bp_w.is_armed = bp_armed
-                    bp_w.is_halted_here = True
-                    self.target_halted_at_bp = True
-                    bp_w.func_name.set(halt_sym)
-                    bp_w.addr_preview.configure(text=f"-> {halt_addr}")
-                    bp_w.active_bp_addr = halt_addr
-                    bp_w.set_cmd = f"bp {halt_addr} 2 hw" if bp_armed else ""
-                    bp_w.clear_cmd = f"rbp {halt_addr}"
-                    bp_w.bp_desc = f"Func: {halt_sym} @ {halt_addr}"
-                    if bp_armed:
-                        bp_w.arm_btn.configure(state="normal", text="Disarm", fg_color="#C62828", hover_color="#b71c1c")
-                    if hasattr(bp_w, "_refresh_selector_highlights"):
-                        bp_w._refresh_selector_highlights()
-                    bp_w.on_breakpoint_hit()
-
+                    upd_h = res.get("updated_harts") or []
+                    hart_scope = f"{len(upd_h)} harts (active '{hart_used}')" if len(upd_h) > 1 else f"'{hart_used}'"
                     self.log_msg(
                         f"[Load Complete] '{fname}' ({method_tag}, {tot_kb:.1f} KB in {dt:.2f}s, "
-                        f"{rate_kbs:.1f} KB/s) -> halted at {halt_sym} ({halt_addr}) on '{hart_used}'."
+                        f"{rate_kbs:.1f} KB/s) -> halted at {halt_sym} ({halt_addr}) on {hart_scope}."
                     )
 
             if not self._closing:

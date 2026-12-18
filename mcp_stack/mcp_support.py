@@ -32,8 +32,12 @@ from core.elf_dwarf import (
 SERVER_NAME = "riscv-live-debugger-mcp"
 SERVER_VERSION = "1.1.0"
 
-ValidVarType = Literal["auto", "uint8", "uint16", "uint32", "int8", "int16", "int32", "float"]
-CONCRETE_VAR_TYPES = ("uint8", "uint16", "uint32", "int8", "int16", "int32", "float")
+ValidVarType = Literal[
+    "auto", "uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64", "float", "double"
+]
+CONCRETE_VAR_TYPES = (
+    "uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64", "float", "double"
+)
 
 C_KEYWORDS = {
     "auto", "break", "case", "char", "const", "continue", "default", "do",
@@ -257,20 +261,20 @@ def format_c_type(
 
 
 def dwarf_tref_to_mcp_var_type(types: dict, type_ref: Optional[int]) -> Optional[str]:
-    """Maps a DWARF type_ref to an exact MCP scalar var_type including 'float'."""
+    """Maps a DWARF type_ref to an exact MCP scalar var_type including 64-bit ints, 'float', & 'double'."""
     if type_ref is None:
         return None
     t, _ = unwrap_dwarf_type(types, type_ref)
     if not t:
         return None
     if t["kind"] == "pointer":
-        return "uint32"
+        return "uint64" if t.get("byte_size") == 8 else "uint32"
     if t["kind"] == "base":
         sz = t.get("byte_size")
         if t.get("is_float"):
-            return "float" if sz == 4 else None
+            return "float" if sz == 4 else ("double" if sz == 8 else None)
         prefix = "int" if t.get("signed") else "uint"
-        if sz in (1, 2, 4):
+        if sz in (1, 2, 4, 8):
             return f"{prefix}{sz * 8}"
     return None
 
@@ -455,54 +459,107 @@ def var_type_elem_bytes(var_type: str) -> int:
         return 1
     if var_type in ("uint16", "int16"):
         return 2
+    if var_type in ("uint64", "int64", "double"):
+        return 8
     return 4
 
 
-def decode_raw_word(raw_u32: int, var_type: str, frac_bits: int = 0) -> Union[int, float, None]:
+def _parse_numeric_or_hex_input(val: Union[int, float, str]) -> Union[int, float]:
+    """Parses int, float, or exact decimal/0x-hex string without losing 64-bit integer precision."""
+    if isinstance(val, bool):
+        raise ValueError(f"Boolean is not a valid numeric value: {val!r}")
+    if isinstance(val, (int, float)):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            raise ValueError("Empty string value.")
+        if re.fullmatch(r"[+-]?0[xX][0-9a-fA-F_]+", s):
+            return int(s.replace("_", ""), 16)
+        if re.fullmatch(r"[+-]?\d+", s):
+            return int(s, 10)
+        return float(s)
+    raise ValueError(f"Unsupported value type: {val!r}")
+
+
+def decode_raw_word(raw_uval: int, var_type: str, frac_bits: int = 0) -> Union[int, float, None]:
     if var_type == "float":
-        packed = struct.pack("<I", raw_u32 & 0xFFFFFFFF)
+        packed = struct.pack("<I", int(raw_uval) & 0xFFFFFFFF)
         fval = struct.unpack("<f", packed)[0]
         return round(float(fval), 7) if math.isfinite(fval) else None
+    if var_type == "double":
+        packed = struct.pack("<Q", int(raw_uval) & 0xFFFFFFFFFFFFFFFF)
+        dval = struct.unpack("<d", packed)[0]
+        return float(dval) if math.isfinite(dval) else None
 
-    bits = 8 if "8" in var_type else (16 if "16" in var_type else 32)
+    bits = 64 if "64" in var_type else (8 if "8" in var_type else (16 if "16" in var_type else 32))
     mask = (1 << bits) - 1
-    val = int(raw_u32) & mask
+    val = int(raw_uval) & mask
     if var_type.startswith("int") and (val & (1 << (bits - 1))):
         val -= 1 << bits
 
     if frac_bits:
         fb = int(frac_bits)
-        if fb < 0 or fb > 31:
-            raise ValueError(f"frac_bits must be between 0 and 31 (got {fb}).")
+        max_fb = bits - 1
+        if fb < 0 or fb > max_fb:
+            raise ValueError(f"frac_bits must be between 0 and {max_fb} (got {fb}).")
         if fb > 0:
-            return round(val / float(1 << fb), 7)
+            return round(val / float(1 << fb), 12 if bits == 64 else 7)
     return int(val)
 
 
 def encode_value_to_raw(
-    eng_value: Union[int, float],
+    eng_value: Union[int, float, str],
     var_type: str,
     frac_bits: int = 0,
 ) -> Tuple[str, int, str, Union[int, float], Optional[str]]:
     """
-    Encodes an engineering/integer value into:
+    Encodes an engineering/integer/hex-string value into:
       (tcl_write_cmd, raw_unsigned_int, raw_hex_str, effective_written_value, clamp_note)
+    Note: For 64-bit types ('uint64', 'int64', 'double'), tcl_write_cmd is 'mww2' (paired 32-bit mww in 1 halt).
     """
-    if not isinstance(eng_value, (int, float)) or isinstance(eng_value, bool) or not math.isfinite(float(eng_value)):
+    parsed_val = _parse_numeric_or_hex_input(eng_value)
+    if isinstance(parsed_val, float) and not math.isfinite(parsed_val):
         raise ValueError(f"Non-finite numeric value: {eng_value!r}")
 
     if var_type == "float":
-        fval = float(eng_value)
+        fval = float(parsed_val)
+        if not math.isfinite(fval):
+            raise ValueError(f"Non-finite float value: {eng_value!r}")
         packed = struct.pack("<f", fval)
         raw_u32 = struct.unpack("<I", packed)[0]
         eff_val = round(struct.unpack("<f", packed)[0], 7)
         return "mww", raw_u32, f"0x{raw_u32:08X}", eff_val, None
 
-    bits = 8 if "8" in var_type else (16 if "16" in var_type else 32)
+    if var_type == "double":
+        dval = float(parsed_val)
+        if not math.isfinite(dval):
+            raise ValueError(f"Non-finite double value: {eng_value!r}")
+        packed = struct.pack("<d", dval)
+        raw_u64 = struct.unpack("<Q", packed)[0]
+        eff_val = float(struct.unpack("<d", packed)[0])
+        return "mww2", raw_u64, f"0x{raw_u64:016X}", eff_val, None
+
+    bits = 64 if "64" in var_type else (8 if "8" in var_type else (16 if "16" in var_type else 32))
     fb = int(frac_bits or 0)
-    if fb < 0 or fb > 31:
-        raise ValueError(f"frac_bits must be between 0 and 31 (got {fb}).")
-    scaled_int = int(round(float(eng_value) * (1 << fb))) if fb > 0 else int(round(float(eng_value)))
+    max_fb = bits - 1
+    if fb < 0 or fb > max_fb:
+        raise ValueError(f"frac_bits must be between 0 and {max_fb} (got {fb}).")
+
+    # Preserve exact 64-bit integer precision when frac_bits == 0 and input is an exact int
+    if fb == 0 and isinstance(parsed_val, int):
+        # Allow unsigned hex literals like "0xFFFFFFFFFFFFFFFF" even for int64 if user passed 0x... string
+        if (
+            var_type == "int64"
+            and isinstance(eng_value, str)
+            and eng_value.strip().lower().startswith("0x")
+            and (1 << 63) <= parsed_val < (1 << 64)
+        ):
+            scaled_int = parsed_val - (1 << 64)
+        else:
+            scaled_int = parsed_val
+    else:
+        scaled_int = int(round(float(parsed_val) * (1 << fb))) if fb > 0 else int(round(float(parsed_val)))
 
     if var_type.startswith("int"):
         lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
@@ -516,10 +573,10 @@ def encode_value_to_raw(
         scaled_int = clamped_int
 
     raw_u = ((1 << bits) + scaled_int) if scaled_int < 0 else scaled_int
-    cmd = "mwb" if bits == 8 else ("mwh" if bits == 16 else "mww")
+    cmd = "mwb" if bits == 8 else ("mwh" if bits == 16 else ("mww2" if bits == 64 else "mww"))
     nibbles = bits // 4
     hex_str = f"0x{raw_u:0{nibbles}X}"
-    eff_val: Union[int, float] = round(scaled_int / float(1 << fb), 7) if fb > 0 else scaled_int
+    eff_val = round(scaled_int / float(1 << fb), 12 if bits == 64 else 7) if fb > 0 else scaled_int
     return cmd, raw_u, hex_str, eff_val, clamp_note
 
 
@@ -549,8 +606,9 @@ def extract_bitfields(raw_u32: int, bits: int, bitfield_spec: Optional[Dict[str,
 _OCD_MD_LINE_RE = re.compile(r"^\s*0x[0-9a-fA-F]+\s*:\s*(.+)$")
 
 
-def parse_ocd_md_words(raw_text: str) -> List[int]:
+def parse_ocd_md_words(raw_text: str, bits: int = 32) -> List[int]:
     """Parses one or more lines of OpenOCD mdb/mdh/mdw output ('0xADDR: WORD0 ...') into unsigned integers.
+    When bits == 64, pairs adjacent little-endian 32-bit words into 64-bit unsigned ints.
     Rejects 'Error: ...' lines so error addresses or hex-letter words never parse as valid RAM data.
     """
     words: List[int] = []
@@ -563,6 +621,11 @@ def parse_ocd_md_words(raw_text: str) -> List[int]:
                 words.append(int(tok, 16))
             else:
                 break
+    if bits == 64:
+        paired: List[int] = []
+        for i in range(0, len(words) - 1, 2):
+            paired.append(((words[i + 1] & 0xFFFFFFFF) << 32) | (words[i] & 0xFFFFFFFF))
+        return paired
     return words
 
 
@@ -620,14 +683,14 @@ class WritePolicy:
                     for pat, rule in raw_clamps.items():
                         if isinstance(rule, (list, tuple)) and len(rule) == 2:
                             self.clamps[str(pat)] = {
-                                "min": float(rule[0]) if rule[0] is not None else None,
-                                "max": float(rule[1]) if rule[1] is not None else None,
+                                "min": _parse_numeric_or_hex_input(rule[0]) if rule[0] is not None else None,
+                                "max": _parse_numeric_or_hex_input(rule[1]) if rule[1] is not None else None,
                                 "action": "clamp",
                             }
                         elif isinstance(rule, dict):
                             self.clamps[str(pat)] = {
-                                "min": float(rule["min"]) if rule.get("min") is not None else None,
-                                "max": float(rule["max"]) if rule.get("max") is not None else None,
+                                "min": _parse_numeric_or_hex_input(rule["min"]) if rule.get("min") is not None else None,
+                                "max": _parse_numeric_or_hex_input(rule["max"]) if rule.get("max") is not None else None,
                                 "action": str(rule.get("action", "clamp")).lower(),
                             }
             except Exception as e:
@@ -704,8 +767,8 @@ class WritePolicy:
         )
 
     def apply_clamp(
-        self, expr: str, root_symbol: Optional[str], value: Union[int, float]
-    ) -> Tuple[Union[int, float], Optional[str], Optional[str]]:
+        self, expr: str, root_symbol: Optional[str], value: Union[int, float, str]
+    ) -> Tuple[Union[int, float, str], Optional[str], Optional[str]]:
         """Returns (adjusted_value, warning_msg_or_None, reject_err_or_None)."""
         clean_expr = expr.strip()
         matched_rule = None
@@ -726,12 +789,14 @@ class WritePolicy:
         if not matched_rule:
             return value, None, None
 
-        fval = float(value)
-        lo = matched_rule.get("min")
-        hi = matched_rule.get("max")
+        num_val = _parse_numeric_or_hex_input(value)
+        raw_lo = matched_rule.get("min")
+        raw_hi = matched_rule.get("max")
+        lo = _parse_numeric_or_hex_input(raw_lo) if raw_lo is not None else None
+        hi = _parse_numeric_or_hex_input(raw_hi) if raw_hi is not None else None
         action = matched_rule.get("action", "clamp")
 
-        out_of_bounds = (lo is not None and fval < lo) or (hi is not None and fval > hi)
+        out_of_bounds = (lo is not None and num_val < lo) or (hi is not None and num_val > hi)
         if not out_of_bounds:
             return value, None, None
 
@@ -739,14 +804,17 @@ class WritePolicy:
             return (
                 value,
                 None,
-                f"Value {value} for '{clean_expr}' violates policy clamp [{lo}, {hi}] "
+                f"Value {value} for '{clean_expr}' violates policy clamp [{raw_lo}, {raw_hi}] "
                 f"(rule '{matched_pat}', action=reject).",
             )
 
-        clamped = fval
+        clamped = num_val
         if lo is not None and clamped < lo:
             clamped = lo
         if hi is not None and clamped > hi:
             clamped = hi
-        warn = f"Policy clamp '{matched_pat}' adjusted '{clean_expr}' value {value} -> {clamped} (bounds [{lo}, {hi}])."
+        warn = (
+            f"Policy clamp '{matched_pat}' adjusted '{clean_expr}' value {value} -> {clamped} "
+            f"(bounds [{raw_lo}, {raw_hi}])."
+        )
         return clamped, warn, None

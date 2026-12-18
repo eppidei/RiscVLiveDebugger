@@ -19,10 +19,12 @@ RiscVLiveDebugger/
 │   ├── dwarf_lines.py               # LEB128/string binary readers & DWARF (v2-v5) .debug_line state-machine parser
 │   ├── elf_expr_planner.py          # DWARF qualifier/type graph queries & C struct/array/pointer expression planner
 │   ├── symbol_safety.py             # Headless symbol validator, ISO-C volatile/const & ELF section cache advisor
+│   ├── softconsole_launch.py        # SoftConsole (.launch) XML parser & multi-hart Reset / Soft-Restart engine
 │   └── waveform_analysis.py         # Pure-Python stats, signal health, step-response solver, radix-2 FFT & grading
 ├── gui/                             # CustomTkinter dashboard shell, toolbar/session mixins & autocomplete
 │   ├── app.py                       # ModernOpenOCD_GUI, ToolTip, 3-bar capsule UI, session persistence & footer log
-│   ├── gui_session_hart.py          # SessionHartMixin: OpenOCD start/stop, OCD ARGS/clock, Hart probe & Detach/Resume
+│   ├── gui_session_hart.py          # SessionHartMixin: OpenOCD start/stop, .launch/reset actions & Detach/Resume
+│   ├── gui_launch_dialog.py         # SoftConsole (.launch) importer/editor dialog & GDB-vs-OpenOCD Reset Guide
 │   ├── gui_symbols_loader.py        # SymbolsLoaderMixin: .elf/.map/.lst merging, Target Mode gating & ELF64 loader UI
 │   ├── gui_polling_sync.py          # PollingSyncMixin: Read All / Auto micro-halt engine, Refresh Guard & Sync Target
 │   ├── gui_workspace.py             # WorkspaceMixin: 2D grid Arrange, Delete All (hw trigger cleanup), Save/Load JSON
@@ -82,6 +84,10 @@ RiscVLiveDebugger/
 7. **Non-SBA Download Speed & Pre-Initialized RAM:** Program Buffer downloads transfer at roughly `15–60 KB/s` depending on `adapter_khz` (`1–3 s` for `32–64 KB` LIM builds; socket timeouts scale automatically up to `180 s` for larger DDR builds). Target DDR must already be trained/clocked prior to `load_image`.
 8. **RISC-V Hardware Trigger Slot Limit:** `MIV_RV32` cores typically synthesize `2` to `4` hardware trigger registers (`tdata1`/`tdata2`). **`Step Over`** temporarily borrows `1` free hardware trigger slot when skipping a function call (`jal`/`jalr`)—if all slots are armed, disarm one trigger or use **`Step Into`**.
 9. **Zombie OpenOCD Processes:** Closing the GUI terminates OpenOCD and flushes any active diagnostic `.log`. If Python is force-killed externally, free `port 6666` via `taskkill /F /IM openocd.exe` (Windows) or `pkill openocd` (Linux).
+10. **64-Bit Scalar Accesses (`uint64`, `int64`, `double`) — RAM-Atomic vs. Live MMIO/DMA & Slider Bounds:**
+    - *Two-Beat Bus Access:* For compatibility with SoftConsole OpenOCD (`0.10.0+dev`) across both RV32 and RV64, 64-bit reads and writes execute paired 32-bit `mdw <addr> 2` and `mww <addr> <lo>; mww <addr+4> <hi>` while the CPU is halted. This is **100% atomic with respect to CPU firmware**, **not** single-beat atomic on AXI4/AHB for free-running 64-bit hardware timers (`mtime`), active DMA descriptors, or write-triggered 64-bit FPGA MMIO registers.
+    - *53-Bit Float Precision Guard:* `+ Slider` and `+ ROI` remain restricted to 8/16/32-bit integers so `float64` UI sliders never round off the lower 11 bits of 64-bit integers (`> 2^53`); use `+ Enum`, `+ Mem Loader`, or MCP `write_target_values` (passing `"0x..."` or decimal strings) for bit-exact 64-bit writes.
+    - *8-Byte Watchpoints (`+ Var`):* `wp <addr> 8 ...` requires RV64 NAPOT hardware trigger support and 8-byte alignment; RV32 (`MIV_RV32`) triggers default to 4-byte width.
 
 ---
 
@@ -102,6 +108,6 @@ Adding an optional **"Non-Halting (SBA) Mode"** toggle is planned for RISC-V cor
 ### 2. Per-Segment Pure-Python `ELF64` Slicing (Toolchain-Free Sparse Multi-Region Loading)
 Extracting each `ELF64` `PT_LOAD` segment directly in pure Python into per-segment temporary `.bin` slices (`load_image <seg_i.bin> <p_paddr_i> bin`)—plus optional `NOBITS` `.bss` zero-fill via `mww`—so sparse multi-region `RV64` images (e.g., simultaneous LIM + DDR loadable segments) load without external `objcopy`.
 
-### 3. Native 64-Bit Scalar Widget Types & Per-Widget Multi-Core Pinning
-- Adding `uint64`, `int64`, and `double` data types across scalar widgets and MCP codecs (`mdd` / `mwd`).
+### 3. Per-Widget Multi-Core Pinning & True 64-Bit `mdd`/`mwd` MMIO Mode
+- Optional single-beat `mdd` / `mwd` mode on OpenOCD 0.11+ RV64 targets for 64-bit AXI MMIO registers.
 - Optional per-widget hart pinning and multi-`.elf`/`.map` association for simultaneous mixed-core AMP monitoring across separate firmware binaries.

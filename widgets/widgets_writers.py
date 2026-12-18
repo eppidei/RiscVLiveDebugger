@@ -1,4 +1,5 @@
 # widgets_writers.py
+import math
 import os
 import re
 import struct
@@ -7,9 +8,9 @@ import customtkinter as ctk
 from tkinter import filedialog
 
 from gui.gui_autocomplete import SymbolAutocomplete
-from core.ocd_backend import OpenOCDSession
+from core.ocd_backend import OpenOCDSession, format_ocd_write_cmd
 from core.ocd_logger import debug_logger
-from widgets.widgets_base import BaseWidget, decode_ocd_word
+from widgets.widgets_base import BaseWidget, decode_ocd_word, type_bit_width
 
 debug_logger.register_module("widgets_writers", __file__)
 
@@ -109,9 +110,17 @@ class VarSlider(BaseWidget):
                 text=f"Target Value: {int(self.slider.get())}", text_color="#4CAF50"
             )
 
-    def _on_symbol_committed(self, _expr: str, plan, _trigger: str):
-        if plan and plan.get("suggested_monitor_type") in ("uint8", "uint16", "uint32", "int8", "int16", "int32"):
-            self.var_type.set(plan["suggested_monitor_type"])
+    def _on_symbol_committed(self, expr: str, plan, _trigger: str):
+        if not plan:
+            return
+        sug = plan.get("suggested_type") or plan.get("suggested_monitor_type")
+        if sug in ("uint8", "uint16", "uint32", "int8", "int16", "int32"):
+            self.var_type.set(sug)
+        elif sug in ("uint64", "int64", "double"):
+            self.app.log_msg(
+                f"[64-Bit Precision Guard] '{expr}' is 64-bit ({sug}). VarSlider is restricted to 8/16/32-bit "
+                "integers to avoid 53-bit float slider rounding — use '+ Enum' or '+ Mem Loader' for exact 64-bit writes."
+            )
 
     def update_config(self):
         try:
@@ -297,10 +306,15 @@ class EnumSelectorWidget(BaseWidget):
         self.name_entry.grid(row=0, column=1, padx=5)
 
         ctk.CTkLabel(config_frame, text="Type:").grid(row=0, column=2, padx=5)
+        self.ENUM_TYPES = [
+            "uint8", "uint16", "uint32", "uint64",
+            "int8", "int16", "int32", "int64",
+            "float", "double",
+        ]
         self.type_combo = ctk.CTkComboBox(
             config_frame,
             variable=self.var_type,
-            values=["uint8", "uint16", "uint32", "int8", "int16", "int32", "float"],
+            values=self.ENUM_TYPES,
             width=85,
             command=lambda _c: self.sym_ctrl.revalidate(),
         )
@@ -352,7 +366,7 @@ class EnumSelectorWidget(BaseWidget):
             self.segmented_btn.configure(state="normal" if is_valid else "disabled")
 
     def _on_symbol_committed(self, _expr: str, plan, _trigger: str):
-        if plan and plan.get("suggested_type") in ("uint8", "uint16", "uint32", "int8", "int16", "int32", "float"):
+        if plan and plan.get("suggested_type") in self.ENUM_TYPES:
             self.var_type.set(plan["suggested_type"])
 
     def rebuild_buttons(self):
@@ -365,12 +379,15 @@ class EnumSelectorWidget(BaseWidget):
                 label = label.strip()
                 val_str = val_str.strip()
                 try:
-                    if "." in val_str or (val_str.lower().endswith("f") and not val_str.lower().startswith("0x")):
-                        val = float(val_str.lower().rstrip("f"))
-                    elif val_str.lower().startswith("0x"):
+                    low_s = val_str.lower()
+                    if low_s.startswith(("0x", "-0x", "+0x")):
                         val = int(val_str, 16)
+                    elif low_s.startswith(("0b", "-0b", "+0b")):
+                        val = int(val_str, 2)
+                    elif "." in val_str or "e" in low_s or low_s.endswith("f"):
+                        val = float(low_s.rstrip("f"))
                     else:
-                        val = int(val_str)
+                        val = int(val_str, 10)
                     self.parsed_choices[label] = val
                 except ValueError:
                     pass
@@ -412,28 +429,33 @@ class EnumSelectorWidget(BaseWidget):
             return
 
         v_type = self.var_type.get()
+        bits = type_bit_width(v_type)
         if v_type == "float":
             try:
                 packed = struct.pack("<f", float(value))
                 int_val = struct.unpack("<I", packed)[0]
                 hex_val = f"0x{int_val:08X}"
-                mem_cmd = "mww"
             except Exception as e:
                 self.app.log_msg(f"Float Write ERROR: {e}")
                 return
+        elif v_type == "double":
+            try:
+                packed = struct.pack("<d", float(value))
+                int_val = struct.unpack("<Q", packed)[0]
+                hex_val = f"0x{int_val:016X}"
+            except Exception as e:
+                self.app.log_msg(f"Double Write ERROR: {e}")
+                return
         else:
-            bits = 8 if "8" in v_type else (16 if "16" in v_type else 32)
             if v_type.startswith("int"):
                 lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
             else:
                 lo, hi = 0, (1 << bits) - 1
             clamped_int = max(lo, min(hi, int(value)))
             int_val = clamped_int & ((1 << bits) - 1)
+            hex_val = f"0x{int_val:0{bits // 4}X}" if bits == 64 else hex(int_val)
 
-            cmd_map = {8: "mwb", 16: "mwh", 32: "mww"}
-            mem_cmd = cmd_map[bits]
-            hex_val = hex(int_val)
-
+        write_tcl = format_ocd_write_cmd(addr, int_val, bits=bits)
         choice_label = self.current_selection.get()
         self.app.abort_transfers = False
 
@@ -447,19 +469,24 @@ class EnumSelectorWidget(BaseWidget):
                         was_running = "running" in state
                         if was_running:
                             ocd.send("halt; wait_halt")
-                        ocd.send(f"{mem_cmd} {addr} {hex_val}")
+                        ocd.send(write_tcl)
                         if was_running and not self.app.target_halted_at_bp:
                             ocd.send("resume")
+                        note_64 = " [paired 32b mww in 1 halt]" if bits == 64 else ""
                         self.after(
                             0,
                             lambda: self.app.log_msg(
-                                f"Choice Write: set '{name}' to {choice_label} ({hex_val})"
+                                f"Choice Write: set '{name}' to {choice_label} ({hex_val}){note_64}"
                             ),
                         )
                 except Exception as e:
                     self.after(0, lambda: self.app.log_msg(f"Choice Write ERROR: {str(e)}"))
 
         threading.Thread(target=_write_task, daemon=True).start()
+
+    def _sync_mem_cmd(self) -> str:
+        bits = type_bit_width(self.var_type.get())
+        return "mdb" if bits == 8 else ("mdh" if bits == 16 else ("mdw2" if bits == 64 else "mdw"))
 
     def get_sync_requests(self):
         if not self.is_var_valid():
@@ -468,9 +495,7 @@ class EnumSelectorWidget(BaseWidget):
         addr = self.get_resolved_addr(name)
         if not addr:
             return []
-        v_type = self.var_type.get()
-        mem_cmd = "mdw" if v_type == "float" else ("mdb" if "8" in v_type else ("mdh" if "16" in v_type else "mdw"))
-        return [(addr, mem_cmd)]
+        return [(addr, self._sync_mem_cmd())]
 
     def apply_sync_results(self, raw_map: dict):
         if not self.is_var_valid():
@@ -478,16 +503,28 @@ class EnumSelectorWidget(BaseWidget):
         name = self.var_name.get().strip()
         addr = self.get_resolved_addr(name)
         v_type = self.var_type.get()
-        mem_cmd = "mdw" if v_type == "float" else ("mdb" if "8" in v_type else ("mdh" if "16" in v_type else "mdw"))
-        raw_u32 = raw_map.get((addr, mem_cmd))
-        if raw_u32 is None or not self.winfo_exists():
+        mem_cmd = self._sync_mem_cmd()
+        raw_uval = raw_map.get((addr, mem_cmd))
+        if raw_uval is None or not self.winfo_exists():
             return
 
-        val = decode_ocd_word(raw_u32, v_type)
+        val = decode_ocd_word(raw_uval, v_type)
         matched_label = None
         for lbl, c_val in self.parsed_choices.items():
-            if v_type == "float":
-                if abs(float(val) - float(c_val)) <= max(1e-6, 1e-5 * abs(float(c_val))):
+            if v_type in ("float", "double"):
+                fv = float(val)
+                fc = float(c_val)
+                if math.isnan(fv) and math.isnan(fc):
+                    matched_label = lbl
+                    break
+                if math.isinf(fv) or math.isinf(fc):
+                    if fv == fc:
+                        matched_label = lbl
+                        break
+                    continue
+                tol = 1e-11 if v_type == "double" else 1e-6
+                rtol = 1e-10 if v_type == "double" else 1e-5
+                if abs(fv - fc) <= max(tol, rtol * abs(fc)):
                     matched_label = lbl
                     break
             else:
@@ -501,7 +538,7 @@ class EnumSelectorWidget(BaseWidget):
                 self.current_selection.set(matched_label)
             else:
                 self.current_selection.set("")
-                disp = f"{val:.4g}" if v_type == "float" else str(val)
+                disp = f"{val:.8g}" if v_type == "double" else (f"{val:.4g}" if v_type == "float" else str(val))
                 self.app.log_msg(
                     f"Sync Warning: '{name}' = {disp} on target does not match any choice in [{self.choices_str.get()}]."
                 )
@@ -553,7 +590,7 @@ class MemFileLoader(BaseWidget):
         self.size_combo = ctk.CTkComboBox(
             config_frame,
             variable=self.word_size,
-            values=["8", "16", "32"],
+            values=["8", "16", "32", "64"],
             width=70,
             command=lambda _c: self.sym_ctrl.revalidate(),
         )
@@ -617,7 +654,7 @@ class MemFileLoader(BaseWidget):
             self.status_label.configure(text="No file selected.", text_color="gray")
 
     def _on_symbol_committed(self, _expr: str, plan, _trigger: str):
-        if plan and plan.get("suggested_elem_bits") in ("8", "16", "32"):
+        if plan and plan.get("suggested_elem_bits") in ("8", "16", "32", "64"):
             self.word_size.set(plan["suggested_elem_bits"])
 
     @staticmethod
@@ -643,10 +680,10 @@ class MemFileLoader(BaseWidget):
                     raw_bytes.extend(bytes.fromhex(data_hex))
                 elif rec_type == 0x01:  # EOF
                     break
-            step = 1 if word_bits == 8 else (2 if word_bits == 16 else 4)
+            step = 1 if word_bits == 8 else (2 if word_bits == 16 else (8 if word_bits == 64 else 4))
             if len(raw_bytes) % step != 0:
                 raw_bytes.extend(b"\x00" * (step - (len(raw_bytes) % step)))
-            fmt_ch = "B" if step == 1 else ("<H" if step == 2 else "<I")
+            fmt_ch = "B" if step == 1 else ("<H" if step == 2 else ("<Q" if step == 8 else "<I"))
             return [struct.unpack(fmt_ch, raw_bytes[i : i + step])[0] for i in range(0, len(raw_bytes), step)]
 
         words = []
@@ -703,10 +740,8 @@ class MemFileLoader(BaseWidget):
 
         base_addr_int = int(base_addr_hex, 16)
         ws = self.word_size.get()
-        cmd = "mwb" if ws == "8" else ("mwh" if ws == "16" else "mww")
-        byte_step = 1 if ws == "8" else (2 if ws == "16" else 4)
-
-        ws_bits = int(ws) if ws in ("8", "16", "32") else 32
+        ws_bits = int(ws) if ws in ("8", "16", "32", "64") else 32
+        byte_step = ws_bits // 8
         word_mask = (1 << ws_bits) - 1
         upload_words = tuple((int(v) & word_mask) for v in self.file_data)
         self.app.abort_transfers = False
@@ -733,16 +768,16 @@ class MemFileLoader(BaseWidget):
                         if was_running:
                             ocd.send("halt; wait_halt")
 
-                        batch_size = 30
+                        batch_size = 15 if ws_bits == 64 else 30
                         for i in range(0, len(upload_words), batch_size):
                             if getattr(self.app, "abort_transfers", False):
                                 aborted_midway = True
                                 break
                             batch = upload_words[i : i + batch_size]
-                            cmd_string = ""
-                            for j, val in enumerate(batch):
-                                addr = hex(base_addr_int + (i + j) * byte_step)
-                                cmd_string += f"{cmd} {addr} {hex(val)}; "
+                            cmd_string = "; ".join(
+                                format_ocd_write_cmd(base_addr_int + (i + j) * byte_step, val, bits=ws_bits)
+                                for j, val in enumerate(batch)
+                            )
                             ocd.send(cmd_string)
                             uploaded_cnt += len(batch)
 

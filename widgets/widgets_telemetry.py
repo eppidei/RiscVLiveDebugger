@@ -11,14 +11,16 @@ from matplotlib.figure import Figure
 from matplotlib.ticker import FuncFormatter
 
 from gui.gui_autocomplete import SymbolAutocomplete
-from core.ocd_backend import OpenOCDSession, parse_ocd_dump_words, parse_ocd_scalar_word
+from core.ocd_backend import OpenOCDSession, format_ocd_read_cmd, parse_ocd_dump_words, parse_ocd_scalar_word
 from core.ocd_logger import debug_logger
 from widgets.widgets_base import (
     BITFIELD_FORMATS,
     MONITOR_FORMATS,
+    MONITOR_TYPES,
     BaseWidget,
     decode_ocd_word,
     format_monitor_word,
+    type_bit_width,
 )
 
 debug_logger.register_module("widgets_telemetry", __file__)
@@ -55,7 +57,7 @@ class MemBlockPlotter(BaseWidget):
         self.type_combo = ctk.CTkComboBox(
             config_frame,
             variable=self.var_type,
-            values=["uint8", "uint16", "uint32", "int8", "int16", "int32"],
+            values=MONITOR_TYPES,
             width=82,
             command=self._on_type_changed,
         )
@@ -156,10 +158,10 @@ class MemBlockPlotter(BaseWidget):
     def _on_symbol_committed(self, _expr: str, plan, trigger: str):
         if plan:
             if plan.get("is_float"):
-                self.var_type.set("uint32")
+                self.var_type.set("uint64" if plan.get("suggested_monitor_type") == "uint64" else "uint32")
                 self.display_fmt.set("Float")
                 self._sync_word_size_from_type()
-            elif plan.get("suggested_monitor_type") in ("uint8", "uint16", "uint32", "int8", "int16", "int32"):
+            elif plan.get("suggested_monitor_type") in MONITOR_TYPES:
                 self.var_type.set(plan["suggested_monitor_type"])
                 self._sync_word_size_from_type()
 
@@ -171,8 +173,7 @@ class MemBlockPlotter(BaseWidget):
             self.execute_dump()
 
     def _get_bits(self) -> int:
-        vt = self.var_type.get()
-        return 8 if "8" in vt else (16 if "16" in vt else 32)
+        return type_bit_width(self.var_type.get())
 
     def _sync_word_size_from_type(self) -> str:
         ws = str(self._get_bits())
@@ -201,9 +202,11 @@ class MemBlockPlotter(BaseWidget):
         decoded = []
         for rw in raw_words:
             w = rw & mask
-            if fmt == "Float" and bits in (16, 32):
+            if fmt == "Float" and bits in (16, 32, 64):
                 try:
-                    if bits == 32:
+                    if bits == 64:
+                        fv = struct.unpack("<d", struct.pack("<Q", w))[0]
+                    elif bits == 32:
                         fv = struct.unpack("<f", struct.pack("<I", w))[0]
                     else:
                         fv = struct.unpack("<e", struct.pack("<H", w))[0]
@@ -299,8 +302,23 @@ class MemBlockPlotter(BaseWidget):
             self.poll_interval.set("1000")
 
         ws = self._sync_word_size_from_type()
-        cmd = "mdb" if ws == "8" else ("mdh" if ws == "16" else "mdw")
-        byte_step = 1 if ws == "8" else (2 if ws == "16" else 4)
+        bits = int(ws)
+        access_align = min(bits // 8, 4)
+        if access_align > 1 and (int(addr, 16) % access_align) != 0:
+            self.auto_poll.set(False)
+            self.cancel_poll_timer()
+            self.inspect_lbl.configure(
+                text=f"Alignment Guard: {addr} is not {access_align}B-aligned for {self.var_type.get()}",
+                text_color="#FFB74D",
+            )
+            self.app.log_msg(
+                f"Alignment Guard: Plotter '{name.strip()}' resolved to {addr}, "
+                f"which is not {access_align}-byte aligned for {self.var_type.get()}."
+            )
+            return
+        cmd = "mdb" if bits == 8 else ("mdh" if bits == 16 else "mdw")
+        ocd_count = count * 2 if bits == 64 else count
+        byte_step = 1 if bits == 8 else (2 if bits == 16 else 4)
         self._busy = True
 
         def _dump_task():
@@ -313,25 +331,25 @@ class MemBlockPlotter(BaseWidget):
                     if getattr(self.app, "abort_transfers", False):
                         return
                     t_lock = time.perf_counter()
-                    dyn_timeout = min(10.0, max(3.0, 1.5 + count * 0.015))
+                    dyn_timeout = min(10.0, max(3.0, 1.5 + ocd_count * 0.015))
                     try:
                         with OpenOCDSession(timeout=dyn_timeout) as ocd:
                             if halted_only or self.app.target_halted_at_bp:
-                                raw_data = ocd.send(f"{cmd} {addr} {count}")
+                                raw_data = ocd.send(f"{cmd} {addr} {ocd_count}")
                             else:
                                 state = ocd.send("[target current] curstate")
                                 if "halted" in state:
                                     self.after(0, self.app.disable_all_auto_poll)
-                                    raw_data = ocd.send(f"{cmd} {addr} {count}")
+                                    raw_data = ocd.send(f"{cmd} {addr} {ocd_count}")
                                 else:
                                     base_int = int(addr, 16)
                                     chunks = []
                                     offset = 0
-                                    slice_max = 128
-                                    while offset < count and not getattr(self.app, "abort_transfers", False):
+                                    slice_max = (128 & ~1) if bits == 64 else 128
+                                    while offset < ocd_count and not getattr(self.app, "abort_transfers", False):
                                         if offset > 0:
                                             time.sleep(0.003)
-                                        sub_cnt = min(slice_max, count - offset)
+                                        sub_cnt = min(slice_max, ocd_count - offset)
                                         sub_addr = f"0x{(base_int + offset * byte_step):08X}"
                                         ocd.send("halt; wait_halt")
                                         try:
@@ -340,7 +358,7 @@ class MemBlockPlotter(BaseWidget):
                                             ocd.send("resume")
                                         offset += sub_cnt
                                     raw_data = "\n".join(chunks)
-                            ok = bool(parse_ocd_dump_words(raw_data))
+                            ok = bool(parse_ocd_dump_words(raw_data, bits=bits))
                     except Exception:
                         ok = False
                     jtag_ms = (time.perf_counter() - t_lock) * 1000.0
@@ -376,7 +394,7 @@ class MemBlockPlotter(BaseWidget):
     def process_dump(self, raw_text):
         if not self.winfo_exists():
             return
-        raw_words = parse_ocd_dump_words(raw_text)
+        raw_words = parse_ocd_dump_words(raw_text, bits=self._get_bits())
 
         if not raw_words:
             if not self.auto_poll.get():
@@ -394,16 +412,19 @@ class MemBlockPlotter(BaseWidget):
         self.ax.clear()
         self.setup_axes()
 
+        # Convert to float64 for Matplotlib/NumPy so uint64 values >= 2^63 never raise OverflowError in C int64 arrays
+        plot_vals = [float(v) for v in values]
+
         if self.plot_type.get() == "Bar":
-            self.ax.bar(range(len(values)), values, color="#E040FB", width=0.8)
+            self.ax.bar(range(len(plot_vals)), plot_vals, color="#E040FB", width=0.8)
         else:
-            self.ax.plot(range(len(values)), values, color="#E040FB", linewidth=1.5, marker="o", markersize=3)
+            self.ax.plot(range(len(plot_vals)), plot_vals, color="#E040FB", linewidth=1.5, marker="o", markersize=3)
 
-        self.ax.set_xlim(-0.5, max(1, len(values) - 0.5))
+        self.ax.set_xlim(-0.5, max(1, len(plot_vals) - 0.5))
 
-        if values:
-            min_v, max_v = min(values), max(values)
-            margin = (max_v - min_v) * 0.1 if max_v != min_v else max(1, abs(max_v) * 0.1)
+        if plot_vals:
+            min_v, max_v = min(plot_vals), max(plot_vals)
+            margin = (max_v - min_v) * 0.1 if max_v != min_v else max(1.0, abs(max_v) * 0.1)
             self.ax.set_ylim(min_v - margin, max_v + margin)
 
         fmt = self.display_fmt.get()
@@ -411,17 +432,25 @@ class MemBlockPlotter(BaseWidget):
         is_signed = self.var_type.get().startswith("int")
 
         if fmt in ("Hex", "Bin", "Oct"):
-            self.ax.yaxis.set_major_formatter(
-                FuncFormatter(
-                    lambda v, _p: format_monitor_word(
-                        int(round(v)),
-                        bits=bits,
-                        is_signed=False,
-                        fmt=fmt,
-                        group_bin=(bits <= 16),
-                    )
+            tick_fmt = "Hex" if (fmt == "Bin" and bits >= 32) else fmt
+            lo_b = -(1 << (bits - 1)) if is_signed else 0
+            hi_b = (1 << (bits - 1)) - 1 if is_signed else (1 << bits) - 1
+
+            def _plotter_tick(v, _p):
+                if not math.isfinite(v):
+                    return ""
+                iv = int(round(v))
+                if iv < lo_b or iv > hi_b:
+                    return ""
+                return format_monitor_word(
+                    iv,
+                    bits=bits,
+                    is_signed=False,
+                    fmt=tick_fmt,
+                    group_bin=(bits <= 16),
                 )
-            )
+
+            self.ax.yaxis.set_major_formatter(FuncFormatter(_plotter_tick))
         else:
             self.ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v:g}"))
 
@@ -453,7 +482,7 @@ class MemBlockPlotter(BaseWidget):
         self.word_count.set(state.get("word_count", "64"))
 
         ws = str(state.get("word_size", "32"))
-        saved_type = state.get("var_type", f"uint{ws}" if ws in ("8", "16", "32") else "uint32")
+        saved_type = state.get("var_type", f"uint{ws}" if ws in ("8", "16", "32", "64") else "uint32")
         self.var_type.set(saved_type)
         self._sync_word_size_from_type()
 
@@ -507,7 +536,7 @@ class AliveLightWidget(BaseWidget):
         self.type_combo = ctk.CTkComboBox(
             config_frame,
             variable=self.var_type,
-            values=["uint8", "uint16", "uint32", "int8", "int16", "int32"],
+            values=MONITOR_TYPES,
             width=82,
             command=self._on_type_changed,
         )
@@ -583,14 +612,13 @@ class AliveLightWidget(BaseWidget):
                 self.status_lbl.configure(text="Stopped", text_color="gray", font=("Consolas", 14, "bold"))
 
     def _on_symbol_committed(self, _expr: str, plan, trigger: str):
-        if plan and plan.get("suggested_monitor_type") in ("uint8", "uint16", "uint32", "int8", "int16", "int32"):
+        if plan and plan.get("suggested_monitor_type") in MONITOR_TYPES:
             self.var_type.set(plan["suggested_monitor_type"])
         if trigger == "return" and self.is_var_valid():
             self.execute_read()
 
     def _get_bits(self) -> int:
-        vt = self.var_type.get()
-        return 8 if "8" in vt else (16 if "16" in vt else 32)
+        return type_bit_width(self.var_type.get())
 
     def _render_alive_value(self, raw_val: int):
         bits = self._get_bits()
@@ -598,7 +626,7 @@ class AliveLightWidget(BaseWidget):
         is_signed = self.var_type.get().startswith("int")
         fmt = self.display_fmt.get()
         formatted = format_monitor_word(word, bits=bits, is_signed=is_signed, fmt=fmt, group_bin=True)
-        font_sz = 11 if (fmt == "Bin" and bits == 32) else 14
+        font_sz = 9 if (fmt == "Bin" and bits == 64) else (11 if (fmt == "Bin" and bits == 32) or bits == 64 else 14)
 
         if word != 0:
             self.light.configure(fg_color="#00E676")
@@ -663,8 +691,18 @@ class AliveLightWidget(BaseWidget):
             req_interval = 500
             self.poll_interval.set("500")
 
-        v_type = self.var_type.get()
-        cmd = "mdb" if "8" in v_type else ("mdh" if "16" in v_type else "mdw")
+        bits = self._get_bits()
+        access_align = min(bits // 8, 4)
+        if access_align > 1 and (int(addr, 16) % access_align) != 0:
+            self.auto_poll.set(False)
+            self.cancel_poll_timer()
+            self.set_error("Unaligned Addr")
+            self.app.log_msg(
+                f"Alignment Guard: Alive Light '{name.strip()}' resolved to {addr}, "
+                f"which is not {access_align}-byte aligned for {self.var_type.get()}."
+            )
+            return
+        read_cmd = format_ocd_read_cmd(addr, bits=bits)
         self._busy = True
 
         def _read_task():
@@ -680,19 +718,19 @@ class AliveLightWidget(BaseWidget):
                     try:
                         with OpenOCDSession(timeout=2.0) as ocd:
                             if halted_only or self.app.target_halted_at_bp:
-                                output = ocd.send(f"{cmd} {addr}")
+                                output = ocd.send(read_cmd)
                             else:
                                 state = ocd.send("[target current] curstate")
                                 if "halted" in state:
                                     self.after(0, self.app.disable_all_auto_poll)
-                                    output = ocd.send(f"{cmd} {addr}")
+                                    output = ocd.send(read_cmd)
                                 else:
                                     ocd.send("halt; wait_halt")
                                     try:
-                                        output = ocd.send(f"{cmd} {addr}")
+                                        output = ocd.send(read_cmd)
                                     finally:
                                         ocd.send("resume")
-                            ok = parse_ocd_scalar_word(output) is not None
+                            ok = parse_ocd_scalar_word(output, bits=bits) is not None
                     except Exception:
                         ok = False
                     jtag_ms = (time.perf_counter() - t_lock) * 1000.0
@@ -730,7 +768,7 @@ class AliveLightWidget(BaseWidget):
     def process_read(self, output):
         if not self.winfo_exists():
             return
-        raw_val = parse_ocd_scalar_word(output)
+        raw_val = parse_ocd_scalar_word(output, bits=self._get_bits())
         if raw_val is not None:
             self._last_raw_val = raw_val
             self._render_alive_value(raw_val)

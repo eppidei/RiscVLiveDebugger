@@ -16,11 +16,42 @@ This guide covers passive attachment vs. GDB-free RAM `.elf` loading (`ELF32` an
 | **`Attach (Running)`** *(Default)* | Passive `curstate` check only (no `halt`, no `reset`, no `load_image`). | Attaching to an already-running board (booted from eNVM/flash/HSS or previously loaded) with zero disruption. |
 | **`Load .elf & Run (Soft)`** | `halt; wait_halt` ➔ clear `bp`/`wp` triggers ➔ checked `load_image` (`.elf` or flat `.bin @ Base LMA`) ➔ verify entry halfword (`mdh`) ➔ `reg pc <e_entry>` ➔ `resume`. | Reloading LIM, LSRAM, or pre-initialized DDR firmware **without** pulsing hardware reset (`ndmreset`/`SRST`) on PolarFire FPGA fabric peripherals. |
 | **`Load .elf & Run (Reset)`** | `reset init` (fallback `reset halt` / `halt`) ➔ clear triggers ➔ checked `load_image` ➔ verify entry ➔ `reg pc <e_entry>` ➔ `resume`. | Cold-starting targets whose `.cfg` uses `reset-init` hooks to initialize clocks/controllers, or forcing a clean CPU/peripheral reset before loading. |
-| **`Load .elf & Break @ main`** | `halt` ➔ clear triggers ➔ checked `load_image` ➔ `reg pc <e_entry>` ➔ hw `bp` at `main()` ➔ `resume` through `_start` (`crt0`). | Catching execution right at the start of `main()` after C startup code finishes initializing `sp`, `gp`, `.data`, and `.bss`, ready to **Step Over / Step Into**. |
+| **`Load .elf & Break @ main`** | `halt` ➔ clear triggers ➔ checked `load_image` ➔ `reg pc <e_entry>` ➔ hw `bp` at `main()` (or `e51()`) ➔ `resume` through `_start` (`crt0`). | Catching execution right at the start of `main()` / `e51()` after C startup code finishes initializing `sp`, `gp`, `.data`, and `.bss`, ready to **Step Over / Step Into**. |
+| **`Load .elf (Launch Config)`** | Executes your SoftConsole Startup profile (`⚙ .launch`): optional `reset <init\|halt\|run>` ➔ extra init Tcl ➔ checked `load_image` ➔ set `PC` on **all harts** (`thread apply all set $pc=_start`) or active hart ➔ optional hw `bp` (`e51` / `main`) ➔ `Continue` (`ON` / `OFF`). | Matching an existing Microchip SoftConsole / Eclipse `.launch` configuration 1:1 without launching Eclipse or GDB. |
 
 ---
 
-## 2. Optional 64-Bit ELF (`ELF64` / `RV64`) Target Loading & Limitations
+## 2. SoftConsole `.launch` Importer & Reset / Soft-Restart Modes (`GDB` vs. Direct `OpenOCD`)
+
+### Direct SoftConsole `.launch` Configuration Import (`⚙ .launch`)
+Click **`⚙ .launch`** in the **`OPENOCD`** toolbar to open the **SoftConsole Launch Configuration & Reset Options** dialog (modeled directly on SoftConsole's *Startup* tab, with a live OpenOCD sequence preview):
+- **1-Click `.launch` XML Import (PolarFire SoC `RV64` & Mi-V `RV32`):** Parses Microchip SoftConsole / Eclipse Embedded CDT `.launch` files (`ilg.gnumcueclipse.*` and `org.eclipse.embedcdt.*`), automatically populating:
+  - `openocd.exe`, relative `--file board/microsemi-riscv.cfg` paths, `--command "set DEVICE MPFS"` (`Extra Cmds` — automatically cleared when switching to a Mi-V `RV32` `fpga.miv` `.launch`), and `adapter_khz` (`JTAG Clock`).
+  - Project `.elf` paths—expanding `${config_name:...}` across build folders (`Debug`, `LIM-Debug`, `miv32i-Debug`, `miv32ima-debug`, `TCM-Debug`, sibling `.cproject` configurations, etc.) and auto-matching renamed/cloned Eclipse project binaries—while **auto-enabling `ELF64 (.bin)`** for `RV64` builds and **auto-selecting native `ELF32` `load_image`** for `RV32` Mi-V builds.
+  - **Initialization & Run/Restart Commands** (`Initial Reset`, `thread apply all set $pc=_start` or single-hart `_start`, `Set breakpoint at: main` / `e51`, and `Continue`), plus **automatic Renode simulator `.launch` detection** (quarantining Renode-only `monitor sysbus.*` / `logLevel` commands and reminding you to pick `... hw debug.launch` for FPGA JTAG hardware).
+
+### Six Explicit Reset & Soft-Restart Modes (`RESET` Selector)
+The **`RESET`** selector on the right side of the **`TARGET HART`** sub-row separates non-destructive **RAM Soft-Restarts** (warm orange **`Execute`**) from **Silicon Hardware Resets** (deep red **`Execute`** + interactive safety guide):
+
+| Reset / Restart Mode | Exact OpenOCD Action | Entry `_start` vs. Reset Vector |
+| :--- | :--- | :--- |
+| **`↻ Restart @ _start (All Harts)`** *(Default)* | `halt` ➔ clear triggers ➔ set `reg pc <_start>` across **all discovered harts** (`hart0_e51`..`hart4_u54_4`) ➔ select `hart0_e51` (if `Auto`) ➔ `resume`. | **Jumps to `.elf` `_start` in RAM** (matches SoftConsole's `thread apply all set $pc=_start` without wiping RAM or resetting FPGA fabric). |
+| **`↻ Restart @ _start (Active Hart)`** | `halt` ➔ clear triggers ➔ set `reg pc <_start>` on the selected target hart only ➔ `resume`. | **Jumps to `.elf` `_start` in RAM** on a single AMP core while leaving other harts untouched. |
+| **`⚙ Restart (Launch Config)`** | Runs Phase 2 (*Run/Restart*) from **`⚙ .launch`**: optional pre-restart reset, all-harts or single-hart `PC`, optional hw `bp` (`e51` / `main`), and `Continue` (`ON` = run; `OFF` = stay halted at `_start`). | Follows your imported `.launch` Startup tab (defaults to **`_start` across all harts**). |
+| **`⚡ HW Reset: init (Halted)`** | Clear triggers ➔ `reset init` (runs `.cfg` `reset-init` hooks and halts). | **Hardware Reset Hook:** On Microchip's `microsemi-riscv.cfg`, `init_regs` sets **`PC = 0x00000000`**! Do **not** resume directly without setting `PC` or loading `.elf`. |
+| **`⚡ HW Reset: halt (Halted)`** | Clear triggers ➔ `reset halt` (halts immediately after reset without `reset-init` hooks). | **Silicon Reset Vector / Current PC** (depends on `.cfg` `reset_config`; see below). |
+| **`⚡ HW Reset: run (Boot Vector)`** | Clear triggers ➔ `reset run`. | **Silicon Boot Vector (`eNVM` / Boot ROM `0x20220000`)**—abandons volatile RAM builds! |
+
+### Why Reset Behaves Differently in SoftConsole (`GDB`) vs. Direct `OpenOCD` (Click `?` in GUI)
+1. **`_start` Entry PC vs. Silicon Reset Vector:** In SoftConsole RAM debug configurations, *"Pre-run/Restart reset"* is **unchecked** (`doSecondReset=false`). Clicking *Restart* in SoftConsole never pulses hardware reset—it executes `thread apply all set $pc=_start` to jump back to your `.elf` entry in LIM/DDR (`0x08000000`). By contrast, OpenOCD `reset run` targets the hardware boot vector (eNVM/Boot ROM), abandoning code loaded into volatile RAM.
+2. **Microchip `target/microsemi-riscv.cfg` Quirk (`PC = 0x00000000` & Empty `init_reset` on BOTH Mi-V `fpga.miv` and PolarFire SoC):** SoftConsole's bundled `target/microsemi-riscv.cfg` defines `reset_config trst_only`, overrides `proc init_reset {mode} {}` as an **empty no-op**, and binds `-event reset-init` to `proc init_regs {} { reg pc 0 }` on **both** single-hart Mi-V soft-cores (`fpga.miv` via `UJTAG`) and 5-hart PolarFire SoC (`mpfs.hart*`). Consequently:
+   - `reset init` halts the core and forces **`PC = 0x00000000`**—which is **not** your Mi-V Reset Vector (`0x80000000` SRAM / `0x40000000` TCM) nor MPFS LIM (`0x08000000`), trapping immediately if resumed without setting `PC`!
+   - `reset run` skips `init_regs` and—because `init_reset` is empty under `trst_only` / `UJTAG`—often simply resumes from the current `PC` without restarting `_start` or reloading TCM/LSRAM.
+3. **All-Harts `PC` Sync vs. Single-Hart `reg pc`:** Even when `target smp` halts and resumes all 5 PolarFire SoC harts together, OpenOCD's `reg pc` command only modifies **one** active target. **`↻ Restart @ _start (All Harts)`** iterates through every OpenOCD target (`mpfs.hart0_e51`..`mpfs.hart4_u54_4`) to mirror GDB's `thread apply all set $pc=_start`.
+
+---
+
+## 3. Optional 64-Bit ELF (`ELF64` / `RV64`) Target Loading & Limitations
 
 ### Why SoftConsole Can Load `ELF64` While OpenOCD `load_image` Rejects Them
 On 64-bit RISC-V targets such as **Microchip PolarFire SoC (`RV64GC` / `LP64`)**, SoftConsole launches `riscv64-unknown-elf-gdb` over TCP `port 3333`, where GDB parses `ELF64` headers on the host PC and pushes raw segments over RSP. By contrast, the OpenOCD build bundled with SoftConsole (`0.10.0+dev`) contains a 32-bit-only ELF header check inside `load_image`, rejecting 64-bit `.elf` containers with:
@@ -52,7 +83,7 @@ To load `RV64` (`ELF64`) RAM builds (such as PolarFire SoC LIM builds at `0x0800
 
 ---
 
-## 3. OpenOCD CLI Overrides, Diagnostic Logger, Multi-Hart & External JTAG Handoff
+## 4. OpenOCD CLI Overrides, Diagnostic Logger, Multi-Hart & External JTAG Handoff
 
 ### Colorized Live Console, Pre-Start CLI Overrides & JTAG Clock Control
 - **Start OpenOCD:** Spawns OpenOCD directly and streams output to a pure-Python ANSI console viewer (`[Launch]` in DarkGray, `Error` in Red, `Warn` in Yellow, `Info` in Cyan):
@@ -81,7 +112,7 @@ To share a single USB JTAG cable (e.g., FlashPro6) with FPGA logic analyzers (**
 
 ---
 
-## 4. Typical Step-by-Step Workflows
+## 5. Typical Step-by-Step Workflows
 
 ### Workflow A: Passive Live Attach to an Already-Running Board (Default)
 1. Leave Target Mode in **`Attach (Running)`** and select `openocd.exe` and `.cfg` (saved automatically for future sessions).
@@ -90,15 +121,15 @@ To share a single USB JTAG cable (e.g., FlashPro6) with FPGA logic analyzers (**
 4. Click **Load .elf** (recommended; supports `ELF32` and `ELF64`) *or* **Load .map** (+ optional **Load .lst**).
 5. Spawn monitors, writers, or breakpoints; click **`Sync Target`** when restoring a saved `layout.json`; use **`Read All`** (or **`Read All + Auto`** at `1000 ms`) for coordinated telemetry.
 
-### Workflow B: GDB-Free `.elf` (`ELF32` or `ELF64`) Target RAM Download
-1. Click **Load .elf** in **`SYMBOLS`** and select your compiled `.elf`.
-2. **For 64-Bit `ELF64` Builds Only:** Toggle **`ELF64 (.bin)`** `ON`, verify the green **`✔ *objcopy.exe`** badge in **`ELF64 BIN`**, and select your boot hart (e.g., **`mpfs.hart0_e51`**) in **`TARGET HART`**.
-3. Choose **`Load .elf & Run (Soft)`**, **`Load .elf & Run (Reset)`**, or **`Load .elf & Break @ main`**, then click **Start OpenOCD** or **Load**.
-4. After recompiling C code, simply click **Load** again—symbols, DWARF lines, and target RAM refresh automatically.
+### Workflow B: 1-Click SoftConsole `.launch` Import or Manual `.elf` (`ELF32` / `ELF64`) RAM Download
+1. **Fastest (SoftConsole Projects):** Click **`⚙ .launch`** in **`OPENOCD`**, click **Import SoftConsole `.launch` File...**, select your project's `*.launch` file, and click **Apply & Run on Target** (or **Apply to Dashboard**). OpenOCD `.cfg`, `set DEVICE MPFS`, `.elf` symbols, `ELF64 (.bin)`, all-harts `PC = _start`, and entry breakpoint (`e51` / `main`) configure automatically.
+2. **Manual Setup:** Click **Load .elf** in **`SYMBOLS`**. For 64-bit `ELF64` builds, toggle **`ELF64 (.bin)`** `ON`, verify **`✔ *objcopy.exe`**, and select your boot hart (e.g., **`mpfs.hart0_e51`**) in **`TARGET HART`**.
+3. Choose **`Load .elf & Run (Soft)`**, **`Load .elf & Run (Reset)`**, **`Load .elf & Break @ main`**, or **`Load .elf (Launch Config)`**, then click **Start OpenOCD** or **Load**.
+4. To restart firmware in RAM anytime without re-downloading, select **`↻ Restart @ _start (All Harts)`** (or **`⚙ Restart (Launch Config)`**) in **`RESET`** and click **`Execute`**.
 
 ---
 
-## 5. When Classical GDB or Vendor Tools Are Still Required
+## 6. When Classical GDB or Vendor Tools Are Still Required
 
 This tool does **not** replace `riscv64-unknown-elf-gdb` / SoftConsole or **Libero / FlashPro** for:
 1. **Non-Volatile Flash, eNVM, QSPI & FPGA Bitstream Programming** (`.stp` / `.job` / persistent boot flash).

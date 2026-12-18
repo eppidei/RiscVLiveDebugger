@@ -20,7 +20,7 @@ class PollingSyncMixin:
 
     MAX_READS_PER_HALT = 16          # Max scalar commands before brief firmware resume breather
     MAX_WORDS_PER_SLICE = 128        # Max 8/16/32-bit words read in a single halt window
-    MAX_HALT_SLICE_MS = 45.0         # Max wall-clock ms to hold a running CPU halted per slice
+    MAX_HALT_SLICE_MS = 450.0        # Max wall-clock ms to hold a running CPU halted per slice (sized for USB HID JTAG)
     HALT_BREATHER_S = 0.003          # 3 ms CPU execution window between micro-halt slices
     MAX_SAFE_BATCH_WORDS = 1024      # Confirmation threshold for huge manual 'Read All' dumps
     MAX_AUTO_PLOTTER_WORDS = 256     # Safe per-plotter word cap during continuous 'Read All Auto'
@@ -464,6 +464,7 @@ class PollingSyncMixin:
 
         unique_keys = []
         seen = set()
+        dyn_plans = {}
         widget_jobs = []
         total_words = 0
 
@@ -481,21 +482,24 @@ class PollingSyncMixin:
                         self.log_msg(err_msg or f"Read All Skip: '{raw_name}' is invalid.")
                     continue
                 cmd = "mdb" if eb == 1 else ("mdh" if eb == 2 else "mdw")
+                sc_cnt = 2 if eb == 8 else 1
+                access_align = min(eb, 4)
                 if plan["is_static"]:
-                    if eb > 1 and (int(plan["static_addr"], 16) % eb) != 0:
+                    if access_align > 1 and (int(plan["static_addr"], 16) % access_align) != 0:
                         w.show_special_status("ALIGN", "#FFB74D")
                         continue
-                    key = ("scalar", plan["static_addr"], cmd, 1)
+                    key = ("scalar", plan["static_addr"], cmd, sc_cnt)
                     widget_jobs.append((w, "read", key, w._sync_gen))
                     if key not in seen:
                         seen.add(key)
                         unique_keys.append(key)
-                        total_words += 1
+                        total_words += sc_cnt
                 else:
-                    key = ("dyn_ptr", id(w), cmd, eb, plan)
+                    key = ("dyn_ptr", id(w), cmd, eb)
+                    dyn_plans[key] = plan
                     widget_jobs.append((w, "read_ptr", key, w._sync_gen))
                     unique_keys.append(key)
-                    total_words += 2
+                    total_words += 1 + sc_cnt
 
             elif isinstance(w, AliveLightWidget):
                 raw_name = w.var_name.get()
@@ -513,13 +517,22 @@ class PollingSyncMixin:
                         self.log_msg(err_msg or f"Read All Skip: '{raw_name}' is invalid.")
                     continue
                 vt = w.var_type.get()
+                eb_al = 1 if "8" in vt else (2 if "16" in vt else (8 if "64" in vt else 4))
+                align_al = min(eb_al, 4)
+                if align_al > 1 and (int(addr, 16) % align_al) != 0:
+                    w.set_error("Unaligned Addr")
+                    w.auto_poll.set(False)
+                    if hasattr(w, "cancel_poll_timer"):
+                        w.cancel_poll_timer()
+                    continue
                 cmd = "mdb" if "8" in vt else ("mdh" if "16" in vt else "mdw")
-                key = ("scalar", addr, cmd, 1)
+                sc_cnt = 2 if "64" in vt else 1
+                key = ("scalar", addr, cmd, sc_cnt)
                 widget_jobs.append((w, "alive", key, 0))
                 if key not in seen:
                     seen.add(key)
                     unique_keys.append(key)
-                    total_words += 1
+                    total_words += sc_cnt
 
             elif isinstance(w, MemBlockPlotter):
                 raw_name = w.base_addr.get()
@@ -551,14 +564,26 @@ class PollingSyncMixin:
                         )
                     continue
 
-                ws = w.word_size.get()
+                ws = w._sync_word_size_from_type() if hasattr(w, "_sync_word_size_from_type") else w.word_size.get()
+                eb_pl = 1 if ws == "8" else (2 if ws == "16" else (8 if ws == "64" else 4))
+                align_pl = min(eb_pl, 4)
+                if align_pl > 1 and (int(addr, 16) % align_pl) != 0:
+                    w.auto_poll.set(False)
+                    if hasattr(w, "cancel_poll_timer"):
+                        w.cancel_poll_timer()
+                    w.inspect_lbl.configure(
+                        text=f"Alignment Guard: {addr} is not {align_pl}B-aligned for {w.var_type.get()}",
+                        text_color="#FFB74D",
+                    )
+                    continue
                 cmd = "mdb" if ws == "8" else ("mdh" if ws == "16" else "mdw")
-                key = ("block", addr, cmd, cnt)
+                ocd_cnt = cnt * 2 if ws == "64" else cnt
+                key = ("block", addr, cmd, ocd_cnt, ws == "64")
                 widget_jobs.append((w, "plotter", key, 0))
                 if key not in seen:
                     seen.add(key)
                     unique_keys.append(key)
-                    total_words += cnt
+                    total_words += ocd_cnt
 
         if not widget_jobs:
             if from_auto_tick:
@@ -621,14 +646,16 @@ class PollingSyncMixin:
                                     if self.abort_transfers:
                                         break
                                     if item[0] == "dyn_ptr":
-                                        _, _, cmd_p, eb_p, plan_p = item
-                                        a_hex, p_err = execute_address_plan(plan_p, ocd, final_align=eb_p)
-                                        outputs[item] = (p_err, ocd.send(f"{cmd_p} {a_hex}") if a_hex else "")
+                                        _, _, cmd_p, eb_p = item
+                                        plan_p = dyn_plans[item]
+                                        a_hex, p_err = execute_address_plan(plan_p, ocd, final_align=min(eb_p, 4))
+                                        rd_s = f"{cmd_p} {a_hex} 2" if (a_hex and eb_p == 8) else f"{cmd_p} {a_hex}"
+                                        outputs[item] = (p_err, ocd.send(rd_s) if a_hex else "")
                                     elif item[0] == "scalar":
-                                        _, addr, cmd, _ = item
-                                        outputs[item] = ocd.send(f"{cmd} {addr}")
+                                        _, addr, cmd, sc_cnt = item
+                                        outputs[item] = ocd.send(f"{cmd} {addr} {sc_cnt}" if sc_cnt > 1 else f"{cmd} {addr}")
                                     else:
-                                        _, addr, cmd, cnt = item
+                                        _, addr, cmd, cnt, _is64 = item
                                         outputs[item] = ocd.send(f"{cmd} {addr} {cnt}")
                             else:
                                 currently_halted = False
@@ -670,26 +697,30 @@ class PollingSyncMixin:
                                         if self.abort_transfers:
                                             break
                                         if item[0] == "dyn_ptr":
-                                            _, _, cmd_p, eb_p, plan_p = item
-                                            _open_slice_for(2)
-                                            a_hex, p_err = execute_address_plan(plan_p, ocd, final_align=eb_p)
-                                            outputs[item] = (p_err, ocd.send(f"{cmd_p} {a_hex}") if a_hex else "")
+                                            _, _, cmd_p, eb_p = item
+                                            plan_p = dyn_plans[item]
+                                            w_need = 3 if eb_p == 8 else 2
+                                            _open_slice_for(w_need)
+                                            a_hex, p_err = execute_address_plan(plan_p, ocd, final_align=min(eb_p, 4))
+                                            rd_s = f"{cmd_p} {a_hex} 2" if (a_hex and eb_p == 8) else f"{cmd_p} {a_hex}"
+                                            outputs[item] = (p_err, ocd.send(rd_s) if a_hex else "")
                                             slice_reads += 2
-                                            slice_words += 2
+                                            slice_words += w_need
                                         elif item[0] == "scalar":
-                                            _, addr, cmd, _ = item
-                                            _open_slice_for(1)
-                                            outputs[item] = ocd.send(f"{cmd} {addr}")
+                                            _, addr, cmd, sc_cnt = item
+                                            _open_slice_for(sc_cnt)
+                                            outputs[item] = ocd.send(f"{cmd} {addr} {sc_cnt}" if sc_cnt > 1 else f"{cmd} {addr}")
                                             slice_reads += 1
-                                            slice_words += 1
+                                            slice_words += sc_cnt
                                         else:
-                                            _, addr, cmd, cnt = item
+                                            _, addr, cmd, cnt, is64_blk = item
                                             byte_step = 1 if cmd == "mdb" else (2 if cmd == "mdh" else 4)
                                             base_int = int(addr, 16)
                                             chunks = []
                                             offset = 0
+                                            slice_cap = (self.MAX_WORDS_PER_SLICE & ~1) if is64_blk else self.MAX_WORDS_PER_SLICE
                                             while offset < cnt and not self.abort_transfers:
-                                                sub_cnt = min(self.MAX_WORDS_PER_SLICE, cnt - offset)
+                                                sub_cnt = min(slice_cap, cnt - offset)
                                                 _open_slice_for(sub_cnt)
                                                 sub_addr = f"0x{(base_int + offset * byte_step):08X}"
                                                 chunks.append(ocd.send(f"{cmd} {sub_addr} {sub_cnt}"))
@@ -803,7 +834,7 @@ class PollingSyncMixin:
                                     f"Read All: Updated {updated} widget(s) ({len(unique_keys)} unique read(s), "
                                     f"{total_words} words) in {total_ms:.0f} ms."
                                 )
-                            if max_slice_ms > 80.0:
+                            if max_slice_ms > 600.0:
                                 self.log_msg(
                                     f"[Refresh Guard] Notice: Single JTAG halt lasted {max_slice_ms:.0f} ms "
                                     "(check JTAG TCK speed or reduce block dump sizes if watchdogs trip)."
@@ -854,7 +885,7 @@ class PollingSyncMixin:
         dynamic_jobs = []
         unique_reads = []
         seen = set()
-        cmd_map = {1: "mdb", 2: "mdh", 4: "mdw"}
+        cmd_map = {1: ("mdb", 1), 2: ("mdh", 1), 4: ("mdw", 1), 8: ("mdw", 2)}
 
         for w in synced_widgets:
             eb = w._get_elem_bytes()
@@ -864,9 +895,15 @@ class PollingSyncMixin:
                 w.auto_poll.set(False)
                 w._plot_synced = False
                 continue
-            mem_cmd = cmd_map.get(eb, "mdw")
+            mem_cmd, sc_cnt = cmd_map.get(eb, ("mdw", 1))
             if plan["is_static"]:
-                key = (plan["static_addr"], mem_cmd)
+                access_align = min(eb, 4)
+                if access_align > 1 and (int(plan["static_addr"], 16) % access_align) != 0:
+                    w.show_special_status("ALIGN", "#FFB74D")
+                    w.auto_poll.set(False)
+                    w._plot_synced = False
+                    continue
+                key = (plan["static_addr"], mem_cmd, sc_cnt)
                 if key not in seen:
                     seen.add(key)
                     unique_reads.append(key)
@@ -894,20 +931,25 @@ class PollingSyncMixin:
                         with OpenOCDSession(timeout=max(2.5, 1.5 + total_ops * 0.04)) as ocd:
                             def _eval_dyn_halted():
                                 for idx_d, (_, plan_d, cmd_d, eb_d, _) in enumerate(dynamic_jobs):
-                                    a_hex, p_err = execute_address_plan(plan_d, ocd, final_align=eb_d)
-                                    outputs[("dyn", idx_d)] = (p_err, ocd.send(f"{cmd_d} {a_hex}") if a_hex else "")
+                                    a_hex, p_err = execute_address_plan(plan_d, ocd, final_align=min(eb_d, 4))
+                                    rd_s = f"{cmd_d} {a_hex} 2" if (a_hex and eb_d == 8) else f"{cmd_d} {a_hex}"
+                                    outputs[("dyn", idx_d)] = (p_err, ocd.send(rd_s) if a_hex else "")
 
                             saw_unexpected_sync_halt = False
                             if self.target_halted_at_bp:
-                                for addr, mem_cmd in unique_reads:
-                                    outputs[(addr, mem_cmd)] = ocd.send(f"{mem_cmd} {addr}")
+                                for addr, mem_cmd, sc_cnt in unique_reads:
+                                    outputs[(addr, mem_cmd, sc_cnt)] = ocd.send(
+                                        f"{mem_cmd} {addr} {sc_cnt}" if sc_cnt > 1 else f"{mem_cmd} {addr}"
+                                    )
                                 _eval_dyn_halted()
                             else:
                                 state = (ocd.send("[target current] curstate") or "").strip().lower()
                                 if "halted" in state:
                                     saw_unexpected_sync_halt = True
-                                    for addr, mem_cmd in unique_reads:
-                                        outputs[(addr, mem_cmd)] = ocd.send(f"{mem_cmd} {addr}")
+                                    for addr, mem_cmd, sc_cnt in unique_reads:
+                                        outputs[(addr, mem_cmd, sc_cnt)] = ocd.send(
+                                            f"{mem_cmd} {addr} {sc_cnt}" if sc_cnt > 1 else f"{mem_cmd} {addr}"
+                                        )
                                     _eval_dyn_halted()
                                 else:
                                     currently_halted = False
@@ -933,20 +975,23 @@ class PollingSyncMixin:
                                             slice_t0 = time.perf_counter()
 
                                     try:
-                                        for addr, mem_cmd in unique_reads:
+                                        for addr, mem_cmd, sc_cnt in unique_reads:
                                             if self.abort_transfers:
                                                 break
                                             _ensure_halt()
-                                            outputs[(addr, mem_cmd)] = ocd.send(f"{mem_cmd} {addr}")
+                                            outputs[(addr, mem_cmd, sc_cnt)] = ocd.send(
+                                                f"{mem_cmd} {addr} {sc_cnt}" if sc_cnt > 1 else f"{mem_cmd} {addr}"
+                                            )
                                             slice_reads += 1
                                         for idx_d, (_, plan_d, cmd_d, eb_d, _) in enumerate(dynamic_jobs):
                                             if self.abort_transfers:
                                                 break
                                             _ensure_halt()
-                                            a_hex, p_err = execute_address_plan(plan_d, ocd, final_align=eb_d)
+                                            a_hex, p_err = execute_address_plan(plan_d, ocd, final_align=min(eb_d, 4))
+                                            rd_s = f"{cmd_d} {a_hex} 2" if (a_hex and eb_d == 8) else f"{cmd_d} {a_hex}"
                                             outputs[("dyn", idx_d)] = (
                                                 p_err,
-                                                ocd.send(f"{cmd_d} {a_hex}") if a_hex else "",
+                                                ocd.send(rd_s) if a_hex else "",
                                             )
                                             slice_reads += 2
                                     finally:
@@ -1093,8 +1138,15 @@ class PollingSyncMixin:
                             ocd.send("halt; wait_halt")
                         try:
                             for addr, mem_cmd in unique_reqs:
-                                resp = ocd.send(f"{mem_cmd} {addr}")
-                                parsed_w = parse_ocd_scalar_word(resp)
+                                align_req = 1 if mem_cmd == "mdb" else (2 if mem_cmd == "mdh" else 4)
+                                if align_req > 1 and (int(addr, 16) % align_req) != 0:
+                                    continue
+                                if mem_cmd == "mdw2":
+                                    resp = ocd.send(f"mdw {addr} 2")
+                                    parsed_w = parse_ocd_scalar_word(resp, bits=64)
+                                else:
+                                    resp = ocd.send(f"{mem_cmd} {addr}")
+                                    parsed_w = parse_ocd_scalar_word(resp)
                                 if parsed_w is not None:
                                     raw_results[(addr, mem_cmd)] = parsed_w
                         finally:
