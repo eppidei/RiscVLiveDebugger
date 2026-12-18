@@ -30,7 +30,7 @@ Debugging real-time firmware (motor control, PWM power stages, closed-loop PIDs,
   - **`+ Slider` & `+ Enum`:** Debounced numeric sliders and 1-click mode switchers (`IDLE:0, CLOSED_LOOP:1`), synchronized anytime from live RAM via **`Sync Target`**.
   - **`+ ROI` & `+ Mem Loader`:** Interactive 2D region-of-interest drag box with linear formula mapping to 4 RAM registers (plus $4 \times 4$ inverse sync), and batch `.hex`/`.dat`/`.txt` LUT/BRAM uploader.
 - **Catch Faults at Full Clock Speed (`BREAKPOINTS`):**
-  - **`+ Func`, `+ Line`, `+ Var`:** Native RISC-V hardware execution triggers (`bp ... hw`) and data watchpoints (`wp ... r|w|a`) with a live **`STOPPED ▶` / `NEXT ⏭`** execution predictor, C-statement **`Step Over` / `Step Into`**, and gold highlighting on changed RAM variables.
+  - **`+ Func`, `+ Line`, `+ Var`:** Native RISC-V hardware execution triggers (`bp ... hw`) and data watchpoints (`wp ... r|w|a`) with a live **`STOPPED ▶` / `NEXT ⏭`** execution predictor, C-statement **`Step Over` / `Step Into`**, and a lightweight **Selective `☑` Watchlist** (`+ Tiles`, `+ struct.field / arr[i]`, 1-click **`☑ All Globals`** / **`⚡ Read All`** with RAM-section-bounded block coalescing, and `Δ` gold change highlighting).
 - **Catch Optimization & Cache Bugs Before They Bite:**
   - Floating **Symbol Autocomplete** color-codes every variable using DWARF qualifiers and ELF sections—**Green** (`volatile` / uncached-safe), **Amber** (missing `volatile` or cached DMA risk), **Cyan** (raw `0x` hex register), **Gray** (`.map`-only)—and locks invalid inputs in red (`#FF5252`) before any JTAG access occurs.
 - **Import SoftConsole `.launch` Configs & Persist Sessions Automatically:**

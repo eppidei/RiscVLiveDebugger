@@ -119,9 +119,9 @@ class BaseWidget(ctk.CTkFrame):
         "ReadMonitor": (750, 145),
         "MemBlockPlotter": (750, 400),
         "RoiCropWidget": (860, 390),
-        "BreakOnFuncWidget": (920, 410),
-        "BreakOnLineWidget": (920, 410),
-        "BreakOnVarWidget": (920, 410),
+        "BreakOnFuncWidget": (920, 435),
+        "BreakOnLineWidget": (920, 435),
+        "BreakOnVarWidget": (920, 435),
     }
 
     MIN_CONTENT_SIZES = {
@@ -132,9 +132,9 @@ class BaseWidget(ctk.CTkFrame):
         "ReadMonitor": (675, 115),
         "MemBlockPlotter": (720, 340),
         "RoiCropWidget": (810, 340),
-        "BreakOnFuncWidget": (830, 365),
-        "BreakOnLineWidget": (830, 365),
-        "BreakOnVarWidget": (830, 365),
+        "BreakOnFuncWidget": (830, 380),
+        "BreakOnLineWidget": (830, 380),
+        "BreakOnVarWidget": (830, 380),
     }
 
     SUPPORTS_PORTRAIT = False
