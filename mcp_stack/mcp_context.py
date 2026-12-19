@@ -11,11 +11,15 @@ pre-CFG Extra OpenOCD Commands, and pre-start JTAG Clock speed overrides.
 """
 from __future__ import annotations
 
+import atexit
 import bisect
 import contextlib
+import ctypes
 import json
 import os
 import re
+import shutil
+import socket
 import subprocess
 import threading
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
@@ -30,10 +34,12 @@ from core.ocd_backend import (
     AUTO_HART_LABEL,
     OpenOCDSession,
     build_openocd_command,
+    clear_all_ocd_triggers,
     clear_openocd_target_cache,
     get_effective_target_hart,
     get_known_targets,
     get_requested_target_hart,
+    graceful_shutdown_openocd,
     normalize_hart_spec,
     parse_extra_ocd_args,
     parse_jtag_speed_khz,
@@ -45,7 +51,11 @@ from core.ocd_backend import (
     set_active_lst_meta,
     set_hart_event_callback,
     set_requested_target_hart,
+    start_openocd_console,
+    stop_openocd_console,
+    wait_for_openocd_ready,
 )
+from core.softconsole_launch import _discover_softconsole_openocd_exe
 from mcp_stack.mcp_support import (
     C_KEYWORDS,
     WritePolicy,
@@ -72,16 +82,25 @@ class DebuggerContextBase:
         jtag_speed_khz: Optional[Union[int, str]] = None,
         ocd_exe_path: Optional[str] = None,
         context_snapshot_path: Optional[str] = None,
+        auto_start_openocd: bool = False,
     ):
         self.jtag_lock = threading.RLock()
         self.write_policy = write_policy
         self.ocd_host = (ocd_host or "127.0.0.1").strip()
         self.ocd_port = int(ocd_port or 6666)
         self.ocd_exe_path: Optional[str] = (ocd_exe_path or "").strip() or None
+        self._startup_ocd_exe_path: Optional[str] = self.ocd_exe_path
         self.ocd_cfg_path: Optional[str] = None
         self.extra_ocd_cmds: str = ""
         self.jtag_speed_khz: Optional[int] = None
         self.source_roots: List[str] = []
+
+        # Opt-in headless OpenOCD lifecycle ownership (strictly controlled at server startup)
+        self.auto_start_openocd: bool = bool(auto_start_openocd)
+        self._managed_ocd_proc: Optional[subprocess.Popen] = None
+        self._ocd_lifecycle_state: str = "disabled" if not self.auto_start_openocd else "idle"
+        self._ocd_lifecycle_error: Optional[str] = None
+        self._atexit_registered: bool = False
 
         self._symbol_sources: Dict[str, Dict[str, Any]] = {}
         self.symbol_table: Dict[str, str] = {}
@@ -202,27 +221,318 @@ class DebuggerContextBase:
                 pass
         return False
 
+    def _is_local_ocd_host(self) -> bool:
+        return self.ocd_host.strip().lower() in ("127.0.0.1", "localhost", "::1")
+
+    def _is_ocd_endpoint_listening(self, connect_timeout: float = 0.25) -> bool:
+        try:
+            with socket.create_connection((self.ocd_host, self.ocd_port), timeout=connect_timeout):
+                return True
+        except OSError:
+            return False
+
+    def _resolve_effective_openocd_exe(self) -> Tuple[str, str]:
+        """
+        Resolves the OpenOCD binary path. When `auto_start_openocd` is enabled, strictly uses
+        the startup-configured executable (never a runtime AI tool argument).
+        """
+        raw_cfg = self._startup_ocd_exe_path if self.auto_start_openocd else self.ocd_exe_path
+        raw = (raw_cfg or "").strip().strip('"').strip("'")
+
+        if raw and ("/" in raw or "\\" in raw or os.path.isfile(raw)):
+            norm_p = os.path.normpath(raw)
+            if os.path.isfile(norm_p):
+                return norm_p, "configured file"
+            return norm_p, "configured path (not found)"
+
+        exe_name = raw or ("openocd.exe" if os.name == "nt" else "openocd")
+        which_hit = shutil.which(exe_name)
+        if which_hit:
+            return os.path.normpath(which_hit), "system PATH"
+
+        if not raw or raw.lower() in ("openocd", "openocd.exe"):
+            bin_leaf = "openocd.exe" if os.name == "nt" else "openocd"
+            if self.ocd_cfg_path:
+                cur = os.path.dirname(os.path.abspath(self.ocd_cfg_path))
+                for _ in range(6):
+                    if not cur:
+                        break
+                    for cand in (
+                        os.path.join(cur, "bin", bin_leaf),
+                        os.path.join(cur, "openocd", "bin", bin_leaf),
+                    ):
+                        if os.path.isfile(cand):
+                            return os.path.normpath(cand), "sibling of ocd_cfg"
+                    parent = os.path.dirname(cur)
+                    if parent == cur:
+                        break
+                    cur = parent
+
+            sc_exe, sc_src = _discover_softconsole_openocd_exe("")
+            if sc_exe:
+                return sc_exe, sc_src
+
+        return raw or "openocd", "unresolved"
+
+    def _build_effective_extra_cmds(self) -> str:
+        base = (self.extra_ocd_cmds or "").strip()
+        if self.ocd_port != 6666 and "tcl_port" not in base.lower():
+            if base.startswith("-"):
+                return f'{base} -c "tcl_port {self.ocd_port}"'
+            return f"{base}; tcl_port {self.ocd_port}" if base else f"tcl_port {self.ocd_port}"
+        return base
+
+    def ensure_openocd_running(self, timeout: float = 12.0) -> Dict[str, Any]:
+        """
+        Opt-in headless OpenOCD starter:
+          1. If `ocd_host:ocd_port` is already listening, attaches passively without taking ownership.
+          2. Otherwise spawns headless OpenOCD using startup-trusted `ocd_exe` and registers clean exit shutdown.
+        """
+        with self.jtag_lock:
+            if not self.auto_start_openocd:
+                return {"ok": False, "action": "disabled", "error": "auto_start_openocd is disabled."}
+
+            if self._managed_ocd_proc is not None and self._managed_ocd_proc.poll() is not None:
+                self._managed_ocd_proc = None
+
+            if self._managed_ocd_proc is not None:
+                if not self._ocd_online:
+                    probe_res = probe_openocd_targets(host=self.ocd_host, port=self.ocd_port, emit_event=True)
+                    self._ocd_online = bool(probe_res.get("ok", True))
+                self._ocd_lifecycle_state = "spawned_by_mcp"
+                self._ocd_lifecycle_error = None
+                return {"ok": True, "action": "already_managed", "pid": self._managed_ocd_proc.pid}
+
+            if self._is_ocd_endpoint_listening(connect_timeout=0.3):
+                prev_state = self._ocd_lifecycle_state
+                probe_res = probe_openocd_targets(host=self.ocd_host, port=self.ocd_port, emit_event=True)
+                self._ocd_online = bool(probe_res.get("ok", True))
+                self._ocd_lifecycle_state = "reused_existing"
+                self._ocd_lifecycle_error = None
+                if prev_state != "reused_existing":
+                    log_stderr(
+                        f"OpenOCD already listening on {self.ocd_host}:{self.ocd_port}; "
+                        "attached passively (external owner preserved; will not stop on exit)."
+                    )
+                return {"ok": True, "action": "reused_existing", "pid": None}
+
+            if not self._is_local_ocd_host():
+                err = f"Cannot auto-start local OpenOCD for remote host {self.ocd_host!r}."
+                self._ocd_lifecycle_state = "failed"
+                self._ocd_lifecycle_error = err
+                return {"ok": False, "action": "failed", "error": err}
+
+            eff_exe, exe_src = self._resolve_effective_openocd_exe()
+            if exe_src == "configured path (not found)":
+                err = f"Configured OpenOCD executable not found: {eff_exe!r}"
+                self._ocd_lifecycle_state = "failed"
+                self._ocd_lifecycle_error = err
+                return {"ok": False, "action": "failed", "error": err}
+
+            eff_extra = self._build_effective_extra_cmds()
+            _, _, cmd_err, _ = build_openocd_command(
+                exe_path=eff_exe,
+                cfg_path=self.ocd_cfg_path or "",
+                extra_cmds=eff_extra,
+                jtag_speed_khz=self.jtag_speed_khz,
+            )
+            if cmd_err:
+                self._ocd_lifecycle_state = "failed"
+                self._ocd_lifecycle_error = cmd_err
+                return {"ok": False, "action": "failed", "error": cmd_err}
+
+            if not self._atexit_registered:
+                atexit.register(self.shutdown_managed_openocd)
+                self._atexit_registered = True
+
+            try:
+                proc = start_openocd_console(
+                    exe_path=eff_exe,
+                    cfg_path=self.ocd_cfg_path or "",
+                    extra_cmds=eff_extra,
+                    jtag_speed_khz=self.jtag_speed_khz,
+                    show_console=False,
+                )
+            except Exception as exc:
+                err = f"Failed to launch OpenOCD ({eff_exe!r}): {exc}"
+                self._ocd_lifecycle_state = "failed"
+                self._ocd_lifecycle_error = err
+                log_stderr(err)
+                return {"ok": False, "action": "failed", "error": err}
+
+            ready, ready_info = wait_for_openocd_ready(
+                proc=proc,
+                timeout=timeout,
+                host=self.ocd_host,
+                port=self.ocd_port,
+            )
+            if not ready:
+                stop_openocd_console(proc)
+                self._managed_ocd_proc = None
+                self._ocd_online = False
+                self._ocd_lifecycle_state = "failed"
+                self._ocd_lifecycle_error = ready_info
+                log_stderr(f"Auto-start OpenOCD failed: {ready_info}")
+                return {"ok": False, "action": "failed", "error": ready_info}
+
+            self._managed_ocd_proc = proc
+            self._bind_kill_on_close_job(proc)
+            self._ocd_lifecycle_state = "spawned_by_mcp"
+            self._ocd_lifecycle_error = None
+            probe_res = probe_openocd_targets(host=self.ocd_host, port=self.ocd_port, emit_event=True)
+            self._ocd_online = bool(probe_res.get("ok", True))
+            log_stderr(
+                f"Auto-started headless OpenOCD PID={proc.pid} ({exe_src}: {eff_exe}) "
+                f"on {self.ocd_host}:{self.ocd_port} (initial target state: {ready_info})."
+            )
+            return {
+                "ok": True,
+                "action": "spawned_by_mcp",
+                "pid": proc.pid,
+                "exe": eff_exe,
+                "exe_source": exe_src,
+                "initial_state": ready_info,
+            }
+
+    @staticmethod
+    def _bind_kill_on_close_job(proc: subprocess.Popen) -> None:
+        """
+        On Windows, attaches the MCP-spawned headless OpenOCD process to a
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE job handle so the OS kernel automatically
+        reaps openocd.exe and frees the USB JTAG probe even if the IDE hard-kills mcp_server.py.
+        """
+        if os.name != "nt" or getattr(proc, "_handle", None) is None:
+            return
+        try:
+            k32 = ctypes.windll.kernel32
+
+            class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", ctypes.c_uint32),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", ctypes.c_uint32),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", ctypes.c_uint32),
+                    ("SchedulingClass", ctypes.c_uint32),
+                ]
+
+            class _IO_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("ReadOperationCount", ctypes.c_uint64),
+                    ("WriteOperationCount", ctypes.c_uint64),
+                    ("OtherOperationCount", ctypes.c_uint64),
+                    ("ReadTransferCount", ctypes.c_uint64),
+                    ("WriteTransferCount", ctypes.c_uint64),
+                    ("OtherTransferCount", ctypes.c_uint64),
+                ]
+
+            class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                    ("IoInfo", _IO_COUNTERS),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            k32.CreateJobObjectW.restype = ctypes.c_void_p
+            job = k32.CreateJobObjectW(None, None)
+            if not job:
+                return
+            info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            ok_set = k32.SetInformationJobObject(
+                ctypes.c_void_p(job),
+                9,  # JobObjectExtendedLimitInformation
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+            )
+            ok_assign = k32.AssignProcessToJobObject(ctypes.c_void_p(job), ctypes.c_void_p(int(proc._handle)))
+            if ok_set and ok_assign:
+                setattr(proc, "_kill_on_close_job", job)
+            else:
+                k32.CloseHandle(ctypes.c_void_p(job))
+        except Exception:
+            pass
+
+    def shutdown_managed_openocd(self) -> bool:
+        """
+        Cleanly shuts down OpenOCD ONLY if this MCP server instance spawned it.
+        External/GUI-started OpenOCD processes are never touched.
+        """
+        proc = self._managed_ocd_proc
+        if proc is None:
+            return False
+        self._managed_ocd_proc = None
+        self._ocd_online = False
+
+        if proc.poll() is None:
+            try:
+                with OpenOCDSession(
+                    host=self.ocd_host,
+                    port=self.ocd_port,
+                    timeout=1.5,
+                    connect_timeout=0.3,
+                    ignore_detach=True,
+                    apply_hart=False,
+                ) as ocd:
+                    clear_all_ocd_triggers(ocd)
+                    ocd.send("shutdown")
+            except Exception:
+                pass
+            graceful_shutdown_openocd(proc, host=self.ocd_host, port=self.ocd_port, wait_s=1.5)
+            log_stderr(f"Shut down MCP-managed OpenOCD (PID={proc.pid}) and released JTAG interface.")
+        else:
+            stop_openocd_console(proc)
+
+        job_handle = getattr(proc, "_kill_on_close_job", None)
+        if job_handle and os.name == "nt":
+            try:
+                ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(job_handle))
+            except Exception:
+                pass
+            setattr(proc, "_kill_on_close_job", None)
+
+        if self.auto_start_openocd:
+            self._ocd_lifecycle_state = "stopped"
+        clear_openocd_target_cache()
+        return True
+
     def get_openocd_launch_config(self) -> Dict[str, Any]:
-        """Builds validated pre-start OpenOCD CLI args, JTAG speed override, and command preview."""
-        extra_args, extra_err = parse_extra_ocd_args(self.extra_ocd_cmds)
+        """Builds validated pre-start OpenOCD CLI args, JTAG speed override, lifecycle status, and command preview."""
+        eff_exe, exe_src = self._resolve_effective_openocd_exe()
+        eff_extra = self._build_effective_extra_cmds()
+        extra_args, extra_err = parse_extra_ocd_args(eff_extra)
         mpfs_ovr = self._has_mpfs_override()
 
         cmd_list, work_dir, cmd_err, notes = build_openocd_command(
-            exe_path=self.ocd_exe_path or "openocd",
+            exe_path=eff_exe or "openocd",
             cfg_path=self.ocd_cfg_path or "",
-            extra_cmds=self.extra_ocd_cmds,
+            extra_cmds=eff_extra,
             jtag_speed_khz=self.jtag_speed_khz,
         )
         cmd_preview = subprocess.list2cmdline(cmd_list) if cmd_list else None
+        managed_alive = bool(self._managed_ocd_proc is not None and self._managed_ocd_proc.poll() is None)
 
         return {
             "ocd_exe_path": self.ocd_exe_path,
+            "resolved_ocd_exe": eff_exe,
+            "resolved_ocd_exe_source": exe_src,
             "ocd_cfg_path": self.ocd_cfg_path,
             "extra_ocd_cmds": self.extra_ocd_cmds or None,
             "parsed_extra_args": extra_args if extra_err is None else [],
             "mpfs_device_override": mpfs_ovr,
             "jtag_speed_override_khz": self.jtag_speed_khz,
             "jtag_speed_mode": f"{self.jtag_speed_khz} kHz" if self.jtag_speed_khz else "Default (.cfg)",
+            "auto_start_openocd": self.auto_start_openocd,
+            "managed_by_mcp": managed_alive,
+            "managed_pid": self._managed_ocd_proc.pid if managed_alive else None,
+            "lifecycle_state": self._ocd_lifecycle_state,
+            "lifecycle_error": self._ocd_lifecycle_error,
             "command_argv": cmd_list,
             "command_preview": cmd_preview,
             "work_dir": work_dir,
@@ -297,10 +607,34 @@ class DebuggerContextBase:
                 )
                 sess = ocd.__enter__()
                 self._ocd_online = True
-            except Exception:
-                self._ocd_online = False
-                clear_openocd_target_cache()
-                raise
+            except Exception as first_exc:
+                if self.auto_start_openocd and not getattr(self, "_suppress_autostart", False):
+                    start_res = self.ensure_openocd_running()
+                    if start_res.get("ok"):
+                        try:
+                            ocd = OpenOCDSession(
+                                host=self.ocd_host,
+                                port=self.ocd_port,
+                                timeout=timeout,
+                                connect_timeout=connect_timeout,
+                                apply_hart=not (force_probe or has_temp_override),
+                            )
+                            sess = ocd.__enter__()
+                            self._ocd_online = True
+                        except Exception:
+                            self._ocd_online = False
+                            clear_openocd_target_cache()
+                            raise
+                    else:
+                        self._ocd_online = False
+                        clear_openocd_target_cache()
+                        raise RuntimeError(
+                            f"{first_exc} (auto_start_openocd failed: {start_res.get('error')})"
+                        ) from first_exc
+                else:
+                    self._ocd_online = False
+                    clear_openocd_target_cache()
+                    raise
 
             call_evt: Optional[Dict[str, Any]] = None
             if force_probe or has_temp_override:
@@ -711,11 +1045,20 @@ class DebuggerContextBase:
                 endpoint_changed = endpoint_changed or (new_p != self.ocd_port)
                 self.ocd_port = new_p
             if endpoint_changed:
+                if self._managed_ocd_proc is not None:
+                    self.shutdown_managed_openocd()
                 clear_openocd_target_cache()
                 self._ocd_online = False
 
             if ocd_exe_path is not None:
-                self.ocd_exe_path = str(ocd_exe_path).strip() or None
+                cand_exe = str(ocd_exe_path).strip() or None
+                if self.auto_start_openocd and cand_exe != self._startup_ocd_exe_path:
+                    log_stderr(
+                        "Ignored runtime ocd_exe_path override while auto_start_openocd is enabled "
+                        "(OpenOCD binary is locked at server startup)."
+                    )
+                else:
+                    self.ocd_exe_path = cand_exe
 
             if extra_ocd_cmds is not None:
                 _, extra_err = parse_extra_ocd_args(extra_ocd_cmds)
@@ -766,10 +1109,20 @@ class DebuggerContextBase:
 
             self._rebuild_merged_tables()
 
-            # Non-blocking live target discovery if OpenOCD is already running
+            # Non-blocking live target discovery if OpenOCD is already running (or auto-start when enabled)
             with self.jtag_lock:
                 probe_res = probe_openocd_targets(host=self.ocd_host, port=self.ocd_port, emit_event=True)
                 self._ocd_online = bool(probe_res.get("ok"))
+                if (
+                    not self._ocd_online
+                    and self.auto_start_openocd
+                    and not getattr(self, "_suppress_autostart", False)
+                    and (self.ocd_cfg_path or self.extra_ocd_cmds)
+                ):
+                    start_res = self.ensure_openocd_running()
+                    if start_res.get("ok"):
+                        probe_res = probe_openocd_targets(host=self.ocd_host, port=self.ocd_port, emit_event=True)
+                        self._ocd_online = bool(probe_res.get("ok", True))
 
             arch_bits = (self.elf_info.get("addr_size", 4) * 8) if self.elf_info else 32
             loaded_sources = {

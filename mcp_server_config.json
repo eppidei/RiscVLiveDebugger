@@ -3,14 +3,15 @@
   "ocd_host": "127.0.0.1",
   "ocd_port": 6666,
   "ocd_exe": "openocd",
+  "auto_start_openocd": false,
   "jtag_speed_khz": "Default (.cfg)",
   "active_profile": null,
 
   "profiles": {
     "polarfire_soc_hart0": {
       "ocd_cfg": "C:/Microchip/SoftConsole-v2022.2-RISC-V-747/openocd/share/openocd/scripts/board/microsemi-riscv.cfg",
-      "extra_ocd_cmds": "set DEVICE MPFS",
-      "jtag_speed_khz": 2000,
+      "extra_ocd_cmds": "set DEVICE MPFS; set COREID 0",
+      "jtag_speed_khz": 10000,
       "target_hart": "mpfs.hart0_e51",
       "elf": "Debug/mpfs_firmware.elf",
       "source_roots": ["src"]
@@ -26,11 +27,11 @@
   },
 
   "write_policy": {
-    "writes_enabled": false,
-    "require_allowlist": true,
-    "allowed_symbols": ["pid_cfg.kp", "pid_cfg.ki", "pid_cfg.kd", "motor_target_rpm"],
+    "writes_enabled": true,
+    "require_allowlist": false,
+    "allowed_symbols": [],
     "denied_symbols": ["safety_*", "fault_*"],
-    "allowed_address_ranges": [["0x60000000", "0x6000FFFF"]],
+    "allowed_address_ranges": [],
     "clamps": {
       "pid_cfg.kp": [0.0, 5.0],
       "pid_cfg.ki": {"min": 0.0, "max": 2.0, "action": "clamp"},

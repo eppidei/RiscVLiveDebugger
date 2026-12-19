@@ -73,6 +73,7 @@ class HeadlessDebuggerCore(DebuggerContextBase):
         jtag_speed_khz: Optional[Union[int, str]] = None,
         ocd_exe_path: Optional[str] = None,
         context_snapshot_path: Optional[str] = None,
+        auto_start_openocd: bool = False,
     ):
         self._captures: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
         self._capture_seq = 0
@@ -89,6 +90,7 @@ class HeadlessDebuggerCore(DebuggerContextBase):
             jtag_speed_khz=jtag_speed_khz,
             ocd_exe_path=ocd_exe_path,
             context_snapshot_path=context_snapshot_path,
+            auto_start_openocd=auto_start_openocd,
         )
 
     def _sync_hart_indicator_state(

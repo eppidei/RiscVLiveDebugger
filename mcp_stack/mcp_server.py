@@ -68,6 +68,8 @@ _KNOWN_CONFIG_KEYS = {
     "extra_ocd_cmds",
     "jtag_speed_khz",
     "jtag_speed",
+    "auto_start_openocd",
+    "auto_start_ocd",
     "elf",
     "elf_path",
     "map",
@@ -312,6 +314,11 @@ def load_server_config_file(
         "ocd_cfg": _resolve_cfg_path_value(_pick("ocd_cfg", "ocd_cfg_path"), base_dir),
         "extra_ocd_cmds": str(merged["extra_ocd_cmds"]).strip() if merged.get("extra_ocd_cmds") is not None else None,
         "jtag_speed_khz": _pick("jtag_speed_khz", "jtag_speed"),
+        "auto_start_openocd": (
+            bool(_pick("auto_start_openocd", "auto_start_ocd"))
+            if _pick("auto_start_openocd", "auto_start_ocd") is not None
+            else None
+        ),
         "elf": _resolve_cfg_path_value(_pick("elf", "elf_path"), base_dir),
         "map": _resolve_cfg_path_value(_pick("map", "map_path"), base_dir),
         "lst": _resolve_cfg_path_value(_pick("lst", "lst_path"), base_dir),
@@ -399,6 +406,16 @@ def _resolve_startup_settings(args: argparse.Namespace) -> Tuple[Dict[str, Any],
     env_stdlib = _parse_env_bool("RISCV_MCP_STDLIB_STDIO")
     eff_stdlib = bool(_first_not_none(cli_stdlib, env_stdlib, cfg_vals.get("stdlib_stdio"), default=False))
 
+    cli_autostart: Optional[bool] = None
+    if getattr(args, "no_auto_start_openocd", False):
+        cli_autostart = False
+    elif getattr(args, "auto_start_openocd", False):
+        cli_autostart = True
+    env_autostart = _parse_env_bool("RISCV_MCP_AUTO_START_OPENOCD")
+    eff_auto_start_ocd = bool(
+        _first_not_none(cli_autostart, env_autostart, cfg_vals.get("auto_start_openocd"), default=False)
+    )
+
     eff_policy_path = _first_not_none(
         getattr(args, "policy", None),
         _env_str("RISCV_MCP_WRITE_POLICY"),
@@ -429,6 +446,7 @@ def _resolve_startup_settings(args: argparse.Namespace) -> Tuple[Dict[str, Any],
         "inline_write_policy": inline_wp,
         "context_snapshot": _first_not_none(getattr(args, "context_snapshot", None), _env_str("RISCV_MCP_CONTEXT_SNAPSHOT"), cfg_vals.get("context_snapshot")),
         "stdlib_stdio": eff_stdlib,
+        "auto_start_openocd": eff_auto_start_ocd,
     }
     return resolved, cfg_meta
 
@@ -1176,6 +1194,21 @@ def _parse_cli_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=None,
         help="Optional pre-start JTAG clock speed override in kHz (e.g. 2000) or 'Default (.cfg)'",
     )
+    p.add_argument(
+        "--auto-start-openocd",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in: auto-launch headless OpenOCD when port 6666 is not already listening "
+            "(reuses external/GUI OpenOCD if running; shuts down only MCP-spawned OpenOCD on exit)"
+        ),
+    )
+    p.add_argument(
+        "--no-auto-start-openocd",
+        action="store_true",
+        default=False,
+        help="Force auto_start_openocd=False even if enabled in mcp_server_config.json or env",
+    )
     p.add_argument("--elf", default=None, help="Optional initial .elf path")
     p.add_argument("--map", default=None, help="Optional initial .map path")
     p.add_argument("--lst", default=None, help="Optional initial .lst path")
@@ -1253,6 +1286,7 @@ def create_core_from_args(args: argparse.Namespace) -> HeadlessDebuggerCore:
         jtag_speed_khz=resolved["jtag_speed_khz"],
         ocd_exe_path=resolved["ocd_exe"],
         context_snapshot_path=resolved["context_snapshot"],
+        auto_start_openocd=resolved["auto_start_openocd"],
     )
     setattr(core, "server_config_meta", cfg_meta)
     setattr(core, "force_stdlib_stdio", bool(resolved["stdlib_stdio"]))
@@ -1270,19 +1304,23 @@ def create_core_from_args(args: argparse.Namespace) -> HeadlessDebuggerCore:
             resolved["ocd_exe"],
         ]
     ):
-        res = core.load_firmware_context(
-            elf_path=resolved["elf"],
-            map_path=resolved["map"],
-            lst_path=resolved["lst"],
-            ocd_cfg_path=resolved["ocd_cfg"],
-            source_roots=resolved["source_roots"] or None,
-            ocd_host=resolved["ocd_host"],
-            ocd_port=resolved["ocd_port"],
-            target_hart=resolved["target_hart"],
-            extra_ocd_cmds=resolved["extra_ocd_cmds"] if resolved["extra_ocd_cmds"] else None,
-            jtag_speed_khz=resolved["jtag_speed_khz"],
-            ocd_exe_path=resolved["ocd_exe"],
-        )
+        setattr(core, "_suppress_autostart", True)
+        try:
+            res = core.load_firmware_context(
+                elf_path=resolved["elf"],
+                map_path=resolved["map"],
+                lst_path=resolved["lst"],
+                ocd_cfg_path=resolved["ocd_cfg"],
+                source_roots=resolved["source_roots"] or None,
+                ocd_host=resolved["ocd_host"],
+                ocd_port=resolved["ocd_port"],
+                target_hart=resolved["target_hart"],
+                extra_ocd_cmds=resolved["extra_ocd_cmds"] if resolved["extra_ocd_cmds"] else None,
+                jtag_speed_khz=resolved["jtag_speed_khz"],
+                ocd_exe_path=resolved["ocd_exe"],
+            )
+        finally:
+            setattr(core, "_suppress_autostart", False)
         if not res.get("ok"):
             log_stderr(f"Initial context warning: {res.get('error')}")
 
@@ -1325,28 +1363,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else ""
     )
 
-    if not use_stdlib:
-        sdk_srv, sdk_lbl = _try_build_sdk_server(tools)
-        if sdk_srv is not None:
-            log_stderr(
-                f"Starting {SERVER_NAME} v{SERVER_VERSION} via {sdk_lbl} "
-                f"(OCD {core.ocd_host}:{core.ocd_port}, hart={core.target_hart or 'auto'}, "
-                f"writes_enabled={core.write_policy.writes_enabled}{cfg_note})"
-            )
-            run_sig = inspect.signature(sdk_srv.run)
-            if "transport" in run_sig.parameters:
-                sdk_srv.run(transport="stdio")
-            else:
-                sdk_srv.run()
-            return 0
+    try:
+        if core.auto_start_openocd and (core.ocd_cfg_path or core.extra_ocd_cmds):
+            core.ensure_openocd_running()
 
-    log_stderr(
-        f"Starting {SERVER_NAME} v{SERVER_VERSION} via built-in stdlib stdio JSON-RPC "
-        f"(OCD {core.ocd_host}:{core.ocd_port}, hart={core.target_hart or 'auto'}, "
-        f"writes_enabled={core.write_policy.writes_enabled}{cfg_note})"
-    )
-    StdlibStdioMCPServer(tools).run_stdio()
-    return 0
+        if not use_stdlib:
+            sdk_srv, sdk_lbl = _try_build_sdk_server(tools)
+            if sdk_srv is not None:
+                log_stderr(
+                    f"Starting {SERVER_NAME} v{SERVER_VERSION} via {sdk_lbl} "
+                    f"(OCD {core.ocd_host}:{core.ocd_port}, hart={core.target_hart or 'auto'}, "
+                    f"auto_start_openocd={core.auto_start_openocd}, "
+                    f"writes_enabled={core.write_policy.writes_enabled}{cfg_note})"
+                )
+                run_sig = inspect.signature(sdk_srv.run)
+                if "transport" in run_sig.parameters:
+                    sdk_srv.run(transport="stdio")
+                else:
+                    sdk_srv.run()
+                return 0
+
+        log_stderr(
+            f"Starting {SERVER_NAME} v{SERVER_VERSION} via built-in stdlib stdio JSON-RPC "
+            f"(OCD {core.ocd_host}:{core.ocd_port}, hart={core.target_hart or 'auto'}, "
+            f"auto_start_openocd={core.auto_start_openocd}, "
+            f"writes_enabled={core.write_policy.writes_enabled}{cfg_note})"
+        )
+        StdlibStdioMCPServer(tools).run_stdio()
+        return 0
+    finally:
+        core.shutdown_managed_openocd()
 
 
 if __name__ == "__main__":

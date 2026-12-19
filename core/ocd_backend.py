@@ -827,16 +827,29 @@ def stop_openocd_console(proc):
     debug_logger.log_event("PROC", f"Stopping OpenOCD (PID={proc.pid})")
     if os.name == "nt":
         for p in (proc, viewer):
-            if p is not None:
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(p.pid)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                try:
-                    p.wait(timeout=1.0)
-                except Exception:
-                    pass
+            if p is not None and p.poll() is None:
+                if getattr(p, "_console_viewer", None) is not None or p is viewer:
+                    try:
+                        subprocess.run(
+                            ["taskkill", "/F", "/T", "/PID", str(p.pid)],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=2.0,
+                        )
+                    except Exception:
+                        pass
+                if p.poll() is None:
+                    try:
+                        p.terminate()
+                        p.wait(timeout=1.0)
+                    except Exception:
+                        pass
+                if p.poll() is None:
+                    try:
+                        p.kill()
+                        p.wait(timeout=1.0)
+                    except Exception:
+                        pass
     else:
         try:
             proc.terminate()
@@ -855,10 +868,10 @@ def stop_openocd_console(proc):
                 pass
 
 
-def wait_for_openocd_ready(proc=None, timeout=12.0):
-    """Polls port 6666 until OpenOCD finishes JTAG target examination and reports curstate."""
+def wait_for_openocd_ready(proc=None, timeout=12.0, host="127.0.0.1", port=6666):
+    """Polls OpenOCD TCL port until JTAG target examination finishes and curstate is reported."""
     deadline = time.monotonic() + timeout
-    last_err = "Timed out waiting for OpenOCD TCL port 6666"
+    last_err = f"Timed out waiting for OpenOCD TCL port {port}"
     valid_states = ("halted", "running", "reset", "debug-running")
 
     while time.monotonic() < deadline:
@@ -871,11 +884,11 @@ def wait_for_openocd_ready(proc=None, timeout=12.0):
             return False, msg
         try:
             with OpenOCDSession(
-                timeout=1.5, connect_timeout=0.25, ignore_detach=True, apply_hart=False
+                host=host, port=port, timeout=1.5, connect_timeout=0.25, ignore_detach=True, apply_hart=False
             ) as ocd:
                 state = ocd.send("[target current] curstate").strip().lower()
                 if any(s in state for s in valid_states):
-                    debug_logger.log_event("PROC", f"OpenOCD ready on port 6666 (initial state: {state!r})")
+                    debug_logger.log_event("PROC", f"OpenOCD ready on {host}:{port} (initial state: {state!r})")
                     return True, state
                 if state:
                     last_err = f"Unexpected target state: {state}"
