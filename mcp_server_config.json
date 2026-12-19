@@ -5,6 +5,7 @@
   "ocd_exe": "openocd",
   "auto_start_openocd": false,
   "jtag_speed_khz": "Default (.cfg)",
+  "extensions": [],
   "active_profile": null,
 
   "profiles": {

@@ -17,6 +17,7 @@ The headless MCP stack ([mcp_server.py](../mcp_server.py) + `mcp_stack/` + `core
 - **Micro-Halt Slicing & Server-Side Waveform Store (`capture_id`):** Running non-SBA targets use micro-halt slicing (`<= 16` scalar reads or `<= 128` block words per `<= 450 ms` halt with a `3 ms` breather) and `<= 65%` JTAG duty-cycle auto-throttling. Raw waveform arrays (up to `16,384` samples) stay server-side under a `capture_id` (with optional `.csv` export), returning summary stats + a 32-point extrema-preserving preview while `analyze_waveform` runs deterministic step-response and radix-2 FFT math.
 - **Fail-Closed Startup Write Gate (AI Cannot Self-Unlock):** Target RAM writes default to **disabled** (`writes_enabled=False`) and can only be unlocked at server launch via `--allow-writes`, an external `--policy` JSON, or an inline `write_policy` block inside `mcp_server_config.json` (and can always be forced off via `--read-only`). Even when disabled, `write_target_values(..., dry_run=True)` previews exact OpenOCD `mwb`/`mwh`/`mww` commands safely.
 - **Opt-In Headless OpenOCD Auto-Start (`--auto-start-openocd`):** Defaults to **attach-only** (`auto_start_openocd=False`) so a running GUI/SoftConsole session stays in full control of the USB JTAG cable. When opted in at startup (`--auto-start-openocd` or `"auto_start_openocd": true`), `mcp_server.py` probes `ocd_host:ocd_port` first (reusing any running OpenOCD without taking ownership), otherwise spawns headless OpenOCD passively (auto-resolving SoftConsole's `openocd` if needed) and shuts down **only** the instance it spawned on exit.
+- **Private / Project-Specific User Tool Extensions (`mcp_extensions/` & `--extension`):** Keep the public server generic while adding project-specific MCP tools locally. Drop `*.py` scripts into git-ignored `<repo>/mcp_extensions/` or list per-board scripts in `"extensions": [...]` inside `mcp_server_config.json` (see [`examples/mcp_extension_template.py`](../examples/mcp_extension_template.py)). Custom `@api.tool` functions infer JSON Schemas from Python type hints and inherit `jtag_lock` + `WritePolicy` safety automatically.
 
 ---
 
@@ -107,6 +108,7 @@ The headless MCP stack ([mcp_server.py](../mcp_server.py) + `mcp_stack/` + `core
 | `--auto-start-openocd` / `--no-auto-start-openocd` | `auto_start_openocd` | `RISCV_MCP_AUTO_START_OPENOCD` | Opt-in headless OpenOCD launcher (default `false`): reuses an already-running OpenOCD if `port 6666` is open, otherwise spawns OpenOCD passively and shuts it down cleanly on server exit. |
 | `--elf` / `--map` / `--lst` | `elf` / `map` / `lst` | `RISCV_MCP_ELF` / `_MAP` / `_LST` | Optional initial firmware symbol/debug files. |
 | `--source-root <dir>` | `source_roots` | `RISCV_MCP_SOURCE_ROOTS` | C/H source root directories (repeatable on CLI; list in JSON). |
+| `--extension <path>` / `--no-extensions` | `extensions` / `disable_extensions` | `RISCV_MCP_EXTENSIONS` / `RISCV_MCP_NO_EXTENSIONS` | Load local/private user MCP tool `.py` files or folders (also auto-discovers git-ignored `<repo>/mcp_extensions/*.py`). Additive across root + active `profile`. |
 | `--allow-writes` | `allow_writes` | `RISCV_MCP_ALLOW_WRITES` | Unlocks supervisor RAM writes at startup (subject to allowlist/clamps). |
 | `--read-only` | `read_only` | `RISCV_MCP_READ_ONLY` | Forces `writes_enabled=False` even if config JSON or policy enables writes. |
 | `--policy <path>` | `policy` / `write_policy` | `RISCV_MCP_WRITE_POLICY` | External write-policy JSON path (overrides inline `write_policy`). |
@@ -163,3 +165,33 @@ Start OpenOCD from `RiscVDebugger.py` (pause `Read All Auto` before running mult
 - **Multi-Hart & Volatile Audit:** *"Check `get_riscv_config` and `get_target_status` to confirm which PolarFire SoC hart is active. Audit control-loop globals in `src/` for missing `volatile` or cache coherency issues and read their live values."*
 - **Halted Breakpoint Assistance:** *"I just hit a hardware watchpoint in the GUI and left the target halted. Check `get_target_status`, inspect the C code around the halted PC, and explain what caused the fault value."*
 - **Step-Response Grading:** *"Capture `step_ring_buf` using `ring_head_expr='step_ring_idx'` at `sample_rate_hz=2000`, save to `captures/step1.csv`, and run `analyze_waveform` against `setpoint=1000` with `max_overshoot_pct=10` and `max_settling_time_s=0.15`."*
+
+---
+
+## 5. Writing Private / Project-Specific MCP Tool Extensions
+
+When you want domain-specific MCP tools tailored to your firmware (for example, `read_video_pipeline_snapshot` or `set_mpfs_gpio2_led`) **without committing proprietary logic to the public repo**:
+
+1. **Choose a private location:**
+   - **Local git-ignored drop-in folder:** Copy [`examples/mcp_extension_template.py`](../examples/mcp_extension_template.py) to `<repo>/mcp_extensions/my_board_tools.py` (`mcp_extensions/` and `*.local.json` are ignored in `.gitignore` and auto-discovered at startup).
+   - **Inside your firmware repo (per-profile):** Keep `mcp_tools/my_board_tools.py` inside your firmware project and add `"extensions": ["C:/path/to/firmware/mcp_tools/my_board_tools.py"]` to that board's `"profiles"` block in `mcp_server_config.json` (or pass `--extension <path>`).
+2. **Define `register_tools(api)` with `@api.tool`:**
+   ```python
+   from typing import Dict, Literal
+
+   def register_tools(api):
+       @api.tool(read_only=True)
+       def read_motor_telemetry() -> Dict[str, object]:
+           """Read live motor RPM, bus voltage, and fault flags."""
+           return api.read(["motor_rpm", "vbus_mv", "fault_status"])
+
+       @api.tool(read_only=False)
+       def set_test_mode(mode: Literal["idle", "closed_loop"]) -> Dict[str, object]:
+           """Switch firmware operating mode (enforces WritePolicy allowlists & rollback)."""
+           val = 1 if mode == "closed_loop" else 0
+           return api.write([{"expr": "ctrl_mode", "value": val}], reason=f"set_test_mode({mode})")
+   ```
+3. **Safety guarantees:**
+   - **Startup-only:** Extensions can only be loaded from startup config/CLI/`mcp_extensions/` — an AI client cannot load `.py` files dynamically at runtime.
+   - **Core protection & fault isolation:** Custom tools cannot overwrite the 11 built-in tools; broken scripts or runtime exceptions are isolated and reported cleanly in `python mcp_server.py --self-test`.
+   - **Inherits `WritePolicy`:** Calling `api.write(...)` automatically enforces `--allow-writes`, allowlists, clamps, readback verification, and `rollback_target_writes`.

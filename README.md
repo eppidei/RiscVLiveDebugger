@@ -83,7 +83,7 @@ Explore the focused guides in [`docs/`](docs/) whenever you need deeper hardware
 | **[GUI Dashboard & Widget Reference](docs/gui-and-widgets.md)** | 3-bar toolbar, 2D tile controls, `.elf`/`.map`/`.lst` C expression syntax, 4-color autocomplete advisor, 4-layer Refresh Guard, and all 10 widgets in detail. |
 | **[OpenOCD, Multi-Hart & ELF32/64 Loading](docs/openocd-and-elf-loading.md)** | Passive attach vs. RAM `.elf` loading, optional `ELF64 (.bin)` `objcopy` loader, PolarFire SoC multi-hart setup, `Detach / Resume` JTAG handoff, and when GDB is still needed. |
 | **[C Firmware & Linker Best Practices](docs/firmware-guidelines.md)** | `volatile` compiler barriers, global/`static` linkage, uncached LSRAM + mandatory `(NOLOAD)` linker script rules, and `noinline` / `BP_TAG` breakpoint helpers. |
-| **[Headless MCP Server & AI Verification](docs/mcp-ai-server.md)** | All 11 MCP tools, hardware write-policy safety gates, `mcp_server_config.json` multi-board profiles, IDE client configs, and hybrid human + AI prompts. |
+| **[Headless MCP Server & AI Verification](docs/mcp-ai-server.md)** | All 11 core MCP tools, private user `@api.tool` extensions (`mcp_extensions/`), hardware write-policy safety gates, `mcp_server_config.json` profiles, and IDE client configs. |
 | **[Architecture, Troubleshooting & Roadmap](docs/troubleshooting-and-roadmap.md)** | Package architecture (`core/`, `gui/`, `widgets/`, `mcp_stack/`), PolarFire/OpenOCD edge cases & failure modes, and future SBA / 64-bit roadmap. |
 
 ---
@@ -97,7 +97,8 @@ RiscVLiveDebugger/
 ├── core/                     # Headless OpenOCD TCL client, logger, ELF/DWARF engine, safety & DSP math
 ├── gui/                      # CustomTkinter main window, toolbar/session mixins & symbol autocomplete
 ├── widgets/                  # Movable 2D tiles: monitors, writers, 2D ROI & hardware breakpoints
-├── mcp_stack/                # 4-layer Model Context Protocol server, waveform store & write policy
+├── mcp_stack/                # 4-layer Model Context Protocol server, user extensions, waveform store & write policy
+├── examples/                 # Starter template for private/project-specific user MCP tool extensions
 ├── docs/                     # Focused user & hardware reference guides
 ├── mcp_server_config.json    # Multi-board MCP profile template & inline supervisor write_policy
 └── requirements.txt          # customtkinter, matplotlib (optional: mcp SDK)
