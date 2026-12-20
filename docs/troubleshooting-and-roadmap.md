@@ -6,14 +6,16 @@
 
 ## 1. Modular Package Architecture & System Dataflow
 
-The codebase is organized into **four focused subpackages** (`core/`, `gui/`, `widgets/`, and `mcp_stack/`) plus **two root-level entry points** (`RiscVDebugger.py` and `mcp_server.py`):
+The codebase is organized into **four focused subpackages** (`core/`, `gui/`, `widgets/`, and `mcp_stack/`), an **offline regression suite** (`tests/`), and **two root-level entry points** (`RiscVDebugger.py` and `mcp_server.py`):
 
 ```text
 RiscVLiveDebugger/
 ├── RiscVDebugger.py                 # Root GUI launcher (`python RiscVDebugger.py`)
 ├── mcp_server.py                    # Root headless MCP launcher (`python mcp_server.py`)
 ├── core/                            # Shared zero-GUI-dependency backend, ELF/DWARF, safety & DSP math
-│   ├── ocd_backend.py               # OpenOCD TCP client, checked load_image, hart sync, RV32/RV64 step & ELF loader
+│   ├── ocd_backend.py               # OpenOCD TCP client, multi-hart target sync, daemon lifecycle & .map/.lst parsers
+│   ├── riscv_stepping.py            # RV32IMC/RV64IMC 16/32-bit decoder, halted context preview & Step Over/Into engine
+│   ├── ocd_elf_loader.py            # Hardware trigger cleanup, objcopy resolver, ELF layout check & RAM image loader
 │   ├── ocd_logger.py                # Optional thread-safe diagnostic logger (./logs/ocd_debug_*.log) & ANSI viewer
 │   ├── elf_dwarf.py                 # Pure-Python ELF32/ELF64 section/symtab + DWARF (v2-v5) .debug_info parser
 │   ├── dwarf_lines.py               # LEB128/string binary readers & DWARF (v2-v5) .debug_line state-machine parser
@@ -23,28 +25,38 @@ RiscVLiveDebugger/
 │   ├── read_trigger.py              # Software oscilloscope trigger level parser & edge/level/bitmask evaluator
 │   ├── softconsole_launch.py        # SoftConsole (.launch) XML parser & multi-hart Reset / Soft-Restart engine
 │   └── waveform_analysis.py         # Pure-Python stats, signal health, step-response solver, radix-2 FFT & grading
-├── gui/                             # CustomTkinter dashboard shell, toolbar/session mixins & autocomplete
+├── gui/                             # CustomTkinter dashboard shell, toolbar/session mixins & popups
 │   ├── app.py                       # ModernOpenOCD_GUI, ToolTip, 3-bar capsule UI, session persistence & footer log
 │   ├── gui_session_hart.py          # SessionHartMixin: OpenOCD start/stop, .launch/reset actions & Detach/Resume
 │   ├── gui_launch_dialog.py         # SoftConsole (.launch) importer/editor dialog & GDB-vs-OpenOCD Reset Guide
 │   ├── gui_symbols_loader.py        # SymbolsLoaderMixin: .elf/.map/.lst merging, Target Mode gating & ELF64 loader UI
-│   ├── gui_polling_sync.py          # PollingSyncMixin: Read All / Auto micro-halt engine, Refresh Guard & Sync Target
+│   ├── gui_polling_sync.py          # PollingSyncMixin: Read All / Auto micro-halt engine, Refresh Guard & Align Plots
 │   ├── gui_workspace.py             # WorkspaceMixin: 2D grid Arrange, Delete All (hw trigger cleanup), Save/Load JSON
-│   └── gui_autocomplete.py          # Floating dark-mode autocomplete popup, 4-color safety legend & red-border lock
-├── widgets/                         # Modular 2D workspace tiles (monitors, writers, ROI & breakpoints)
+│   ├── gui_autocomplete.py          # Floating dark-mode autocomplete popup, 4-color safety legend & red-border lock
+│   └── gui_picker_popup.py          # Reusable dark-mode scrollable popup list picker (tk.Toplevel + CTkScrollbar)
+├── widgets/                         # Modular 2D workspace tiles & focused UI/engine mixins
 │   ├── widgets_base.py              # BaseWidget (2D grid snap, drag/resize, scrollbars) & word/Q-format codecs
-│   ├── widgets_read_monitor.py      # ReadMonitor (independent Type/Fmt, Q-format Frac, 1..32 bitfields, plot/portrait)
+│   ├── widgets_read_monitor.py      # ReadMonitor shell, JTAG read loop, Matplotlib plot & Landscape/Portrait reflow
+│   ├── read_monitor_bitfields.py    # ReadMonitorBitfieldsMixin: dynamic 1..64 bitfield inspector & formatters
+│   ├── read_monitor_trigger.py      # ReadMonitorTriggerMixin: Free/Single/Normal trigger, Src:, Mark: & Align Plots
 │   ├── widgets_writers.py           # Active RAM writers: VarSlider, EnumSelectorWidget & MemFileLoader
 │   ├── widgets_telemetry.py         # Passive monitors: MemBlockPlotter & AliveLightWidget
-│   ├── widgets_breakpoints.py       # BaseBreakpointWidget (STOPPED/NEXT inspector, Step Over/Into), Func/Line/Var BPs
+│   ├── widgets_breakpoints.py       # BaseBreakpointWidget shell, left-pane target selector & Func/Line/Var BPs
+│   ├── bp_watchlist_mixin.py        # BreakpointWatchlistMixin: virtualized watchlist & RAM-bounded coalesced reader
+│   ├── bp_engine_mixin.py           # BreakpointEngineMixin: arm/disarm, conditional poll, Step Over/Into & Resume
 │   └── widgets_roi.py               # RoiCropWidget (2D rectangular region selector, linear formulas & 4x4 target sync)
 ├── mcp_stack/                       # Headless Model Context Protocol (MCP) server stack (avoids shadowing PyPI `mcp`)
 │   ├── mcp_server.py                # 4-tier JSON/CLI config loader, 11-tool schemas & dual SDK/stdlib stdio transport
-│   ├── mcp_core.py                  # HeadlessDebuggerCore: live JTAG status/reads, waveform store & write/rollback
+│   ├── mcp_core.py                  # HeadlessDebuggerCore: live JTAG status/reads, OpenOCD auto-start & write/rollback
 │   ├── mcp_context.py               # DebuggerContextBase: symbols/source correlation, hart indicator & OCD config
-│   └── mcp_support.py               # Offline DWARF qualifier/type introspection, codecs & startup WritePolicy
+│   ├── mcp_support.py               # Offline DWARF qualifier/type introspection, codecs & startup WritePolicy
+│   └── mcp_extensions.py            # Private user extension loader (@api.tool decorator & JSON Schema inference)
+├── examples/                        # Reference templates (e.g. mcp_extension_template.py for private MCP tools)
+├── tests/                           # Offline pure-Python regression suite (`python tests/run_all_tests.py`)
 └── docs/                            # Topic-focused technical guides
 ```
+
+> **Offline Regression Suite:** Run `python tests/run_all_tests.py` to execute unit and mocked GUI/MCP verification across all modules without physical hardware or OpenOCD.
 
 ```text
 +---------------------------------------------+   +-----------------------------------------------+

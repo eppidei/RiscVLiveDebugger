@@ -1,10 +1,8 @@
 # widgets_read_monitor.py
 import math
-import re
 import struct
 import threading
 import time
-import tkinter as tk
 from collections import deque
 import customtkinter as ctk
 
@@ -12,9 +10,7 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 from matplotlib.ticker import FuncFormatter
 
-from core.bp_condition import _infer_var_read_spec, decode_scalar_bits
 from core.elf_dwarf import execute_address_plan
-from gui.gui_autocomplete import SymbolAutocomplete
 from core.ocd_backend import OpenOCDSession, format_ocd_read_cmd, parse_ocd_scalar_word
 from core.ocd_logger import debug_logger
 from core.read_trigger import (
@@ -22,10 +18,10 @@ from core.read_trigger import (
     TRIG_CONDITIONS,
     TRIG_MODES,
     TRIG_PRE_CHOICES,
-    evaluate_sample_trigger,
-    parse_pre_trigger_count,
-    parse_trigger_level,
 )
+from gui.gui_autocomplete import SymbolAutocomplete
+from widgets.read_monitor_bitfields import ReadMonitorBitfieldsMixin
+from widgets.read_monitor_trigger import ReadMonitorTriggerMixin
 from widgets.widgets_base import (
     BITFIELD_FORMATS,
     MONITOR_FORMATS,
@@ -38,7 +34,7 @@ from widgets.widgets_base import (
 debug_logger.register_module("widgets_read_monitor", __file__)
 
 
-class ReadMonitor(BaseWidget):
+class ReadMonitor(ReadMonitorBitfieldsMixin, ReadMonitorTriggerMixin, BaseWidget):
     # --- SINGLE VARIABLE READ, PLOT, INDEPENDENT FORMAT & DYNAMIC BITFIELD WIDGET ---
     SUPPORTS_PORTRAIT = True
     MAX_AUTO_TILE_H_LANDSCAPE = 640
@@ -537,6 +533,11 @@ class ReadMonitor(BaseWidget):
         )
         self._update_trig_ui_state()
 
+    @staticmethod
+    def _monotonic_now() -> float:
+        """Patch-safe monotonic clock accessor (respects patch('widgets.widgets_read_monitor.time.monotonic'))."""
+        return time.monotonic()
+
     # --- AUTOCOMPLETE & STRICT VALIDATION LOCKING ---
     def _hide_symbol_popups(self):
         super()._hide_symbol_popups()
@@ -585,23 +586,6 @@ class ReadMonitor(BaseWidget):
             else:
                 self._render_main_value(self._last_raw_val)
 
-    def _sync_bitfield_bounds_for_type(self):
-        max_bits = self._get_data_bits()
-        self.lbl_bf_max.configure(text=f"(1..{max_bits})")
-
-        cur_count = len(self.bitfield_rows)
-        try:
-            typed_count = int(self.num_bitfields.get().strip())
-        except ValueError:
-            typed_count = cur_count
-
-        if cur_count > max_bits or typed_count > max_bits:
-            self.num_bitfields.set(str(max_bits))
-            self._set_bitfield_row_count(max_bits, resize_tile=self.show_bitfields.get())
-            self.app.log_msg(
-                f"ReadVar Bitfields: Clamped num_bitfields to {max_bits} (max bits for {self.var_type.get()})."
-            )
-
     def _on_symbol_committed(self, _expr: str, plan, trigger: str):
         self._last_raw_val = None
         if plan:
@@ -619,7 +603,7 @@ class ReadMonitor(BaseWidget):
         if trigger == "return" and self.is_var_valid():
             self.execute_read()
 
-    # --- DATA WIDTH, DISPLAY FORMATTING & DYNAMIC BITFIELDS ---
+    # --- DATA WIDTH & DISPLAY FORMATTING ---
     def _get_data_bits(self) -> int:
         return type_bit_width(self.var_type.get())
 
@@ -701,196 +685,6 @@ class ReadMonitor(BaseWidget):
                 self._update_bitfield_labels(self._last_raw_val)
 
         self.execute_read()
-
-    def _step_num_bitfields(self, delta: int):
-        max_bits = self._get_data_bits()
-        try:
-            cur = int(self.num_bitfields.get().strip())
-        except ValueError:
-            cur = len(self.bitfield_rows)
-        new_count = max(1, min(max_bits, cur + delta))
-        self.num_bitfields.set(str(new_count))
-        self._set_bitfield_row_count(new_count, resize_tile=True)
-
-    def _on_num_bf_key_release(self, _event=None):
-        if self._bf_count_timer is not None:
-            try:
-                self.after_cancel(self._bf_count_timer)
-            except Exception:
-                pass
-        self._bf_count_timer = self.after(250, lambda: self._commit_num_bitfields(clamp_entry=False))
-
-    def _commit_num_bitfields(self, clamp_entry: bool = True):
-        self._bf_count_timer = None
-        if not self.winfo_exists():
-            return
-
-        max_bits = self._get_data_bits()
-        raw_txt = self.num_bitfields.get().strip()
-        try:
-            requested = int(raw_txt)
-        except ValueError:
-            if clamp_entry:
-                self.num_bitfields.set(str(len(self.bitfield_rows)))
-            return
-
-        if not clamp_entry and (requested < 1 or requested > max_bits):
-            return
-
-        clamped = max(1, min(max_bits, requested))
-        if clamp_entry:
-            self.num_bitfields.set(str(clamped))
-            if requested > max_bits:
-                self.app.log_msg(
-                    f"ReadVar Bitfields: Clamped num_bitfields from {requested} to {max_bits} "
-                    f"(data size of {self.var_type.get()} is {max_bits} bits)."
-                )
-
-        if clamped != len(self.bitfield_rows):
-            self._set_bitfield_row_count(clamped, resize_tile=True)
-
-    def _layout_single_bitfield_row(self, idx: int, bf: dict, is_vertical: bool):
-        rf = bf["frame"]
-        for w in rf.winfo_children():
-            w.grid_forget()
-        for c in range(5):
-            rf.grid_columnconfigure(c, weight=0)
-
-        if is_vertical:
-            rf.grid_columnconfigure(1, weight=1)
-            bf["lbl_f"].configure(text=f"#{idx + 1}:")
-            bf["ent_name"].configure(width=86)
-            bf["ent_rng"].configure(width=50)
-            bf["lbl_f"].grid(row=0, column=0, padx=(2, 2), pady=1, sticky="w")
-            bf["ent_name"].grid(row=0, column=1, padx=(2, 6), pady=1, sticky="ew")
-            bf["lbl_b"].grid(row=0, column=2, padx=(2, 2), pady=1, sticky="e")
-            bf["ent_rng"].grid(row=0, column=3, padx=(2, 2), pady=1, sticky="e")
-            bf["label"].grid(row=1, column=0, columnspan=4, padx=(6, 2), pady=(0, 3), sticky="w")
-        else:
-            bf["lbl_f"].configure(text=f"#{idx + 1:<2} Field:")
-            bf["ent_name"].configure(width=120)
-            bf["ent_rng"].configure(width=76)
-            bf["lbl_f"].grid(row=0, column=0, padx=(2, 4), pady=1, sticky="w")
-            bf["ent_name"].grid(row=0, column=1, padx=(0, 12), pady=1)
-            bf["lbl_b"].grid(row=0, column=2, padx=(2, 4), pady=1)
-            bf["ent_rng"].grid(row=0, column=3, padx=(0, 12), pady=1)
-            bf["label"].grid(row=0, column=4, padx=4, pady=1, sticky="w")
-
-    def _create_bitfield_row(self, idx: int) -> dict:
-        row_frame = ctk.CTkFrame(self.bf_rows_frame, fg_color="transparent")
-        row_frame.pack(fill="x", pady=2, padx=4)
-
-        saved_name, saved_rng = self._bf_backup.get(idx, ("", ""))
-        name_var = ctk.StringVar(value=saved_name)
-        range_var = ctk.StringVar(value=saved_rng)
-
-        lbl_f = ctk.CTkLabel(row_frame, text=f"#{idx + 1:<2} Field:", font=("Consolas", 11))
-        ent_name = ctk.CTkEntry(row_frame, textvariable=name_var, width=120)
-        lbl_b = ctk.CTkLabel(row_frame, text="Bits:", font=("Consolas", 11))
-        ent_rng = ctk.CTkEntry(row_frame, textvariable=range_var, width=76)
-        val_lbl = ctk.CTkLabel(
-            row_frame, text="-", font=("Consolas", 13, "bold"), text_color="#00FF00", width=135, anchor="w"
-        )
-
-        ent_rng.bind("<Return>", lambda e: self._refresh_cached_bitfields())
-        ent_rng.bind("<FocusOut>", lambda e: self._refresh_cached_bitfields())
-
-        for w in (row_frame, lbl_f, ent_name, lbl_b, ent_rng, val_lbl):
-            w.bind("<MouseWheel>", self._on_tile_mousewheel, add="+")
-
-        bf = {
-            "frame": row_frame,
-            "lbl_f": lbl_f,
-            "ent_name": ent_name,
-            "lbl_b": lbl_b,
-            "ent_rng": ent_rng,
-            "name": name_var,
-            "range": range_var,
-            "label": val_lbl,
-        }
-        self._layout_single_bitfield_row(idx, bf, getattr(self, "_is_vertical", False))
-        return bf
-
-    def _set_bitfield_row_count(self, target_count: int, resize_tile: bool = True):
-        max_bits = self._get_data_bits()
-        target_count = max(1, min(max_bits, int(target_count)))
-        self.lbl_bf_max.configure(text=f"(1..{max_bits})")
-
-        cur_count = len(self.bitfield_rows)
-        if target_count > cur_count:
-            for idx in range(cur_count, target_count):
-                self.bitfield_rows.append(self._create_bitfield_row(idx))
-        elif target_count < cur_count:
-            for idx in range(cur_count - 1, target_count - 1, -1):
-                removed = self.bitfield_rows.pop()
-                self._bf_backup[idx] = (removed["name"].get(), removed["range"].get())
-                removed["frame"].destroy()
-
-        if self._last_raw_val is not None and self.show_bitfields.get():
-            self._update_bitfield_labels(self._last_raw_val)
-
-        if resize_tile and self.show_bitfields.get():
-            self._recalc_read_tile_height()
-        else:
-            self._on_viewport_configure()
-
-    def _autofill_sequential_bits(self):
-        max_bits = self._get_data_bits()
-        for idx, bf in enumerate(self.bitfield_rows):
-            if idx >= max_bits:
-                break
-            if not bf["range"].get().strip():
-                bf["range"].set(str(idx))
-            if not bf["name"].get().strip():
-                bf["name"].set(f"bit_{idx}")
-        self._refresh_cached_bitfields()
-
-    def _refresh_cached_bitfields(self):
-        if self._last_raw_val is not None and self.show_bitfields.get():
-            self._update_bitfield_labels(self._last_raw_val)
-
-    def _format_bitfield_slice(self, bf_val: int, width: int) -> str:
-        bf_fmt = self.bf_display_fmt.get()
-        if bf_fmt == "Dec":
-            return str(bf_val)
-        if bf_fmt == "Hex":
-            nibbles = max(1, (width + 3) // 4)
-            return f"0x{bf_val:0{nibbles}X}"
-        if bf_fmt == "Bin":
-            return format_monitor_word(bf_val, bits=width, is_signed=False, fmt="Bin", group_bin=True)
-        # Default "Dec+Hex"
-        return f"{bf_val}" if width == 1 else f"{bf_val} (0x{bf_val:X})"
-
-    def _update_bitfield_labels(self, raw_val: int):
-        bits = self._get_data_bits()
-        word_val = raw_val & ((1 << bits) - 1)
-
-        for bf in self.bitfield_rows:
-            rng_str = bf["range"].get().strip()
-            if not rng_str:
-                bf["label"].configure(text="-", text_color="#888888")
-                continue
-            try:
-                m = re.match(r"^(\d+)(?:[:-](\d+))?$", rng_str)
-                if not m:
-                    bf["label"].configure(text="SYNTAX ERR", text_color="#FF5252")
-                    continue
-
-                high = int(m.group(1))
-                low = int(m.group(2)) if m.group(2) else high
-                if low > high:
-                    high, low = low, high
-
-                if high >= bits:
-                    bf["label"].configure(text=f"ERR (0..{bits - 1})", text_color="#FF5252")
-                    continue
-
-                width = high - low + 1
-                mask = ((1 << width) - 1) << low
-                bf_val = (word_val & mask) >> low
-                bf["label"].configure(text=self._format_bitfield_slice(bf_val, width), text_color="#00FF00")
-            except Exception:
-                bf["label"].configure(text="ERR", text_color="#FF5252")
 
     # --- ORIENTATION REFLOW (LANDSCAPE / PORTRAIT) ---
     def _apply_orientation(self, is_vertical: bool):
@@ -1133,16 +927,6 @@ class ReadMonitor(BaseWidget):
             target_h = max(self._tile_w + 20, target_h)
         self.set_tile_size(h=target_h)
 
-    def toggle_bitfields(self):
-        self._apply_optional_panes()
-        self._update_trig_ui_state()
-        self._recalc_read_tile_height()
-        if self.show_bitfields.get():
-            if self._last_raw_val is not None:
-                self._update_bitfield_labels(self._last_raw_val)
-            if self.is_var_valid():
-                self.execute_read()
-
     def toggle_plot(self):
         self._apply_optional_panes()
         self._update_trig_ui_state()
@@ -1176,7 +960,7 @@ class ReadMonitor(BaseWidget):
             self._follower_trig_active = False
             self._sync_gen += 1
             if self.auto_poll.get() and self.is_var_valid():
-                self._poll_start_time = time.monotonic()
+                self._poll_start_time = self._monotonic_now()
                 self.execute_read()
         self.update_plot_visuals()
 
@@ -1200,7 +984,7 @@ class ReadMonitor(BaseWidget):
                 if self._trig_state in ("IDLE", "CAPTURED"):
                     self._arm_trigger_state(clear_display=(self.trig_mode.get() == "Single"))
             self.app.abort_transfers = False
-            self._poll_start_time = time.monotonic()
+            self._poll_start_time = self._monotonic_now()
             self._last_sample_ts = None
             self._plot_synced = False
             self._follower_trig_active = False
@@ -1217,930 +1001,6 @@ class ReadMonitor(BaseWidget):
             if self.trig_mode.get() in ("Single", "Normal") and self._trig_state in ("ARMED", "POST"):
                 self._trig_state = "IDLE"
             self._update_trig_ui_state()
-
-    # --- SOFTWARE OSCILLOSCOPE TRIGGER ENGINE, EXTERNAL SRC & FREE-PLOT OVERLAY MARKS ---
-    def has_external_trig_src(self) -> bool:
-        raw = self.trig_src.get().strip()
-        return bool(raw and raw.lower() != "self")
-
-    def is_trig_src_valid(self) -> bool:
-        if not self.has_external_trig_src():
-            return True
-        return bool(self.src_sym_ctrl is not None and self.src_sym_ctrl.is_valid and self.src_sym_ctrl.last_plan)
-
-    def get_external_trig_read_spec(self):
-        """
-        Returns (plan_dict, read_bits, val_type_str) when Single/Normal mode is using a valid
-        external trigger source variable/address, or None when triggering on Self.
-        """
-        if self.trig_mode.get() not in ("Single", "Normal") or not self.has_external_trig_src():
-            return None
-        if not self.is_trig_src_valid():
-            return None
-        raw = self.trig_src.get().strip()
-        plan = self.src_sym_ctrl.last_plan
-        bits, vtype = _infer_var_read_spec(raw, plan, None)
-        return plan, bits, vtype
-
-    @staticmethod
-    def decode_external_trig_response(resp_text: str, bits: int, val_type: str):
-        """Decodes raw OpenOCD scalar output for an external Src variable into (float_val, raw_int)."""
-        raw_u = parse_ocd_scalar_word(resp_text, bits=bits)
-        if raw_u is None:
-            return None, None
-        val = decode_scalar_bits(raw_u, val_type, bits=bits)
-        fval = float(val)
-        return (fval if math.isfinite(fval) else float("nan")), int(raw_u) & ((1 << bits) - 1)
-
-    def _on_trig_src_validation_changed(self, _is_valid: bool, _reason: str, _info):
-        if hasattr(self, "lbl_trig_status"):
-            self._update_trig_ui_state()
-            if self.show_plot.get():
-                self.update_plot_visuals()
-
-    def _on_trig_src_committed(self, expr: str, _info, _trigger: str):
-        if expr.strip().lower() == "self":
-            self.trig_src.set("")
-        if self.trig_mode.get() in ("Single", "Normal") and self._trig_state in ("ARMED", "CAPTURED"):
-            if self.is_trig_src_valid():
-                self._arm_trigger_state(clear_display=(self.trig_mode.get() == "Single" and self._trig_state == "CAPTURED"))
-        self._update_trig_ui_state()
-        if self.show_plot.get():
-            self.update_plot_visuals()
-
-    def _clear_trig_src(self):
-        self.trig_src.set("")
-        if self.src_sym_ctrl is not None:
-            self.src_sym_ctrl.hide_popup()
-            self.src_sym_ctrl.revalidate()
-        self._update_trig_ui_state()
-        if self.show_plot.get():
-            self.update_plot_visuals()
-
-    def _close_picker_popup(self):
-        win = getattr(self, "_picker_popup", None)
-        self._picker_popup = None
-        if win is not None:
-            try:
-                if win.winfo_exists():
-                    win.destroy()
-            except Exception:
-                pass
-
-    def _open_scrollable_picker_popup(self, anchor_widget, header_text: str, items: list, on_pick):
-        """Opens a dark-mode scrollable popup list (tk.Listbox + CTkScrollbar) below anchor_widget."""
-        self._close_picker_popup()
-        if self.src_sym_ctrl is not None:
-            self.src_sym_ctrl.hide_popup()
-        if not items or not anchor_widget.winfo_exists():
-            return
-
-        win = tk.Toplevel(self.app)
-        win.withdraw()
-        win.overrideredirect(True)
-        try:
-            win.attributes("-topmost", True)
-        except Exception:
-            pass
-        win.configure(bg="#37474F")
-        self._picker_popup = win
-
-        outer = tk.Frame(win, bg="#13181D", bd=0, highlightthickness=0)
-        outer.pack(fill="both", expand=True, padx=1, pady=1)
-
-        hdr = tk.Label(
-            outer,
-            text=header_text,
-            bg="#1B232B",
-            fg="#80CBC4",
-            font=("Consolas", 9, "bold"),
-            anchor="w",
-            padx=8,
-            pady=3,
-        )
-        hdr.pack(fill="x")
-
-        list_wrap = tk.Frame(outer, bg="#181E24", bd=0, highlightthickness=0)
-        list_wrap.pack(fill="both", expand=True, padx=2, pady=2)
-
-        vis_rows = min(8, max(3, len(items)))
-        lb = tk.Listbox(
-            list_wrap,
-            bg="#181E24",
-            fg="#E0E6ED",
-            selectbackground="#0277BD",
-            selectforeground="#FFFFFF",
-            font=("Consolas", 10),
-            activestyle="none",
-            borderwidth=0,
-            highlightthickness=0,
-            exportselection=False,
-            height=vis_rows,
-            width=48,
-        )
-        sb = ctk.CTkScrollbar(list_wrap, orientation="vertical", width=12, command=lb.yview)
-        lb.configure(yscrollcommand=sb.set)
-        lb.pack(side="left", fill="both", expand=True, padx=(4, 0), pady=2)
-        sb.pack(side="right", fill="y", padx=2, pady=2)
-
-        sel_idx = 0
-        for idx, it in enumerate(items):
-            lb.insert("end", f" {it['label']}")
-            if it.get("fg"):
-                try:
-                    lb.itemconfig(idx, fg=it["fg"])
-                except tk.TclError:
-                    pass
-            if it.get("selected"):
-                sel_idx = idx
-        lb.selection_set(sel_idx)
-        lb.see(sel_idx)
-
-        def _choose(_evt=None):
-            cur = lb.curselection()
-            pick_i = cur[0] if cur else -1
-            self._close_picker_popup()
-            if 0 <= pick_i < len(items):
-                on_pick(items[pick_i])
-
-        def _on_wheel(evt):
-            delta = -1 if getattr(evt, "delta", 0) > 0 else 1
-            lb.yview_scroll(delta, "units")
-            return "break"
-
-        lb.bind("<ButtonRelease-1>", _choose)
-        lb.bind("<Return>", _choose)
-        lb.bind("<Escape>", lambda _e: self._close_picker_popup())
-        lb.bind("<MouseWheel>", _on_wheel)
-        win.bind("<Escape>", lambda _e: self._close_picker_popup())
-        lb.bind("<FocusOut>", lambda _e: self.after(120, self._close_picker_if_unfocused))
-
-        win.update_idletasks()
-        req_w = max(anchor_widget.winfo_width(), 370)
-        req_h = win.winfo_reqheight()
-        rx = anchor_widget.winfo_rootx()
-        ry = anchor_widget.winfo_rooty() + anchor_widget.winfo_height() + 2
-        scr_w = win.winfo_screenwidth()
-        scr_h = win.winfo_screenheight()
-        if rx + req_w > scr_w - 8:
-            rx = max(8, scr_w - req_w - 8)
-        if ry + req_h > scr_h - 40:
-            ry = max(8, anchor_widget.winfo_rooty() - req_h - 2)
-        win.geometry(f"{req_w}x{req_h}+{rx}+{ry}")
-        win.deiconify()
-        lb.focus_set()
-
-    def _close_picker_if_unfocused(self):
-        win = getattr(self, "_picker_popup", None)
-        if win is None or not win.winfo_exists():
-            return
-        try:
-            foc = win.focus_get()
-            if foc is None or foc.winfo_toplevel() is not win:
-                self._close_picker_popup()
-        except Exception:
-            self._close_picker_popup()
-
-    def _open_src_tile_picker(self):
-        """Scrollable picker to use Self or any other workspace tile's variable as External Trigger Src."""
-        own_nm = self.var_name.get().strip() or "own variable"
-        cur_src = self.trig_src.get().strip()
-        items = [
-            {
-                "label": f"● Self ({own_nm}) — Trigger on own plotted signal",
-                "value": "",
-                "fg": "#69F0AE",
-                "selected": not self.has_external_trig_src(),
-            }
-        ]
-        seen_vars = set()
-        idx_tile = 0
-        for w in self.app.scrollable_frame.winfo_children():
-            if w is self or not w.winfo_exists():
-                continue
-            idx_tile += 1
-            v_cand = ""
-            cls_n = w.__class__.__name__
-            if hasattr(w, "var_name"):
-                v_cand = w.var_name.get().strip()
-            elif hasattr(w, "var_target"):
-                v_cand = w.var_target.get().strip()
-            if not v_cand or v_cand in seen_vars:
-                continue
-            seen_vars.add(v_cand)
-            short_cls = "Read" if cls_n == "ReadMonitor" else cls_n.replace("Widget", "")
-            t_tag = f" ({w.var_type.get()})" if hasattr(w, "var_type") else ""
-            items.append(
-                {
-                    "label": f"[{short_cls} #{idx_tile}] {v_cand}{t_tag}",
-                    "value": v_cand,
-                    "fg": "#80DEEA" if cls_n == "ReadMonitor" else "#E0E6ED",
-                    "selected": cur_src == v_cand,
-                }
-            )
-
-        def _picked(it):
-            self.trig_src.set(it["value"])
-            if self.src_sym_ctrl is not None:
-                self.src_sym_ctrl.hide_popup()
-                self.src_sym_ctrl.revalidate()
-            self._on_trig_src_committed(it["value"], None, "picker")
-
-        self._open_scrollable_picker_popup(
-            self.btn_pick_src,
-            "Select Trigger Source (Self or Active Workspace Variable):",
-            items,
-            _picked,
-        )
-
-    def _open_mark_widget_picker(self):
-        """Scrollable picker in Free mode to select another triggered widget whose firing overlays marks on this plot."""
-        catalog = (
-            self.app.get_trigger_source_catalog(exclude_widget=self)
-            if hasattr(self.app, "get_trigger_source_catalog")
-            else []
-        )
-        cur_spec = self._mark_source_spec
-        cur_w = self._mark_source_widget
-        items = [
-            {
-                "label": "○ None — Do not overlay external trigger marks",
-                "spec": "none",
-                "widget": None,
-                "fg": "#90A4AE",
-                "selected": cur_spec == "none",
-            },
-            {
-                "label": "★ All Active Triggers — Mark when ANY widget triggers",
-                "spec": "*ALL*",
-                "widget": None,
-                "fg": "#FFD740",
-                "selected": cur_spec == "*ALL*",
-            },
-        ]
-        for entry in catalog:
-            is_sel = (cur_w is not None and entry["widget"] is cur_w) or (
-                cur_w is None and cur_spec != "none" and cur_spec == entry["spec"]
-            )
-            items.append(
-                {
-                    "label": entry["label"],
-                    "spec": entry["spec"],
-                    "widget": entry["widget"],
-                    "fg": entry["fg"],
-                    "selected": is_sel,
-                }
-            )
-
-        def _picked(it):
-            self._mark_source_spec = it["spec"]
-            self._mark_source_widget = it["widget"]
-            self._update_trig_ui_state()
-            if self.show_plot.get():
-                self.update_plot_visuals()
-
-        self._open_scrollable_picker_popup(
-            self.btn_mark_picker,
-            "Overlay Trigger Marker on Free Plot When Widget Fires:",
-            items,
-            _picked,
-        )
-
-    def set_mark_source(self, source_widget_or_all):
-        """Programmatic helper to link a Free plot's overlay markers to another widget, '*ALL*', or None."""
-        if source_widget_or_all is None or source_widget_or_all == "none":
-            self._mark_source_spec = "none"
-            self._mark_source_widget = None
-        elif source_widget_or_all == "*ALL*":
-            self._mark_source_spec = "*ALL*"
-            self._mark_source_widget = None
-        else:
-            self._mark_source_widget = source_widget_or_all
-            if hasattr(source_widget_or_all, "var_name"):
-                self._mark_source_spec = f"var:{source_widget_or_all.var_name.get().strip()}"
-            elif hasattr(source_widget_or_all, "get_current_target_key"):
-                self._mark_source_spec = f"bp:{source_widget_or_all.get_current_target_key()}"
-            else:
-                self._mark_source_spec = "widget"
-        self._update_trig_ui_state()
-        if self.show_plot.get():
-            self.update_plot_visuals()
-
-    def clear_overlay_marks(self):
-        self._overlay_marks.clear()
-        self._update_trig_ui_state()
-        if self.show_plot.get():
-            self.update_plot_visuals()
-
-    def _matches_mark_subscription(self, source_widget) -> bool:
-        if source_widget is self or self.trig_mode.get() != "Free" or self._follower_trig_active:
-            return False
-        if self._mark_source_spec == "none":
-            return False
-        if self._mark_source_spec == "*ALL*":
-            return True
-        if self._mark_source_widget is not None:
-            if self._mark_source_widget.winfo_exists():
-                return source_widget is self._mark_source_widget
-            self._mark_source_widget = None
-        # Lazy reconnect by saved spec ('var:<name>' or 'bp:<key>') after layout JSON load
-        if self._mark_source_spec.startswith("var:") and hasattr(source_widget, "var_name"):
-            want = self._mark_source_spec[4:]
-            if want and source_widget.var_name.get().strip() == want:
-                self._mark_source_widget = source_widget
-                return True
-        elif self._mark_source_spec.startswith("bp:") and hasattr(source_widget, "get_current_target_key"):
-            want = self._mark_source_spec[3:]
-            if want and source_widget.get_current_target_key() == want:
-                self._mark_source_widget = source_widget
-                return True
-        return False
-
-    def _resolve_mark_display_title(self) -> str:
-        if self._mark_source_spec == "none":
-            return "None (overlay trigger from widget...) ▾"
-        if self._mark_source_spec == "*ALL*":
-            return "★ All Active Triggers ▾"
-        w = self._mark_source_widget
-        if w is not None and not w.winfo_exists():
-            self._mark_source_widget = None
-            w = None
-        if w is None and hasattr(self.app, "find_widget_by_mark_spec"):
-            w = self.app.find_widget_by_mark_spec(self._mark_source_spec, exclude_widget=self)
-            if w is not None:
-                self._mark_source_widget = w
-        if w is not None:
-            if hasattr(w, "var_name"):
-                nm = w.var_name.get().strip() or "ReadVar"
-                tm = w.trig_mode.get()
-                tag = f" [{tm}: {w.trig_cond.get()} {w.trig_level.get()}]" if tm != "Free" else " [Free]"
-                return f"● {self._clip_str(nm + tag, 34)} ▾"
-            if hasattr(w, "get_current_target_key"):
-                nm = w.get_current_target_key() or "Breakpoint"
-                return f"⚡ BP: {self._clip_str(nm, 30)} ▾"
-        raw_s = self._mark_source_spec.split(":", 1)[-1]
-        return f"◌ {self._clip_str(raw_s, 28)} (offline) ▾"
-
-    @staticmethod
-    def _clip_str(s: str, max_len: int) -> str:
-        return (s[: max_len - 2] + "..") if len(s) > max_len else s
-
-    def record_external_trigger_mark(self, source_widget, label: str, event_ts: float = None):
-        """Stamps a wall-clock interpolated vertical trigger marker onto this Free-running plot."""
-        if not self._matches_mark_subscription(source_widget):
-            return
-        ts = float(event_ts if event_ts is not None else time.monotonic())
-        xs = list(self.x_data)
-        ts_list = list(self._x_timestamps)
-        x_pos = None
-        finalized = False
-
-        if xs and len(xs) == len(ts_list):
-            t_last = ts_list[-1]
-            x_last = float(xs[-1])
-            if ts <= t_last:
-                if len(xs) == 1 or ts <= ts_list[0]:
-                    x_pos = float(xs[0])
-                else:
-                    # Linear wall-clock interpolation between bracketing samples
-                    x_pos = x_last
-                    for k in range(len(ts_list) - 2, -1, -1):
-                        tk0, tk1 = ts_list[k], ts_list[k + 1]
-                        if tk0 <= ts <= tk1:
-                            frac = (ts - tk0) / max(1e-6, tk1 - tk0)
-                            x_pos = float(xs[k]) + frac * float(xs[k + 1] - xs[k])
-                            break
-                finalized = True
-            else:
-                # Fired after latest sample — place provisional fractional X immediately, refine on next sample!
-                dt_est_s = max(0.02, float(self._avg_dt_ms or self.get_poll_interval_ms()) / 1000.0)
-                frac = min(0.95, max(0.0, (ts - t_last) / dt_est_s))
-                x_pos = x_last + frac
-                finalized = False
-
-        self._overlay_marks.append(
-            {
-                "ts": ts,
-                "x_pos": x_pos,
-                "finalized": finalized,
-                "label": self._clip_str(label or "TRIG", 18),
-            }
-        )
-        self._update_trig_ui_state()
-        if self.show_plot.get():
-            self.update_plot_visuals()
-
-    def _refine_and_prune_overlay_marks(self, new_sample_x: int, new_sample_ts: float):
-        """Refines any pending inter-sample mark positions when the next Free-plot sample arrives and prunes scrolled marks."""
-        if not self._overlay_marks:
-            return
-        xs = list(self.x_data)
-        ts_list = list(self._x_timestamps)
-        for mk in self._overlay_marks:
-            if not mk["finalized"]:
-                if len(xs) >= 2 and len(ts_list) >= 2:
-                    t0, t1 = ts_list[-2], new_sample_ts
-                    x0, x1 = float(xs[-2]), float(new_sample_x)
-                    if mk["ts"] <= t0:
-                        mk["x_pos"] = x0
-                    else:
-                        frac = min(1.0, max(0.0, (mk["ts"] - t0) / max(1e-6, t1 - t0)))
-                        mk["x_pos"] = x0 + frac * (x1 - x0)
-                else:
-                    mk["x_pos"] = float(new_sample_x)
-                mk["finalized"] = True
-
-        buf_sz = self.get_buffer_capacity()
-        min_keep_x = (new_sample_x - buf_sz) if new_sample_x >= buf_sz else -1
-        while self._overlay_marks and self._overlay_marks[0]["finalized"]:
-            xp = self._overlay_marks[0]["x_pos"]
-            if xp is not None and xp < min_keep_x:
-                self._overlay_marks.popleft()
-            else:
-                break
-
-    def _get_parsed_trig_level(self):
-        return parse_trigger_level(self.trig_level.get(), self.trig_cond.get())
-
-    def _format_dt_tag(self) -> str:
-        dt = self._avg_dt_ms
-        if dt is None:
-            dt = float(self.get_poll_interval_ms())
-        return f"Δt≈{dt:.0f}ms"
-
-    def _arm_trigger_state(self, clear_display: bool = False):
-        buf_sz = self.get_buffer_capacity()
-        self._trig_n_pre = parse_pre_trigger_count(self.trig_pre_pct.get(), buf_sz)
-        self._trig_state = "ARMED"
-        self._trig_prev_val = None
-        self._trig_prev_raw = None
-        self._trig_post_rem = 0
-        self._trig_post_total = 0
-        self._trig_force_next = False
-        self._stage_x = deque(maxlen=buf_sz)
-        self._stage_y = deque(maxlen=buf_sz)
-        self._stage_trig_x = None
-        if clear_display:
-            self.x_data = deque(maxlen=buf_sz)
-            self.y_data = deque(maxlen=buf_sz)
-            self._trig_x = None
-            self._has_captured_frame = False
-        elif not self._has_captured_frame:
-            while len(self.y_data) > self._trig_n_pre:
-                self.x_data.popleft()
-                self.y_data.popleft()
-            self._trig_x = None
-
-        # If this tile is part of an 'Align Plots' group, arm aligned 'Free' follower plots in lockstep!
-        if self._plot_synced and hasattr(self.app, "sync_aligned_followers_on_arm"):
-            self.app.sync_aligned_followers_on_arm(self, self._trig_n_pre, self.trig_mode.get(), clear_display)
-
-    def _on_trig_mode_changed(self, _mode_choice=None):
-        mode = self.trig_mode.get()
-        self._follower_trig_active = False
-        self._trig_capture_cnt = 0
-        if mode == "Free":
-            self._trig_state = "IDLE"
-            self._trig_x = None
-            self._stage_x.clear()
-            self._stage_y.clear()
-            self._has_captured_frame = False
-            if self._plot_synced and hasattr(self.app, "release_aligned_followers"):
-                self.app.release_aligned_followers(self)
-        else:
-            lvl_ok, _, _, _ = self._get_parsed_trig_level()
-            is_streaming = self.auto_poll.get() or bool(getattr(self.app, "read_all_auto", None) and self.app.read_all_auto.get())
-            if lvl_ok and is_streaming:
-                self._arm_trigger_state(clear_display=(mode == "Single"))
-            else:
-                self._trig_state = "IDLE"
-        self._update_trig_ui_state()
-        if self.show_plot.get():
-            self.update_plot_visuals()
-
-    def _on_trig_param_changed(self, _choice=None, rearm_if_needed: bool = False):
-        if rearm_if_needed and self.trig_mode.get() in ("Single", "Normal"):
-            lvl_ok, _, _, _ = self._get_parsed_trig_level()
-            if lvl_ok and (self.auto_poll.get() or self._trig_state in ("ARMED", "CAPTURED")):
-                self._arm_trigger_state(clear_display=(self.trig_mode.get() == "Single" and self._trig_state == "CAPTURED"))
-        self._update_trig_ui_state()
-        if self.show_plot.get():
-            self.update_plot_visuals()
-
-    def _on_trig_arm_or_force_clicked(self):
-        mode = self.trig_mode.get()
-        if mode == "Free":
-            return
-        if not self.is_var_valid():
-            self.app.log_msg("[Trigger] Select a valid variable or 0x address before arming.")
-            return
-
-        # Clicking 'Force' while ARMED forces T=0 on the next incoming sample!
-        if self._trig_state == "ARMED" and (
-            self.auto_poll.get() or (hasattr(self.app, "read_all_auto") and self.app.read_all_auto.get())
-        ):
-            self._trig_force_next = True
-            self.lbl_trig_status.configure(text="⚡ Forcing T=0...", text_color="#FFB74D")
-            return
-
-        if not self.is_trig_src_valid():
-            self.app.log_msg(f"[Trigger] Invalid external Src '{self.trig_src.get().strip()}'.")
-            self._update_trig_ui_state()
-            return
-
-        lvl_ok, _, _, err_s = self._get_parsed_trig_level()
-        if not lvl_ok:
-            self.app.log_msg(f"[Trigger] {err_s}.")
-            self._update_trig_ui_state()
-            return
-
-        self._trig_capture_cnt = 0
-        self._arm_trigger_state(clear_display=True)
-        self._update_trig_ui_state()
-        if self.show_plot.get():
-            self.update_plot_visuals()
-
-        # Start polling automatically if neither widget Auto nor global Read All Auto is running!
-        global_auto = bool(hasattr(self.app, "read_all_auto") and self.app.read_all_auto.get())
-        if not self.auto_poll.get() and not global_auto:
-            if self._plot_synced and hasattr(self.app, "restart_aligned_group_for_trigger"):
-                self.app.restart_aligned_group_for_trigger(self)
-            else:
-                self.auto_poll.set(True)
-                self.toggle_poll()
-
-    def _update_trig_ui_state(self):
-        if not hasattr(self, "lbl_trig_status") or not self.lbl_trig_status.winfo_exists():
-            return
-        mode = self.trig_mode.get()
-        cond = self.trig_cond.get()
-
-        if mode == "Free":
-            self.src_bar.pack_forget()
-            self.mark_bar.pack(fill="x")
-            self.cmb_trig_cond.configure(state="disabled")
-            self.ent_trig_lvl.configure(state="disabled", border_color="#3E4C59")
-            self.cmb_trig_pre.configure(state="disabled")
-            self.btn_trig_arm.configure(text="Arm", state="disabled", fg_color="#37474F")
-            self.btn_mark_picker.configure(text=self._resolve_mark_display_title())
-            n_mk = len(self._overlay_marks)
-            if self._mark_source_spec == "none":
-                self.lbl_mark_hint.configure(text="No overlay trigger selected", text_color="#78909C")
-            elif n_mk == 0:
-                self.lbl_mark_hint.configure(text="Armed — waiting for source trigger", text_color="#CE93D8")
-            else:
-                last_m = self._overlay_marks[-1]
-                xp_s = f" @ X={last_m['x_pos']:.1f}" if last_m["x_pos"] is not None else ""
-                self.lbl_mark_hint.configure(
-                    text=f"▼ {n_mk} mark(s) (last: {last_m['label']}{xp_s})",
-                    text_color="#FF80AB",
-                )
-            if self._follower_trig_active:
-                st_txt = f"⛓ Linked ({self._trig_state})"
-                col = "#4DD0E1" if self._trig_state in ("ARMED", "POST") else "#69F0AE"
-                self.lbl_trig_status.configure(text=st_txt, text_color=col)
-            else:
-                self.lbl_trig_status.configure(text="Free-run", text_color="#78909C")
-            return
-
-        self.mark_bar.pack_forget()
-        self.src_bar.pack(fill="x")
-        src_valid = self.is_trig_src_valid()
-        if not self.has_external_trig_src():
-            self.ent_trig_src.configure(border_color="#3E4C59")
-            self.lbl_trig_src_hint.configure(text="Self (own plotted signal)", text_color="#78909C")
-        elif src_valid:
-            p_src = self.src_sym_ctrl.last_plan
-            _, vt_src = _infer_var_read_spec(self.trig_src.get().strip(), p_src, None)
-            loc_s = p_src.get("static_addr") or "ptr"
-            self.ent_trig_src.configure(border_color="#2E7D32")
-            self.lbl_trig_src_hint.configure(
-                text=f"✔ Ext [{vt_src} @ {loc_s}] (same-halt)",
-                text_color="#69F0AE",
-            )
-        else:
-            self.ent_trig_src.configure(border_color="#FF5252")
-            rsn = (self.src_sym_ctrl.validation_reason if self.src_sym_ctrl else "") or "Invalid symbol"
-            self.lbl_trig_src_hint.configure(text=f"✖ {self._clip_str(rsn, 38)}", text_color="#FF5252")
-
-        self.cmb_trig_cond.configure(state="normal")
-        self.cmb_trig_pre.configure(state="normal")
-        if cond == "Change (≠)":
-            self.ent_trig_lvl.configure(state="disabled", border_color="#3E4C59")
-            lvl_ok, err_s = True, ""
-        else:
-            self.ent_trig_lvl.configure(state="normal")
-            lvl_ok, _, _, err_s = self._get_parsed_trig_level()
-            self.ent_trig_lvl.configure(border_color="#2E7D32" if lvl_ok else "#FF5252")
-
-        if not src_valid:
-            self.btn_trig_arm.configure(text="Arm", state="disabled", fg_color="#37474F")
-            self.lbl_trig_status.configure(text="✖ Invalid Src", text_color="#FF5252")
-            return
-
-        if not lvl_ok:
-            self.btn_trig_arm.configure(text="Arm", state="disabled", fg_color="#37474F")
-            self.lbl_trig_status.configure(text=f"✖ {err_s}", text_color="#FF5252")
-            return
-
-        self.btn_trig_arm.configure(state="normal")
-        is_streaming = self.auto_poll.get() or bool(
-            hasattr(self.app, "read_all_auto") and self.app.read_all_auto.get()
-        )
-
-        if self._trig_state == "ARMED" and is_streaming:
-            self.btn_trig_arm.configure(text="Force", fg_color="#EF6C00", hover_color="#E65100")
-            use_live = (mode == "Single") or (not self._has_captured_frame)
-            cur_pre = len(self.y_data if use_live else self._stage_y)
-            n_pre = parse_pre_trigger_count(self.trig_pre_pct.get(), self.get_buffer_capacity())
-            pre_s = f"Pre {cur_pre}/{n_pre}" if n_pre > 0 else "0% Pre"
-            cnt_tag = f"#{self._trig_capture_cnt} • " if (mode == "Normal" and self._trig_capture_cnt > 0) else ""
-            self.lbl_trig_status.configure(
-                text=f"● {cnt_tag}ARMED ({pre_s}, {self._format_dt_tag()})",
-                text_color="#FFD740",
-            )
-        elif self._trig_state == "POST":
-            self.btn_trig_arm.configure(text="Re-Arm", fg_color="#00838F", hover_color="#006064")
-            done_n = max(0, self._trig_post_total - self._trig_post_rem)
-            self.lbl_trig_status.configure(
-                text=f"⚡ TRIG'D (Post {done_n}/{self._trig_post_total})",
-                text_color="#4DD0E1",
-            )
-        elif self._trig_state == "CAPTURED":
-            self.btn_trig_arm.configure(text="Re-Arm", fg_color="#00838F", hover_color="#006064")
-            tx_s = f" @ X={self._trig_x}" if self._trig_x is not None else ""
-            self.lbl_trig_status.configure(
-                text=f"✔ CAPTURED{tx_s} ({self._format_dt_tag()})",
-                text_color="#00E676",
-            )
-        else:
-            self.btn_trig_arm.configure(text="Arm", fg_color="#00838F", hover_color="#006064")
-            self.lbl_trig_status.configure(text="Idle (click Arm)", text_color="#90A4AE")
-
-    def _complete_trigger_capture(self, use_live: bool):
-        buf_sz = self.get_buffer_capacity()
-        self._trig_capture_cnt += 1
-        self._has_captured_frame = True
-        if not use_live:
-            self.x_data = deque(self._stage_x, maxlen=buf_sz)
-            self.y_data = deque(self._stage_y, maxlen=buf_sz)
-            self._trig_x = self._stage_trig_x
-
-        mode = self.trig_mode.get()
-        self._last_tick_event = ("CAPTURED", mode)
-
-        if mode == "Single":
-            self._trig_state = "CAPTURED"
-            if self.auto_poll.get() and not self._plot_synced:
-                self.auto_poll.set(False)
-                self.cancel_poll_timer()
-            self.app.log_msg(
-                f"[Trigger] Single capture complete on '{self.var_name.get().strip()}' "
-                f"({len(self.y_data)} samples, T=0 @ X={self._trig_x}, {self._format_dt_tag()})."
-            )
-        else:
-            # Normal mode: keep captured trace frozen on display and immediately stage next trigger!
-            self._stage_x = deque(maxlen=buf_sz)
-            self._stage_y = deque(maxlen=buf_sz)
-            self._stage_trig_x = None
-            self._trig_prev_val = None
-            self._trig_prev_raw = None
-            self._trig_force_next = False
-            self._trig_state = "ARMED"
-
-        self._update_trig_ui_state()
-        if self.show_plot.get():
-            self.update_plot_visuals()
-
-    # --- FOLLOWER HOOKS FOR MULTI-PLOT 'ALIGN PLOTS' CROSS-TRIGGERING ---
-    def _follower_sync_arm(self, n_pre: int, master_mode: str, clear_display: bool, start_x: int):
-        buf_sz = self.get_buffer_capacity()
-        self._follower_trig_active = True
-        self._follower_mode = master_mode
-        self._trig_n_pre = n_pre
-        self._trig_state = "ARMED"
-        self._stage_x = deque(maxlen=buf_sz)
-        self._stage_y = deque(maxlen=buf_sz)
-        self._stage_trig_x = None
-        self._sample_idx = start_x
-        if clear_display:
-            self.x_data = deque(maxlen=buf_sz)
-            self.y_data = deque(maxlen=buf_sz)
-            self._trig_x = None
-            self._has_captured_frame = False
-        self._update_trig_ui_state()
-        if self.show_plot.get():
-            self.update_plot_visuals()
-
-    def _follower_sync_release(self):
-        self._follower_trig_active = False
-        self._trig_state = "IDLE"
-        self._trig_x = None
-        self._stage_x.clear()
-        self._stage_y.clear()
-        self._has_captured_frame = False
-        self._update_trig_ui_state()
-        if self.show_plot.get():
-            self.update_plot_visuals()
-
-    def _follower_sync_fire(self, trig_x: int, post_total: int):
-        if not self._follower_trig_active:
-            return
-        use_live = (self._follower_mode == "Single") or (not self._has_captured_frame)
-        if use_live:
-            self._trig_x = trig_x
-        else:
-            self._stage_trig_x = trig_x
-        self._trig_post_total = post_total
-        self._trig_post_rem = post_total
-        if post_total == 0:
-            self._follower_sync_complete()
-        else:
-            self._trig_state = "POST"
-            self._update_trig_ui_state()
-            if use_live and self.show_plot.get():
-                self.update_plot_visuals()
-
-    def _follower_sync_complete(self):
-        if not self._follower_trig_active:
-            return
-        buf_sz = self.get_buffer_capacity()
-        use_live = (self._follower_mode == "Single") or (not self._has_captured_frame)
-        self._has_captured_frame = True
-        if not use_live:
-            self.x_data = deque(self._stage_x, maxlen=buf_sz)
-            self.y_data = deque(self._stage_y, maxlen=buf_sz)
-            self._trig_x = self._stage_trig_x
-        if self._follower_mode == "Single":
-            self._trig_state = "CAPTURED"
-        else:
-            self._stage_x = deque(maxlen=buf_sz)
-            self._stage_y = deque(maxlen=buf_sz)
-            self._stage_trig_x = None
-            self._trig_state = "ARMED"
-        self._update_trig_ui_state()
-        if self.show_plot.get():
-            self.update_plot_visuals()
-
-    def _ingest_plot_sample(self, numeric_val: float, raw_val: int = None, ext_trig_sample=None):
-        now_ts = time.monotonic()
-        if self._last_sample_ts is not None:
-            dt = (now_ts - self._last_sample_ts) * 1000.0
-            if 5.0 <= dt <= 60000.0:
-                self._avg_dt_ms = dt if self._avg_dt_ms is None else (0.7 * self._avg_dt_ms + 0.3 * dt)
-        self._last_sample_ts = now_ts
-        self._last_tick_event = None
-
-        buf_sz = self.get_buffer_capacity()
-        if self._x_timestamps.maxlen != buf_sz:
-            self._x_timestamps = deque(self._x_timestamps, maxlen=buf_sz)
-        mode = self.trig_mode.get()
-
-        # 1. Standard Free-Running Strip Chart (with optional external overlay markers!)
-        if mode == "Free" and not self._follower_trig_active:
-            self._trig_x = None
-            cur_x = self._sample_idx
-            self.x_data.append(cur_x)
-            self.y_data.append(numeric_val)
-            self._x_timestamps.append(now_ts)
-            self._sample_idx += 1
-            self._refine_and_prune_overlay_marks(cur_x, now_ts)
-            if self._overlay_marks:
-                self._update_trig_ui_state()
-            if self.show_plot.get():
-                self.update_plot_visuals()
-            return
-
-        # 2. Aligned Follower Plot driven by a Trigger Master in 'Align Plots'
-        if mode == "Free" and self._follower_trig_active:
-            if self._trig_state == "CAPTURED":
-                return
-            use_live = (self._follower_mode == "Single") or (not self._has_captured_frame)
-            tx, ty = (self.x_data, self.y_data) if use_live else (self._stage_x, self._stage_y)
-            sample_x = self._sample_idx
-            self._sample_idx += 1
-            if self._trig_state == "ARMED":
-                if self._trig_n_pre > 0:
-                    tx.append(sample_x)
-                    ty.append(numeric_val)
-                    # Leave +1 slot temporarily so if master fires on this exact tick, T=0 sample is kept!
-                    while len(ty) > (self._trig_n_pre + 1):
-                        tx.popleft()
-                        ty.popleft()
-                else:
-                    tx.clear()
-                    ty.clear()
-                    tx.append(sample_x)
-                    ty.append(numeric_val)
-                if use_live and self.show_plot.get():
-                    self.update_plot_visuals()
-            elif self._trig_state == "POST":
-                tx.append(sample_x)
-                ty.append(numeric_val)
-                self._trig_post_rem = max(0, self._trig_post_rem - 1)
-                if use_live and self.show_plot.get():
-                    self.update_plot_visuals()
-            return
-
-        # 3. Active Trigger Master ('Single' or 'Normal')
-        if self._trig_state == "CAPTURED":
-            return
-
-        lvl_ok, lvl_f, lvl_mask, _ = self._get_parsed_trig_level()
-        if not lvl_ok:
-            return
-
-        if self._trig_state == "IDLE":
-            self._arm_trigger_state(clear_display=(mode == "Single"))
-
-        n_pre = parse_pre_trigger_count(self.trig_pre_pct.get(), buf_sz)
-        self._trig_n_pre = n_pre
-        use_live = (mode == "Single") or (not self._has_captured_frame)
-        tx, ty = (self.x_data, self.y_data) if use_live else (self._stage_x, self._stage_y)
-        sample_x = self._sample_idx
-        self._sample_idx += 1
-
-        if self._trig_state == "ARMED":
-            cond = self.trig_cond.get()
-            if self.has_external_trig_src():
-                if ext_trig_sample is not None:
-                    eval_val, eval_raw = ext_trig_sample
-                else:
-                    eval_val, eval_raw = float("nan"), None
-            else:
-                eval_val, eval_raw = numeric_val, raw_val
-
-            fired = bool(self._trig_force_next) or evaluate_sample_trigger(
-                cond=cond,
-                curr_val=eval_val,
-                curr_raw=eval_raw,
-                prev_val=self._trig_prev_val,
-                prev_raw=self._trig_prev_raw,
-                level_float=lvl_f,
-                level_mask=lvl_mask,
-            )
-            if eval_val is not None and not math.isnan(eval_val):
-                self._trig_prev_val = eval_val
-                self._trig_prev_raw = eval_raw
-
-            if not fired:
-                if n_pre > 0:
-                    tx.append(sample_x)
-                    ty.append(numeric_val)
-                    while len(ty) > n_pre:
-                        tx.popleft()
-                        ty.popleft()
-                else:
-                    tx.clear()
-                    ty.clear()
-                self._update_trig_ui_state()
-                if use_live and self.show_plot.get():
-                    self.update_plot_visuals()
-                return
-
-            # Trigger FIRED at sample_x!
-            self._trig_force_next = False
-            while len(ty) > n_pre:
-                tx.popleft()
-                ty.popleft()
-            tx.append(sample_x)
-            ty.append(numeric_val)
-
-            post_total = max(0, buf_sz - n_pre - 1)
-            self._trig_post_total = post_total
-            self._trig_post_rem = post_total
-            if use_live:
-                self._trig_x = sample_x
-            else:
-                self._stage_trig_x = sample_x
-            self._last_tick_event = ("FIRED", sample_x, post_total)
-
-            # Broadcast trigger event to any Free-running plots subscribed via 'Mark:'
-            if hasattr(self.app, "notify_trigger_event"):
-                own_nm = self.var_name.get().strip() or "ReadVar"
-                src_nm = self.trig_src.get().strip() if self.has_external_trig_src() else ""
-                ev_lbl = f"{own_nm}[{src_nm}]" if src_nm else own_nm
-                self.app.notify_trigger_event(self, ev_lbl, timestamp=now_ts)
-
-            if post_total == 0:
-                self._complete_trigger_capture(use_live)
-            else:
-                self._trig_state = "POST"
-                self._update_trig_ui_state()
-                if use_live and self.show_plot.get():
-                    self.update_plot_visuals()
-            return
-
-        if self._trig_state == "POST":
-            tx.append(sample_x)
-            ty.append(numeric_val)
-            self._trig_post_rem = max(0, self._trig_post_rem - 1)
-            if self._trig_post_rem == 0:
-                self._complete_trigger_capture(use_live)
-            else:
-                self._update_trig_ui_state()
-                if use_live and self.show_plot.get():
-                    self.update_plot_visuals()
 
     def show_special_status(self, label_txt: str, color: str = "#FFB74D", from_sync_tick: bool = False):
         if not self.winfo_exists():
@@ -2239,7 +1099,10 @@ class ReadMonitor(BaseWidget):
                             else:
                                 state = ocd.send("[target current] curstate")
                                 if "halted" in state:
-                                    if not (hasattr(self.app, "has_armed_conditional_bp") and self.app.has_armed_conditional_bp()):
+                                    if not (
+                                        hasattr(self.app, "has_armed_conditional_bp")
+                                        and self.app.has_armed_conditional_bp()
+                                    ):
                                         self.after(0, self.app.disable_all_auto_poll)
                                     read_output = _do_planned_read()
                                 else:
@@ -2459,7 +1322,11 @@ class ReadMonitor(BaseWidget):
         if in_scope_mode and tx is not None and (idx_min <= tx <= idx_max):
             v_lo, v_hi = val_bounds
             span_v = v_hi - v_lo
-            t0_lbl = f"▼ T=0 ({self._clip_str(self.trig_src.get().strip(), 14)})" if self.has_external_trig_src() else "▼ T=0"
+            t0_lbl = (
+                f"▼ T=0 ({self._clip_str(self.trig_src.get().strip(), 14)})"
+                if self.has_external_trig_src()
+                else "▼ T=0"
+            )
             self.trig_marker_txt.set_text(t0_lbl)
             if is_vert:
                 self.trig_pos_line.set_xdata([v_lo, v_hi])
@@ -2624,17 +1491,6 @@ class ReadMonitor(BaseWidget):
         if state.get("auto_poll", False) and self.is_var_valid():
             self.auto_poll.set(True)
             self.toggle_poll()
-
-    def _serialize_mark_source(self) -> str:
-        if self._mark_source_spec in ("none", "*ALL*"):
-            return self._mark_source_spec
-        w = self._mark_source_widget
-        if w is not None and w.winfo_exists():
-            if hasattr(w, "var_name"):
-                return f"var:{w.var_name.get().strip()}"
-            if hasattr(w, "get_current_target_key"):
-                return f"bp:{w.get_current_target_key()}"
-        return self._mark_source_spec
 
     def destroy(self):
         self.cancel_poll_timer()
