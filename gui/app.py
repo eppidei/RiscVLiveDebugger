@@ -19,8 +19,6 @@ matplotlib.use("TkAgg")
 from core.ocd_backend import (
     AUTO_HART_LABEL,
     DEFAULT_SOFTCONSOLE_GCC_BIN,
-    get_requested_target_hart,
-    normalize_hart_spec,
     set_hart_event_callback,
     set_requested_target_hart,
     stop_openocd_console,
@@ -214,6 +212,7 @@ class ModernOpenOCD_GUI(
         self.ocd_jtag_speed = ctk.StringVar(value="Default (.cfg)")
 
         self.DEFAULT_HART_CHOICES = [AUTO_HART_LABEL, "hart0", "hart1", "hart2", "hart3", "hart4"]
+        set_requested_target_hart("auto")
         self.target_hart_var = ctk.StringVar(value=AUTO_HART_LABEL)
         self._known_ocd_targets = []
         self._last_hart_evt = None
@@ -1168,7 +1167,7 @@ class ModernOpenOCD_GUI(
 
     # --- PERSISTENT LAST-SESSION MENU CONFIGURATION ---
     def _load_session_config(self) -> bool:
-        """Restores OpenOCD exe, cfg, extra args, JTAG speed, target hart, objcopy & poll period from last session."""
+        """Restores OpenOCD exe, cfg, extra args, JTAG speed, objcopy & poll period from last session (TARGET HART always starts at Auto)."""
         if not os.path.isfile(SESSION_CONFIG_PATH):
             return False
         self._loading_session_cfg = True
@@ -1182,7 +1181,6 @@ class ModernOpenOCD_GUI(
             cfg_p = str(data.get("ocd_cfg_path") or "").strip()
             extra_s = str(data.get("extra_ocd_cmds") or "").strip()
             spd_s = str(data.get("jtag_speed") or "").strip()
-            hart_s = str(data.get("target_hart") or "").strip()
             objcopy_s = str(data.get("objcopy_path") or "").strip()
             iv_s = str(data.get("read_all_interval") or "").strip()
             rst_mode_s = str(data.get("reset_mode") or "").strip()
@@ -1209,18 +1207,11 @@ class ModernOpenOCD_GUI(
                         merged_prof[k] = saved_prof[k]
                 self.launch_profile = merged_prof
 
-            if hart_s:
-                norm_hart = normalize_hart_spec(hart_s)
-                set_requested_target_hart(norm_hart)
-                if norm_hart == "auto":
-                    self._set_hart_combo_display(AUTO_HART_LABEL)
-                else:
-                    cur_vals = list(self.DEFAULT_HART_CHOICES)
-                    if hart_s not in cur_vals:
-                        cur_vals.insert(1, hart_s)
-                        self.hart_combo.configure(values=cur_vals)
-                    self._set_hart_combo_display(hart_s)
-                self._set_hart_badge_offline(connecting=False)
+            # Always start TARGET HART at Auto (OCD Current) with clean default choices
+            set_requested_target_hart("auto")
+            self.hart_combo.configure(values=self.DEFAULT_HART_CHOICES)
+            self._set_hart_combo_display(AUTO_HART_LABEL)
+            self._set_hart_badge_offline(connecting=False)
 
             self._refresh_cfg_smp_hint()
             self._refresh_launch_btn_badge()
@@ -1230,7 +1221,6 @@ class ModernOpenOCD_GUI(
                 or cfg_p
                 or extra_s
                 or (spd_s and spd_s != "Default (.cfg)")
-                or (hart_s and normalize_hart_spec(hart_s) != "auto")
                 or self.launch_profile.get("launch_name")
             )
         except Exception as exc:
@@ -1251,15 +1241,9 @@ class ModernOpenOCD_GUI(
                 return
             self._schedule_save_session_config()
 
-        def _on_hart_var_changed(*_args):
-            if self._loading_session_cfg or self._suppress_hart_cb:
-                return
-            self._schedule_save_session_config()
-
         self.ocd_exe_path.trace_add("write", _on_var_changed)
         self.ocd_cfg_path.trace_add("write", _on_cfg_var_changed)
         self.ocd_jtag_speed.trace_add("write", _on_var_changed)
-        self.target_hart_var.trace_add("write", _on_hart_var_changed)
         self.read_all_interval.trace_add("write", _on_var_changed)
         self.reset_mode_var.trace_add("write", _on_var_changed)
 
@@ -1287,19 +1271,11 @@ class ModernOpenOCD_GUI(
                 pass
             self._session_save_timer = None
 
-        req_hart = get_requested_target_hart()
-        if req_hart == "auto":
-            hart_to_save = AUTO_HART_LABEL
-        else:
-            typed_hart = self.target_hart_var.get().strip()
-            hart_to_save = typed_hart if (typed_hart and normalize_hart_spec(typed_hart) != "auto") else req_hart
-
         payload = {
             "ocd_exe_path": self.ocd_exe_path.get().strip(),
             "ocd_cfg_path": self.ocd_cfg_path.get().strip(),
             "extra_ocd_cmds": self.get_ocd_extra_cmds(),
             "jtag_speed": self.ocd_jtag_speed.get().strip() or "Default (.cfg)",
-            "target_hart": hart_to_save,
             "objcopy_path": self.get_objcopy_input_path(),
             "read_all_interval": self.read_all_interval.get().strip() or "1000",
             "reset_mode": self.reset_mode_var.get().strip() or RESET_MODE_RESTART_ALL_HARTS,

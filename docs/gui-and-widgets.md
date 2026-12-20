@@ -25,7 +25,7 @@ Controls are organized into seven labeled capsules across three compact top bars
 4. **Footer — Optional Diagnostic Logger (`Debug Log` | `Standard` / `Verbose TCL` | `Open Log`):** Right-aligned footer controls (`OFF` by default for zero polling overhead) to toggle timestamped session logging into `./logs/ocd_debug_*.log`, switch verbosity on the fly, and open the active `.log` file in your system editor.
 
 ### Automatic Last-Session Menu Persistence (`.gui_session.json`)
-Your OpenOCD `Exe:`, `CFG:`, `Extra Cmds:`, `JTAG Clock:`, `TARGET HART`, `Objcopy / Bin:` path, `Read All` interval (`ms`), selected `RESET` mode, and `⚙ .launch` profile settings are saved automatically to a git-ignored `.gui_session.json` file whenever modified, when OpenOCD starts, and on window close—and restored on the next launch (seeding `Browse` dialogs to your last-used directories). For hardware safety, `Target Mode` always starts in passive **`Attach (Running)`**, and **`ELF64 (.bin)`** / **`Read All Auto`** always start **`OFF`**.
+Your OpenOCD `Exe:`, `CFG:`, `Extra Cmds:`, `JTAG Clock:`, `Objcopy / Bin:` path, `Read All` interval (`ms`), selected `RESET` mode, and `⚙ .launch` profile settings are saved automatically to a git-ignored `.gui_session.json` file whenever modified, when OpenOCD starts, and on window close—and restored on the next launch (seeding `Browse` dialogs to your last-used directories). For hardware safety and target neutrality, `TARGET HART` always starts at **`Auto (OCD Current)`**, `Target Mode` always starts in passive **`Attach (Running)`**, and **`ELF64 (.bin)`** / **`Read All Auto`** always start **`OFF`**.
 
 ---
 
