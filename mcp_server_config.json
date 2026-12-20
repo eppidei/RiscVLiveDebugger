@@ -28,7 +28,7 @@
   },
 
   "write_policy": {
-    "writes_enabled": true,
+    "writes_enabled": false,
     "require_allowlist": false,
     "allowed_symbols": [],
     "denied_symbols": ["safety_*", "fault_*"],

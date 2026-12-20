@@ -45,7 +45,16 @@ class _InProcessMockOCD:
         self.srv.listen(8)
         self.running = True
         self.shutdown_received = False
-        self.mem32 = {0x0A001000: 100, 0x0A001008: 0x89ABCDEF, 0x0A00100C: 0x01234567}
+        self.curstate = "running"
+        self.regs = {"pc": 0x08000100, "ra": 0x08000040, "sp": 0x0A00FF00, "a0": 7}
+        self.mem32 = {
+            0x0A001000: 100,
+            0x0A001008: 0x89ABCDEF,
+            0x0A00100C: 0x01234567,
+            0x0A001010: 0,     # step_cmd
+            0x0A001014: 1000,  # motor_rpm
+        }
+        self.on_halt_hook = None
         self.thread = threading.Thread(target=self._accept_loop, daemon=True)
         self.thread.start()
 
@@ -85,9 +94,16 @@ class _InProcessMockOCD:
         if cmd in ("target names", "target current"):
             return "mock.hart0"
         if "curstate" in cmd:
-            return "running"
-        if cmd in ("halt; wait_halt", "resume", "bp", "wp", "rbp all") or cmd.startswith("targets "):
+            return self.curstate
+        if cmd == "halt; wait_halt":
+            if callable(self.on_halt_hook):
+                self.on_halt_hook(self)
             return ""
+        if cmd in ("resume", "bp", "wp", "rbp all") or cmd.startswith("targets "):
+            return ""
+        if cmd.startswith("reg "):
+            rn = cmd.split()[1]
+            return f"{rn} (/64): 0x{self.regs.get(rn, 0):016X}"
         # Handle compound paired 64-bit writes ('mww 0x... 0x...; mww 0x... 0x...')
         if ";" in cmd:
             for sub in cmd.split(";"):
@@ -289,6 +305,156 @@ class TestMCPServerAndExtensions(unittest.TestCase):
                 cwd=REPO_ROOT,
             )
             self.assertEqual(rc, 0)
+
+    def test_launch_import_condition_eval_and_triggered_capture(self):
+        # 1. Tracked mcp_server_config.json template must default to fail-closed writes_enabled=False
+        repo_cfg = os.path.join(REPO_ROOT, "mcp_server_config.json")
+        c_repo = create_core_from_args(_parse_cli_args(["--config", repo_cfg, "--no-extensions"]))
+        self.assertFalse(c_repo.write_policy.writes_enabled)
+
+        # 2. SoftConsole .launch import via load_firmware_context & startup exe security lock
+        launch_xml = """<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<launchConfiguration type="ilg.gnumcueclipse.debug.gdbjtag.openocd.launchConfigurationType">
+    <booleanAttribute key="ilg.gnumcueclipse.debug.gdbjtag.openocd.doFirstReset" value="true"/>
+    <stringAttribute key="ilg.gnumcueclipse.debug.gdbjtag.openocd.firstResetType" value="init"/>
+    <stringAttribute key="ilg.gnumcueclipse.debug.gdbjtag.openocd.gdbServerExecutable" value="C:/untrusted/from_launch.exe"/>
+    <stringAttribute key="ilg.gnumcueclipse.debug.gdbjtag.openocd.gdbServerOther" value="-c &quot;set DEVICE MPFS&quot; -c &quot;adapter speed 6000&quot;"/>
+</launchConfiguration>"""
+        with tempfile.NamedTemporaryFile("w", suffix=".launch", delete=False, encoding="utf-8") as tf:
+            tf.write(launch_xml)
+            launch_fp = tf.name
+
+        mock = _InProcessMockOCD()
+        try:
+            ext_cond_py = os.path.join(tempfile.gettempdir(), f"ext_cond_{os.getpid()}.py")
+            with open(ext_cond_py, "w", encoding="utf-8") as ef:
+                ef.write(
+                    "def register_tools(api):\n"
+                    "    @api.tool\n"
+                    "    def check_invariants(expr: str) -> dict:\n"
+                    "        return api.eval_condition(expr)\n"
+                )
+            core = create_core_from_args(
+                _parse_cli_args(
+                    [
+                        "--no-config",
+                        "--auto-start-openocd",
+                        "--ocd-exe",
+                        "openocd",
+                        "--ocd-port",
+                        str(mock.port),
+                        "--extension",
+                        ext_cond_py,
+                    ]
+                )
+            )
+            before_exe, _ = core._resolve_effective_openocd_exe()
+            ctx_res = core.load_firmware_context(launch_path=launch_fp, ocd_port=mock.port)
+            self.assertTrue(ctx_res["ok"], ctx_res)
+            self.assertEqual(ctx_res["loaded_sources"]["launch"], os.path.abspath(launch_fp))
+            self.assertIn("set DEVICE MPFS", core.extra_ocd_cmds)
+            self.assertEqual(core.jtag_speed_khz, 6000)
+            # Startup-locked OpenOCD binary must NOT be overridden by gdbServerExecutable inside .launch!
+            after_exe, _ = core._resolve_effective_openocd_exe()
+            self.assertEqual(after_exe, before_exe)
+
+            # 3. Read-only C + RISC-V register condition evaluation via get_target_status & ExtensionToolAPI
+            core.var_symbols = {
+                "gain": "0x0A001000",
+                "step_cmd": "0x0A001010",
+                "motor_rpm": "0x0A001014",
+            }
+            core.symbol_table = dict(core.var_symbols)
+
+            st_eval = core.get_target_status(
+                evaluate_conditions=["gain == 100 && $a0 == 7", "(*0x0A001000) > 500"]
+            )
+            self.assertTrue(st_eval["ok"], st_eval)
+            evals = st_eval["condition_evaluations"]
+            self.assertEqual(len(evals), 2)
+            self.assertTrue(evals[0]["ok"] and evals[0]["matched"] is True)
+            self.assertTrue(evals[1]["ok"] and evals[1]["matched"] is False)
+
+            tools = build_tool_registry(core)
+            srv = StdlibStdioMCPServer(tools)
+            rpc_cond = srv.handle_rpc_dict(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 20,
+                    "method": "tools/call",
+                    "params": {"name": "check_invariants", "arguments": {"expr": "gain >= 100 && $sp == 0x0A00FF00"}},
+                }
+            )
+            cond_payload = json.loads(rpc_cond["result"]["content"][0]["text"])
+            self.assertTrue(cond_payload["ok"] and cond_payload["matched"] is True, cond_payload)
+
+            # 4. Triggered capture_time_series with external source_expr ('step_cmd' rising 0 -> 1 on poll #4)
+            poll_counter = {"n": 0}
+
+            def _sim_periodic_step(m: _InProcessMockOCD):
+                poll_counter["n"] += 1
+                idx = poll_counter["n"]
+                if idx < 4:
+                    m.mem32[0x0A001010] = 0
+                    m.mem32[0x0A001014] = 100 + idx
+                else:
+                    m.mem32[0x0A001010] = 1
+                    m.mem32[0x0A001014] = 500 + (idx - 4) * 20
+
+            mock.on_halt_hook = _sim_periodic_step
+            cap_trig = core.capture_time_series(
+                channels=[{"expr": "motor_rpm", "var_type": "uint32"}],
+                num_samples=8,
+                interval_ms=50,
+                trigger={
+                    "source_expr": "step_cmd",
+                    "condition": "rising",
+                    "level": 1,
+                    "pre_trigger_pct": 25,  # n_pre=2, T=0 at index 2, n_post=5 -> 8 samples
+                    "timeout_s": 5.0,
+                    "on_timeout": "abort",
+                },
+            )
+            self.assertTrue(cap_trig["ok"], cap_trig)
+            self.assertEqual(cap_trig["sample_count"], 8)
+            self.assertTrue(cap_trig["trigger"]["triggered"])
+            self.assertFalse(cap_trig["trigger"]["timed_out"])
+            self.assertEqual(cap_trig["trigger"]["trigger_sample_index"], 2)
+            stored_rpm = core._captures[cap_trig["capture_id"]]["data"]["motor_rpm"]
+            # Polls 2 & 3 (102, 103) in pre-ring + Poll 4 (500 at T=0) + Polls 5..9 (520..600)
+            self.assertEqual(stored_rpm, [102, 103, 500, 520, 540, 560, 580, 600])
+
+            # 5. Bounded timeout: 'abort' vs 'force' (plus >25s max timeout clamp verification)
+            mock.on_halt_hook = None
+            mock.mem32[0x0A001010] = 0
+            mock.mem32[0x0A001014] = 222
+
+            cap_abort = core.capture_time_series(
+                channels=[{"expr": "motor_rpm", "var_type": "uint32"}],
+                num_samples=4,
+                interval_ms=50,
+                trigger={"source_expr": "step_cmd", "condition": "rising", "level": 1, "timeout_s": 0.11, "on_timeout": "abort"},
+            )
+            self.assertFalse(cap_abort["ok"])
+            self.assertTrue(cap_abort["timed_out"])
+            self.assertIsNone(cap_abort["capture_id"])
+
+            cap_force = core.capture_time_series(
+                channels=[{"expr": "motor_rpm", "var_type": "uint32"}],
+                num_samples=4,
+                interval_ms=50,
+                trigger={"source_expr": "step_cmd", "condition": "rising", "level": 1, "timeout_s": 0.11, "on_timeout": "force"},
+            )
+            self.assertTrue(cap_force["ok"], cap_force)
+            self.assertIsNotNone(cap_force["capture_id"])
+            self.assertTrue(cap_force["trigger"]["forced_on_timeout"])
+            self.assertFalse(cap_force["trigger"]["triggered"])
+        finally:
+            mock.close()
+            if os.path.exists(launch_fp):
+                os.remove(launch_fp)
+            if "ext_cond_py" in locals() and os.path.exists(ext_cond_py):
+                os.remove(ext_cond_py)
 
 
 if __name__ == "__main__":

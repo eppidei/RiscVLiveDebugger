@@ -26,6 +26,58 @@ EDGE_CONDITIONS = frozenset({"Rising ↗", "Falling ↘", "Either ⇅", "Change 
 BITMASK_CONDITIONS = frozenset({"Bit Set (&)", "Bit Rise (&↗)"})
 LEVEL_LINE_CONDITIONS = frozenset({"Rising ↗", "Falling ↘", "Either ⇅", "Above (>)", "Below (<)", "Equal (==)"})
 
+_COND_ALIAS_MAP = {
+    "rising": "Rising ↗",
+    "rise": "Rising ↗",
+    "rising_edge": "Rising ↗",
+    "rising ↗": "Rising ↗",
+    "falling": "Falling ↘",
+    "fall": "Falling ↘",
+    "falling_edge": "Falling ↘",
+    "falling ↘": "Falling ↘",
+    "either": "Either ⇅",
+    "both": "Either ⇅",
+    "any_edge": "Either ⇅",
+    "either ⇅": "Either ⇅",
+    "above": "Above (>)",
+    "gt": "Above (>)",
+    ">": "Above (>)",
+    "above (>)": "Above (>)",
+    "below": "Below (<)",
+    "lt": "Below (<)",
+    "<": "Below (<)",
+    "below (<)": "Below (<)",
+    "equal": "Equal (==)",
+    "eq": "Equal (==)",
+    "==": "Equal (==)",
+    "equal (==)": "Equal (==)",
+    "change": "Change (≠)",
+    "changed": "Change (≠)",
+    "neq": "Change (≠)",
+    "!=": "Change (≠)",
+    "≠": "Change (≠)",
+    "change (≠)": "Change (≠)",
+    "bit_set": "Bit Set (&)",
+    "bitset": "Bit Set (&)",
+    "mask_set": "Bit Set (&)",
+    "&": "Bit Set (&)",
+    "bit set (&)": "Bit Set (&)",
+    "bit_rise": "Bit Rise (&↗)",
+    "bitrise": "Bit Rise (&↗)",
+    "mask_rise": "Bit Rise (&↗)",
+    "&rising": "Bit Rise (&↗)",
+    "&↗": "Bit Rise (&↗)",
+    "bit rise (&↗)": "Bit Rise (&↗)",
+}
+
+
+def normalize_trigger_condition(raw_cond: Optional[str]) -> Optional[str]:
+    """Normalizes ASCII/MCP aliases (e.g. 'rising', 'bit_set', '!=') or GUI labels to canonical TRIG_CONDITIONS."""
+    if raw_cond is None:
+        return "Rising ↗"
+    key = str(raw_cond).strip().lower()
+    return _COND_ALIAS_MAP.get(key)
+
 
 def parse_trigger_level(raw_text: str, cond: str) -> Tuple[bool, Optional[float], Optional[int], str]:
     """

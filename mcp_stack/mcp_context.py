@@ -55,7 +55,10 @@ from core.ocd_backend import (
     stop_openocd_console,
     wait_for_openocd_ready,
 )
-from core.softconsole_launch import _discover_softconsole_openocd_exe
+from core.softconsole_launch import (
+    _discover_softconsole_openocd_exe,
+    parse_softconsole_launch_file,
+)
 from mcp_stack.mcp_support import (
     C_KEYWORDS,
     WritePolicy,
@@ -94,6 +97,9 @@ class DebuggerContextBase:
         self.extra_ocd_cmds: str = ""
         self.jtag_speed_khz: Optional[int] = None
         self.source_roots: List[str] = []
+        self.launch_path: Optional[str] = None
+        self.launch_profile: Optional[Dict[str, Any]] = None
+        self.launch_notes: List[str] = []
 
         # Opt-in headless OpenOCD lifecycle ownership (strictly controlled at server startup)
         self.auto_start_openocd: bool = bool(auto_start_openocd)
@@ -153,10 +159,10 @@ class DebuggerContextBase:
                     source_roots=snap.get("source_roots") or None,
                     ocd_host=snap.get("ocd_host"),
                     ocd_port=snap.get("ocd_port"),
-                    target_hart=snap.get("target_hart"),
                     extra_ocd_cmds=snap.get("extra_ocd_cmds"),
                     jtag_speed_khz=snap.get("jtag_speed_khz"),
                     ocd_exe_path=snap.get("ocd_exe_path"),
+                    launch_path=snap.get("launch_path"),
                 )
             except Exception as e:
                 log_stderr(f"Ignored context snapshot '{snap_candidate}': {e}")
@@ -1033,8 +1039,43 @@ class DebuggerContextBase:
         extra_ocd_cmds: Optional[str] = None,
         jtag_speed_khz: Optional[Union[int, str]] = None,
         ocd_exe_path: Optional[str] = None,
+        launch_path: Optional[str] = None,
     ) -> Dict[str, Any]:
         try:
+            if launch_path is not None and str(launch_path).strip():
+                lp_clean = os.path.abspath(os.path.expandvars(os.path.expanduser(str(launch_path).strip())))
+                if not os.path.isfile(lp_clean):
+                    return {"ok": False, "error": f"launch_path not found: {lp_clean!r}"}
+                parsed_launch = parse_softconsole_launch_file(lp_clean, current_ocd_exe=self.ocd_exe_path or "")
+                if not parsed_launch.get("ok"):
+                    return {
+                        "ok": False,
+                        "error": parsed_launch.get("error") or f"Failed parsing SoftConsole .launch: {lp_clean!r}",
+                    }
+                self.launch_path = parsed_launch["launch_filepath"]
+                self.launch_profile = parsed_launch.get("profile")
+                self.launch_notes = list(parsed_launch.get("notes") or [])
+
+                if ocd_cfg_path is None and parsed_launch.get("ocd_cfg_path") and os.path.isfile(parsed_launch["ocd_cfg_path"]):
+                    ocd_cfg_path = parsed_launch["ocd_cfg_path"]
+                if extra_ocd_cmds is None and parsed_launch.get("extra_ocd_cmds"):
+                    extra_ocd_cmds = parsed_launch["extra_ocd_cmds"]
+                if jtag_speed_khz is None and parsed_launch.get("jtag_speed_khz") is not None:
+                    jtag_speed_khz = parsed_launch["jtag_speed_khz"]
+                if ocd_port is None and parsed_launch.get("tcl_port"):
+                    ocd_port = int(parsed_launch["tcl_port"])
+                if elf_path is None and parsed_launch.get("elf_exists") and parsed_launch.get("elf_path"):
+                    elf_path = parsed_launch["elf_path"]
+                if (
+                    ocd_exe_path is None
+                    and not self.auto_start_openocd
+                    and not self.ocd_exe_path
+                    and parsed_launch.get("ocd_exe_path")
+                ):
+                    ocd_exe_path = parsed_launch["ocd_exe_path"]
+                launch_dir = os.path.dirname(self.launch_path)
+                if source_roots is None and not self.source_roots and launch_dir and os.path.isdir(launch_dir):
+                    source_roots = [launch_dir]
             endpoint_changed = False
             if ocd_host is not None and str(ocd_host).strip():
                 new_h = str(ocd_host).strip()
@@ -1130,6 +1171,7 @@ class DebuggerContextBase:
                 "map": self._symbol_sources["map"]["filepath"] if "map" in self._symbol_sources else None,
                 "lst": self._symbol_sources["lst"]["filepath"] if "lst" in self._symbol_sources else None,
                 "ocd_cfg": self.ocd_cfg_path,
+                "launch": self.launch_path,
             }
             counts = {
                 "vars": len(self.var_symbols),
@@ -1157,6 +1199,15 @@ class DebuggerContextBase:
                 "openocd_launch_config": self.get_openocd_launch_config(),
                 "source_roots": list(self.source_roots),
                 "loaded_sources": loaded_sources,
+                "softconsole_launch": (
+                    {
+                        "filepath": self.launch_path,
+                        "profile": self.launch_profile,
+                        "notes": list(self.launch_notes),
+                    }
+                    if self.launch_path
+                    else None
+                ),
                 "counts": counts,
                 "sections": public_sections,
                 "build_warnings": list(self.build_warnings),
@@ -1302,6 +1353,15 @@ class DebuggerContextBase:
             "smp_enabled": smp_enabled,
             "hart_indicator": hart_status,
             "openocd_launch_config": self.get_openocd_launch_config(),
+            "softconsole_launch": (
+                {
+                    "filepath": self.launch_path,
+                    "profile": self.launch_profile,
+                    "notes": list(self.launch_notes),
+                }
+                if self.launch_path
+                else None
+            ),
             "sba_or_access_hints": hints,
             "cfg_text": cfg_text,
             "error": None,

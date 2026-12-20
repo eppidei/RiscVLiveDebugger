@@ -17,9 +17,14 @@ from __future__ import annotations
 import math
 import re
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
+from core.bp_condition import (
+    ConditionCompileError,
+    ConditionEvalError,
+    compile_bp_condition,
+)
 from core.elf_dwarf import execute_address_plan, plan_c_expression
 from core.ocd_backend import (
     OpenOCDSession,
@@ -27,6 +32,13 @@ from core.ocd_backend import (
     format_ocd_write_cmd,
     inspect_halted_execution_context,
     read_riscv_reg,
+)
+from core.read_trigger import (
+    TRIG_CONDITIONS,
+    evaluate_sample_trigger,
+    normalize_trigger_condition,
+    parse_pre_trigger_count,
+    parse_trigger_level,
 )
 from core.waveform_analysis import (
     analyze_capture,
@@ -62,6 +74,8 @@ class HeadlessDebuggerCore(DebuggerContextBase):
     HALT_BREATHER_S = 0.003
     MAX_JTAG_DUTY_FRAC = 0.65
     MAX_STORED_CAPTURES = 64
+    DEFAULT_TRIGGER_TIMEOUT_S = 5.0
+    MAX_TRIGGER_TIMEOUT_S = 25.0
 
     def __init__(
         self,
@@ -154,10 +168,118 @@ class HeadlessDebuggerCore(DebuggerContextBase):
     # GROUP B — LIVE TARGET STATUS & READS (TOOLS #5 - #6)
     # =====================================================================
 
+    def _compile_and_eval_conditions_on_ocd(
+        self,
+        ocd: OpenOCDSession,
+        conditions: Sequence[str],
+        was_running: bool,
+    ) -> List[Dict[str, Any]]:
+        """Evaluates 1..16 zero-eval() C/register condition expressions on an open OpenOCD session."""
+        cleaned = [str(c).strip() for c in conditions if str(c).strip()][:16]
+        if not cleaned:
+            return []
+
+        compiled_items: List[Tuple[str, Any, Optional[str]]] = []
+        for expr_s in cleaned:
+            try:
+                comp = compile_bp_condition(expr_s, self)
+                compiled_items.append((expr_s, comp, None))
+            except ConditionCompileError as ce:
+                compiled_items.append((expr_s, None, str(ce)))
+
+        need_jtag = any(comp is not None for _, comp, _ in compiled_items)
+        results: List[Dict[str, Any]] = []
+        halted_temporarily = False
+        try:
+            if need_jtag and was_running:
+                ocd.send("halt; wait_halt")
+                halted_temporarily = True
+
+            for expr_s, comp, comp_err in compiled_items:
+                if comp is None:
+                    results.append(
+                        {
+                            "expr": expr_s,
+                            "ok": False,
+                            "matched": None,
+                            "observed": {},
+                            "targets": None,
+                            "error": comp_err or "Empty condition.",
+                        }
+                    )
+                    continue
+                try:
+                    matched, obs = comp.evaluate(ocd, hit_count=1)
+                    results.append(
+                        {
+                            "expr": expr_s,
+                            "ok": True,
+                            "matched": bool(matched),
+                            "observed": obs,
+                            "targets": comp.describe_targets(),
+                            "error": None,
+                        }
+                    )
+                except ConditionEvalError as ee:
+                    results.append(
+                        {
+                            "expr": expr_s,
+                            "ok": False,
+                            "matched": None,
+                            "observed": {},
+                            "targets": comp.describe_targets(),
+                            "error": str(ee),
+                        }
+                    )
+        finally:
+            if halted_temporarily:
+                ocd.send("resume")
+        return results
+
+    def evaluate_conditions(
+        self,
+        conditions: Sequence[str],
+        target_hart: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Read-only evaluator for 1..16 C/Python boolean expressions over DWARF globals,
+        struct/pointer chains, raw memory (*0xAddr / mem32()), and RISC-V registers ($pc, $ra, $sp, $a0..$a7).
+        Preserves halted state if target is already halted; briefly micro-halts if target is running.
+        """
+        self._refresh_if_recompiled()
+        if not conditions:
+            return {"ok": False, "evaluations": [], "error": "conditions list cannot be empty."}
+        with self.jtag_lock:
+            try:
+                with self._open_ocd_session(target_hart=target_hart, timeout=3.0) as (ocd, hart_status):
+                    raw_state = (ocd.send("[target current] curstate") or "").strip().lower()
+                    hart_ind = self._sync_hart_indicator_state(hart_status, raw_state)
+                    was_running = "halted" not in raw_state
+                    evals = self._compile_and_eval_conditions_on_ocd(ocd, conditions, was_running=was_running)
+                    return json_safe(
+                        {
+                            "ok": True,
+                            "target_hart": hart_ind.get("active_hart"),
+                            "hart_indicator": hart_ind,
+                            "target_was_running": was_running,
+                            "evaluations": evals,
+                            "error": None,
+                        }
+                    )
+            except Exception as e:
+                return {
+                    "ok": False,
+                    "target_hart": target_hart or self.target_hart,
+                    "hart_indicator": self.get_hart_indicator_status(),
+                    "evaluations": [],
+                    "error": f"Condition evaluation failed: {e}",
+                }
+
     def get_target_status(
         self,
         include_halt_source_window: bool = True,
         target_hart: Optional[str] = None,
+        evaluate_conditions: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
         self._refresh_if_recompiled()
         with self.jtag_lock:
@@ -170,9 +292,15 @@ class HeadlessDebuggerCore(DebuggerContextBase):
                     cur_hart = hart_ind.get("active_hart") or "default"
                     triggers = self._query_active_triggers(ocd)
                     trigger_addrs = [t["addr"] for t in triggers]
+                    was_running = "halted" not in raw_state
+                    cond_evals = (
+                        self._compile_and_eval_conditions_on_ocd(ocd, evaluate_conditions, was_running=was_running)
+                        if evaluate_conditions
+                        else None
+                    )
 
-                    if "halted" not in raw_state:
-                        return {
+                    if was_running:
+                        out_running: Dict[str, Any] = {
                             "ok": True,
                             "connected": True,
                             "target_hart": cur_hart,
@@ -183,6 +311,9 @@ class HeadlessDebuggerCore(DebuggerContextBase):
                             "halt_context": None,
                             "error": None,
                         }
+                        if cond_evals is not None:
+                            out_running["condition_evaluations"] = cond_evals
+                        return out_running
 
                     exec_ctx = inspect_halted_execution_context(
                         ocd,
@@ -245,7 +376,7 @@ class HeadlessDebuggerCore(DebuggerContextBase):
                         "advisory_break_correlation": advisory,
                     }
 
-                    return {
+                    out_halted: Dict[str, Any] = {
                         "ok": True,
                         "connected": True,
                         "target_hart": cur_hart,
@@ -256,6 +387,9 @@ class HeadlessDebuggerCore(DebuggerContextBase):
                         "halt_context": halt_context,
                         "error": None,
                     }
+                    if cond_evals is not None:
+                        out_halted["condition_evaluations"] = cond_evals
+                    return out_halted
             except Exception as e:
                 return {
                     "ok": False,
@@ -858,6 +992,7 @@ class HeadlessDebuggerCore(DebuggerContextBase):
         interval_ms: int = 100,
         save_csv_path: Optional[str] = None,
         target_hart: Optional[str] = None,
+        trigger: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         self._refresh_if_recompiled()
         if not channels or len(channels) > 8:
@@ -872,17 +1007,96 @@ class HeadlessDebuggerCore(DebuggerContextBase):
             return {"ok": False, "capture_id": None, "error": f"Channel '{bad[0]['expr']}' invalid: {bad[0].get('error')}"}
 
         ch_names = [p["expr"] for p in prepared]
+
+        # Optional Phase-1 Software Oscilloscope Trigger validation & setup
+        trig_enabled = trigger is not None
+        canon_cond: Optional[str] = None
+        lvl_float: Optional[float] = None
+        lvl_mask: Optional[int] = None
+        n_pre = 0
+        n_post = 0
+        eff_timeout_s = self.DEFAULT_TRIGGER_TIMEOUT_S
+        timeout_clamped = False
+        on_timeout_mode = "abort"
+        trig_src_prep: Optional[Dict[str, Any]] = None
+        trig_src_expr: Optional[str] = None
+        pre_pct_label = "25%"
+
+        if trig_enabled:
+            if not isinstance(trigger, dict):
+                return {"ok": False, "capture_id": None, "error": "trigger must be a configuration object (or null)."}
+            raw_cond = trigger.get("condition", "rising")
+            canon_cond = normalize_trigger_condition(raw_cond)
+            if not canon_cond:
+                return {
+                    "ok": False,
+                    "capture_id": None,
+                    "error": (
+                        f"Unsupported trigger condition {raw_cond!r}. "
+                        "Use: rising, falling, either, above, below, equal, change, bit_set, bit_rise."
+                    ),
+                }
+            raw_lvl = "" if trigger.get("level") is None else str(trigger.get("level"))
+            lvl_ok, lvl_float, lvl_mask, lvl_err = parse_trigger_level(raw_lvl, canon_cond)
+            if not lvl_ok:
+                return {"ok": False, "capture_id": None, "error": f"Invalid trigger level: {lvl_err}"}
+
+            raw_pre = trigger.get("pre_trigger_pct", 25)
+            pre_pct_label = f"{raw_pre}%" if not str(raw_pre).strip().endswith("%") else str(raw_pre).strip()
+            n_pre = parse_pre_trigger_count(pre_pct_label, n_samp)
+            n_post = max(0, n_samp - n_pre - 1)
+
+            try:
+                req_to = float(
+                    self.DEFAULT_TRIGGER_TIMEOUT_S if trigger.get("timeout_s") is None else trigger.get("timeout_s")
+                )
+            except (TypeError, ValueError):
+                return {"ok": False, "capture_id": None, "error": f"Invalid trigger timeout_s: {trigger.get('timeout_s')!r}"}
+            if req_to <= 0:
+                return {"ok": False, "capture_id": None, "error": "trigger timeout_s must be > 0."}
+            if req_to > self.MAX_TRIGGER_TIMEOUT_S:
+                eff_timeout_s = self.MAX_TRIGGER_TIMEOUT_S
+                timeout_clamped = True
+            else:
+                eff_timeout_s = max(0.1, req_to)
+
+            on_timeout_mode = str(trigger.get("on_timeout") or "abort").strip().lower()
+            if on_timeout_mode not in ("abort", "force"):
+                return {
+                    "ok": False,
+                    "capture_id": None,
+                    "error": f"Invalid trigger on_timeout {on_timeout_mode!r}. Allowed: 'abort', 'force'.",
+                }
+
+            raw_src = str(trigger.get("source_expr") or trigger.get("expr") or "").strip()
+            if not raw_src or raw_src.lower() == "self":
+                trig_src_prep = prepared[0]
+                trig_src_expr = prepared[0]["expr"]
+            else:
+                trig_src_expr = raw_src
+                match_ch = next((p for p in prepared if p["expr"] == raw_src), None)
+                if match_ch is not None:
+                    trig_src_prep = match_ch
+                else:
+                    trig_src_prep = self._prepare_read_item(raw_src)
+                    if not trig_src_prep.get("ok"):
+                        return {
+                            "ok": False,
+                            "capture_id": None,
+                            "error": f"Trigger source_expr '{raw_src}' invalid: {trig_src_prep.get('error')}",
+                        }
+
         series_map: Dict[str, List[Optional[Union[int, float]]]] = {nm: [] for nm in ch_names}
-        timestamps_s: List[float] = []
+        raw_timestamps: List[float] = []
         total_jtag_s = 0.0
         overrun_streak = 0
         hart_ind = self.get_hart_indicator_status()
 
-        t_capture_start = time.perf_counter()
-
-        for s_idx in range(n_samp):
-            tick_t0 = time.perf_counter()
-
+        def _poll_single_tick(poll_idx: int) -> Tuple[Optional[str], float, Dict[str, Any], Optional[Tuple[Optional[float], Optional[int]]], float]:
+            """Reads all channels (plus optional external trigger source) inside a single coherent JTAG halt."""
+            nonlocal hart_ind, total_jtag_s
+            ch_vals: Dict[str, Any] = {}
+            trig_sample_pair: Optional[Tuple[Optional[float], Optional[int]]] = None
             with self.jtag_lock:
                 jtag_t0 = time.perf_counter()
                 try:
@@ -895,38 +1109,51 @@ class HeadlessDebuggerCore(DebuggerContextBase):
                         try:
                             sample_ts = time.perf_counter()
                             static_cache: Dict[Tuple[str, str], List[int]] = {}
-                            for p in prepared:
-                                vt = p["var_type"]
-                                eb = p["elem_bytes"]
-                                cmd = p["mem_cmd"]
-                                if p["plan"]["is_static"]:
-                                    a_hex = p["plan"]["static_addr"]
+
+                            def _read_prep(p_item: Dict[str, Any]) -> Tuple[Optional[Union[int, float]], Optional[int]]:
+                                vt = p_item["var_type"]
+                                eb = p_item["elem_bytes"]
+                                bits = eb * 8
+                                cmd = p_item["mem_cmd"]
+                                if p_item["plan"]["is_static"]:
+                                    a_hex = p_item["plan"]["static_addr"]
                                     key = (a_hex, cmd)
                                     if key not in static_cache:
                                         rd_s = f"mdw {a_hex} 2" if cmd == "mdw2" else f"{cmd} {a_hex}"
-                                        static_cache[key] = parse_ocd_md_words(ocd.send(rd_s), bits=eb * 8)
+                                        static_cache[key] = parse_ocd_md_words(ocd.send(rd_s), bits=bits)
                                     words = static_cache[key]
                                 else:
-                                    a_hex, _ = execute_address_plan(p["plan"], ocd, final_align=min(eb, 4))
+                                    a_hex, _ = execute_address_plan(p_item["plan"], ocd, final_align=min(eb, 4))
                                     rd_s = (f"mdw {a_hex} 2" if cmd == "mdw2" else f"{cmd} {a_hex}") if a_hex else ""
-                                    words = parse_ocd_md_words(ocd.send(rd_s), bits=eb * 8) if a_hex else []
+                                    words = parse_ocd_md_words(ocd.send(rd_s), bits=bits) if a_hex else []
+                                if not words:
+                                    return None, None
+                                raw_u = int(words[0]) & ((1 << bits) - 1)
+                                dec_v = decode_raw_word(raw_u, vt, frac_bits=p_item["frac_bits"])
+                                return dec_v, raw_u
 
-                                val = decode_raw_word(words[0], vt, frac_bits=p["frac_bits"]) if words else None
-                                series_map[p["expr"]].append(val)
-                            timestamps_s.append(sample_ts - t_capture_start)
+                            for p in prepared:
+                                dec_v, raw_u = _read_prep(p)
+                                ch_vals[p["expr"]] = dec_v
+                                if trig_enabled and trig_src_prep is p:
+                                    f_v = float(dec_v) if (dec_v is not None and math.isfinite(float(dec_v))) else float("nan")
+                                    trig_sample_pair = (f_v, raw_u)
+
+                            if trig_enabled and trig_sample_pair is None and trig_src_prep is not None:
+                                dec_v, raw_u = _read_prep(trig_src_prep)
+                                f_v = float(dec_v) if (dec_v is not None and math.isfinite(float(dec_v))) else float("nan")
+                                trig_sample_pair = (f_v, raw_u)
                         finally:
                             if was_running:
                                 ocd.send("resume")
                 except Exception as e:
-                    return {
-                        "ok": False,
-                        "capture_id": None,
-                        "hart_indicator": self.get_hart_indicator_status(),
-                        "error": f"Time-series JTAG read failed at sample {s_idx}: {e}",
-                    }
+                    return f"Time-series JTAG read failed at sample {poll_idx}: {e}", 0.0, {}, None, 0.0
                 jtag_dt = time.perf_counter() - jtag_t0
                 total_jtag_s += jtag_dt
+            return None, sample_ts, ch_vals, trig_sample_pair, jtag_dt
 
+        def _throttle_and_sleep(tick_t0: float, jtag_dt: float, do_sleep: bool) -> None:
+            nonlocal eff_interval_ms, overrun_streak
             period_s = eff_interval_ms / 1000.0
             if jtag_dt > self.MAX_JTAG_DUTY_FRAC * period_s:
                 overrun_streak += 1
@@ -939,15 +1166,161 @@ class HeadlessDebuggerCore(DebuggerContextBase):
                     period_s = eff_interval_ms / 1000.0
             else:
                 overrun_streak = 0
-
-            if s_idx < n_samp - 1:
+            if do_sleep:
                 rem_sleep = period_s - (time.perf_counter() - tick_t0)
                 if rem_sleep > 0.0:
                     time.sleep(rem_sleep)
 
+        t_wall_start = time.perf_counter()
+        trigger_summary: Optional[Dict[str, Any]] = None
+
+        if not trig_enabled:
+            for s_idx in range(n_samp):
+                tick_t0 = time.perf_counter()
+                err_s, sample_ts, ch_vals, _, jtag_dt = _poll_single_tick(s_idx)
+                if err_s:
+                    return {
+                        "ok": False,
+                        "capture_id": None,
+                        "hart_indicator": self.get_hart_indicator_status(),
+                        "error": err_s,
+                    }
+                for nm in ch_names:
+                    series_map[nm].append(ch_vals.get(nm))
+                raw_timestamps.append(sample_ts)
+                _throttle_and_sleep(tick_t0, jtag_dt, do_sleep=(s_idx < n_samp - 1))
+        else:
+            pre_rings: Dict[str, deque] = {nm: deque(maxlen=max(1, n_pre)) for nm in ch_names}
+            pre_ts_ring: deque = deque(maxlen=max(1, n_pre))
+            prev_trig_val: Optional[float] = None
+            prev_trig_raw: Optional[int] = None
+            armed_polls = 0
+            fired = False
+            forced_on_timeout = False
+            trig_sample_idx = 0
+
+            while True:
+                tick_t0 = time.perf_counter()
+                err_s, sample_ts, ch_vals, trig_pair, jtag_dt = _poll_single_tick(armed_polls)
+                if err_s:
+                    return {
+                        "ok": False,
+                        "capture_id": None,
+                        "hart_indicator": self.get_hart_indicator_status(),
+                        "error": err_s,
+                    }
+                armed_polls += 1
+                curr_v, curr_r = trig_pair if trig_pair is not None else (float("nan"), None)
+                fired = evaluate_sample_trigger(
+                    cond=canon_cond or "Rising ↗",
+                    curr_val=curr_v,
+                    curr_raw=curr_r,
+                    prev_val=prev_trig_val,
+                    prev_raw=prev_trig_raw,
+                    level_float=lvl_float,
+                    level_mask=lvl_mask,
+                )
+                if curr_v is not None and not math.isnan(curr_v):
+                    prev_trig_val = curr_v
+                    prev_trig_raw = curr_r
+
+                wait_elapsed_s = time.perf_counter() - t_wall_start
+                if not fired and wait_elapsed_s >= eff_timeout_s:
+                    if on_timeout_mode == "abort":
+                        clamp_note = f" (clamped to {self.MAX_TRIGGER_TIMEOUT_S}s max)" if timeout_clamped else ""
+                        return json_safe(
+                            {
+                                "ok": False,
+                                "capture_id": None,
+                                "triggered": False,
+                                "timed_out": True,
+                                "target_hart": hart_ind.get("active_hart"),
+                                "hart_indicator": hart_ind,
+                                "trigger": {
+                                    "triggered": False,
+                                    "timed_out": True,
+                                    "forced_on_timeout": False,
+                                    "condition": canon_cond,
+                                    "level": trigger.get("level") if trigger else None,
+                                    "source_expr": trig_src_expr,
+                                    "pre_trigger_pct": pre_pct_label,
+                                    "timeout_s": eff_timeout_s,
+                                    "armed_polls": armed_polls,
+                                    "wait_elapsed_s": round(wait_elapsed_s, 4),
+                                },
+                                "error": (
+                                    f"Trigger timed out after {wait_elapsed_s:.2f}s{clamp_note} waiting for "
+                                    f"'{trig_src_expr}' ({canon_cond} {raw_lvl or ''}). "
+                                    "Pass on_timeout='force' to capture a baseline frame on timeout."
+                                ),
+                            }
+                        )
+                    forced_on_timeout = True
+                    fired = True
+
+                if fired:
+                    if n_pre > 0:
+                        for nm in ch_names:
+                            series_map[nm].extend(pre_rings[nm])
+                        raw_timestamps.extend(pre_ts_ring)
+                    trig_sample_idx = len(raw_timestamps)
+                    for nm in ch_names:
+                        series_map[nm].append(ch_vals.get(nm))
+                    raw_timestamps.append(sample_ts)
+                    _throttle_and_sleep(tick_t0, jtag_dt, do_sleep=(n_post > 0))
+                    break
+
+                if n_pre > 0:
+                    for nm in ch_names:
+                        pre_rings[nm].append(ch_vals.get(nm))
+                    pre_ts_ring.append(sample_ts)
+                _throttle_and_sleep(tick_t0, jtag_dt, do_sleep=True)
+
+            # Collect post-trigger window (n_post samples after T=0)
+            for p_idx in range(n_post):
+                tick_t0 = time.perf_counter()
+                err_s, sample_ts, ch_vals, _, jtag_dt = _poll_single_tick(armed_polls + p_idx)
+                if err_s:
+                    return {
+                        "ok": False,
+                        "capture_id": None,
+                        "hart_indicator": self.get_hart_indicator_status(),
+                        "error": err_s,
+                    }
+                for nm in ch_names:
+                    series_map[nm].append(ch_vals.get(nm))
+                raw_timestamps.append(sample_ts)
+                _throttle_and_sleep(tick_t0, jtag_dt, do_sleep=(p_idx < n_post - 1))
+
+            t0_rel_s = (
+                round(raw_timestamps[trig_sample_idx] - raw_timestamps[0], 6)
+                if raw_timestamps and 0 <= trig_sample_idx < len(raw_timestamps)
+                else 0.0
+            )
+            trigger_summary = {
+                "triggered": not forced_on_timeout,
+                "timed_out": forced_on_timeout,
+                "forced_on_timeout": forced_on_timeout,
+                "condition": canon_cond,
+                "level": trigger.get("level") if trigger else None,
+                "source_expr": trig_src_expr,
+                "pre_trigger_pct": pre_pct_label,
+                "pre_samples_captured": trig_sample_idx,
+                "post_samples_captured": max(0, len(raw_timestamps) - trig_sample_idx - 1),
+                "trigger_sample_index": trig_sample_idx,
+                "trigger_time_s": t0_rel_s,
+                "timeout_s": eff_timeout_s,
+                "timeout_clamped_to_max": timeout_clamped,
+                "armed_polls": armed_polls,
+                "wait_elapsed_s": round(wait_elapsed_s, 4),
+            }
+
+        t_base = raw_timestamps[0] if raw_timestamps else t_wall_start
+        timestamps_s: List[float] = [ts - t_base for ts in raw_timestamps]
+
         duration_s = timestamps_s[-1] - timestamps_s[0] if len(timestamps_s) >= 2 else 0.0
         eff_fs = ((len(timestamps_s) - 1) / duration_s) if duration_s > 0.0 else None
-        wall_total_s = max(1e-6, time.perf_counter() - t_capture_start)
+        wall_total_s = max(1e-6, time.perf_counter() - t_wall_start)
         duty_pct = min(100.0, (total_jtag_s / wall_total_s) * 100.0)
 
         csv_out = (
@@ -963,6 +1336,7 @@ class HeadlessDebuggerCore(DebuggerContextBase):
                 "sample_rate_hz": eff_fs,
                 "effective_sample_rate_hz": eff_fs,
                 "timestamps_s": timestamps_s,
+                "trigger": trigger_summary,
                 "data": series_map,
                 "csv_path": csv_out,
             }
@@ -982,6 +1356,7 @@ class HeadlessDebuggerCore(DebuggerContextBase):
                 "effective_sample_rate_hz": round(eff_fs, 4) if eff_fs else None,
                 "duration_s": round(duration_s, 5),
                 "jtag_duty_pct": round(duty_pct, 2),
+                "trigger": trigger_summary,
                 "summary_by_channel": {nm: compute_basic_summary(vals) for nm, vals in series_map.items()},
                 "preview_downsampled_32": {
                     nm: downsample_preview(vals, max_points=32) for nm, vals in series_map.items()
