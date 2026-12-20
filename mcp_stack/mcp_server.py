@@ -27,6 +27,12 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from mcp_stack.mcp_core import HeadlessDebuggerCore
+from mcp_stack.mcp_extensions import (
+    DEFAULT_LOCAL_EXTENSIONS_DIRNAME,
+    ExtensionToolAPI,
+    infer_json_schema_from_callable,
+    load_user_extensions,
+)
 from mcp_stack.mcp_support import (
     SERVER_NAME,
     SERVER_VERSION,
@@ -39,14 +45,18 @@ from mcp_stack.mcp_support import (
 
 __all__ = [
     "DEFAULT_CONFIG_FILENAME",
+    "DEFAULT_LOCAL_EXTENSIONS_DIRNAME",
     "SERVER_NAME",
     "SERVER_VERSION",
     "WritePolicy",
     "HeadlessDebuggerCore",
+    "ExtensionToolAPI",
     "StdlibStdioMCPServer",
     "build_tool_registry",
     "create_core_from_args",
+    "infer_json_schema_from_callable",
     "load_server_config_file",
+    "load_user_extensions",
     "main",
 ]
 
@@ -68,6 +78,8 @@ _KNOWN_CONFIG_KEYS = {
     "extra_ocd_cmds",
     "jtag_speed_khz",
     "jtag_speed",
+    "auto_start_openocd",
+    "auto_start_ocd",
     "elf",
     "elf_path",
     "map",
@@ -76,6 +88,11 @@ _KNOWN_CONFIG_KEYS = {
     "lst_path",
     "source_roots",
     "source_root",
+    "extensions",
+    "extension",
+    "extension_paths",
+    "disable_extensions",
+    "no_extensions",
     "allow_writes",
     "read_only",
     "policy",
@@ -304,6 +321,27 @@ def load_server_config_file(
         rp for rp in (_resolve_cfg_path_value(r, base_dir) for r in raw_roots) if rp
     ]
 
+    # Collect extension paths from both root and active profile (additive, deduplicated)
+    def _extract_ext_list(container: Dict[str, Any]) -> List[str]:
+        out_list: List[str] = []
+        for k_ext in ("extensions", "extension_paths", "extension"):
+            val = container.get(k_ext)
+            if isinstance(val, list):
+                out_list.extend(str(x) for x in val if str(x).strip())
+            elif isinstance(val, str) and val.strip():
+                out_list.append(val.strip())
+        return out_list
+
+    raw_exts: List[str] = _extract_ext_list(raw_root)
+    if chosen_prof and profiles_map and isinstance(profiles_map.get(chosen_prof), dict):
+        raw_exts.extend(_extract_ext_list(profiles_map[chosen_prof]))
+
+    resolved_exts: List[str] = []
+    for ext_p in raw_exts:
+        rp = _resolve_cfg_path_value(ext_p, base_dir)
+        if rp and rp not in resolved_exts:
+            resolved_exts.append(rp)
+
     norm: Dict[str, Any] = {
         "ocd_host": str(merged["ocd_host"]).strip() if merged.get("ocd_host") is not None else None,
         "ocd_port": int(merged["ocd_port"]) if merged.get("ocd_port") is not None else None,
@@ -312,10 +350,21 @@ def load_server_config_file(
         "ocd_cfg": _resolve_cfg_path_value(_pick("ocd_cfg", "ocd_cfg_path"), base_dir),
         "extra_ocd_cmds": str(merged["extra_ocd_cmds"]).strip() if merged.get("extra_ocd_cmds") is not None else None,
         "jtag_speed_khz": _pick("jtag_speed_khz", "jtag_speed"),
+        "auto_start_openocd": (
+            bool(_pick("auto_start_openocd", "auto_start_ocd"))
+            if _pick("auto_start_openocd", "auto_start_ocd") is not None
+            else None
+        ),
         "elf": _resolve_cfg_path_value(_pick("elf", "elf_path"), base_dir),
         "map": _resolve_cfg_path_value(_pick("map", "map_path"), base_dir),
         "lst": _resolve_cfg_path_value(_pick("lst", "lst_path"), base_dir),
         "source_roots": resolved_roots,
+        "extensions": resolved_exts,
+        "disable_extensions": (
+            bool(_pick("disable_extensions", "no_extensions"))
+            if _pick("disable_extensions", "no_extensions") is not None
+            else None
+        ),
         "allow_writes": bool(merged["allow_writes"]) if merged.get("allow_writes") is not None else None,
         "read_only": bool(merged["read_only"]) if merged.get("read_only") is not None else None,
         "policy": _resolve_cfg_path_value(_pick("policy", "policy_path"), base_dir),
@@ -385,6 +434,29 @@ def _resolve_startup_settings(args: argparse.Namespace) -> Tuple[Dict[str, Any],
         if r not in merged_roots:
             merged_roots.append(r)
 
+    # Deduplicate user MCP extension paths in priority order: CLI -> ENV -> Config JSON
+    cli_exts = [
+        os.path.abspath(os.path.expandvars(os.path.expanduser(p)))
+        for p in (getattr(args, "extension", None) or [])
+        if str(p).strip()
+    ]
+    env_exts = [
+        os.path.abspath(os.path.expandvars(os.path.expanduser(p)))
+        for p in os.environ.get("RISCV_MCP_EXTENSIONS", "").split(os.pathsep)
+        if p.strip()
+    ]
+    cfg_exts = list(cfg_vals.get("extensions") or [])
+    merged_exts: List[str] = []
+    for ep in cli_exts + env_exts + cfg_exts:
+        if ep not in merged_exts:
+            merged_exts.append(ep)
+
+    cli_no_ext = True if getattr(args, "no_extensions", False) else None
+    env_no_ext = _parse_env_bool("RISCV_MCP_NO_EXTENSIONS")
+    eff_disable_exts = bool(
+        _first_not_none(cli_no_ext, env_no_ext, cfg_vals.get("disable_extensions"), default=False)
+    )
+
     cli_allow = True if getattr(args, "allow_writes", False) else None
     env_allow = _parse_env_bool("RISCV_MCP_ALLOW_WRITES")
     eff_allow_writes = bool(_first_not_none(cli_allow, env_allow, cfg_vals.get("allow_writes"), default=False))
@@ -398,6 +470,16 @@ def _resolve_startup_settings(args: argparse.Namespace) -> Tuple[Dict[str, Any],
     cli_stdlib = True if getattr(args, "stdlib_stdio", False) else None
     env_stdlib = _parse_env_bool("RISCV_MCP_STDLIB_STDIO")
     eff_stdlib = bool(_first_not_none(cli_stdlib, env_stdlib, cfg_vals.get("stdlib_stdio"), default=False))
+
+    cli_autostart: Optional[bool] = None
+    if getattr(args, "no_auto_start_openocd", False):
+        cli_autostart = False
+    elif getattr(args, "auto_start_openocd", False):
+        cli_autostart = True
+    env_autostart = _parse_env_bool("RISCV_MCP_AUTO_START_OPENOCD")
+    eff_auto_start_ocd = bool(
+        _first_not_none(cli_autostart, env_autostart, cfg_vals.get("auto_start_openocd"), default=False)
+    )
 
     eff_policy_path = _first_not_none(
         getattr(args, "policy", None),
@@ -423,12 +505,16 @@ def _resolve_startup_settings(args: argparse.Namespace) -> Tuple[Dict[str, Any],
         "map": _first_not_none(getattr(args, "map", None), _env_str("RISCV_MCP_MAP"), cfg_vals.get("map")),
         "lst": _first_not_none(getattr(args, "lst", None), _env_str("RISCV_MCP_LST"), cfg_vals.get("lst")),
         "source_roots": merged_roots,
+        "extensions": merged_exts,
+        "disable_extensions": eff_disable_exts,
+        "auto_discover_extensions": not (no_cfg or eff_disable_exts),
         "allow_writes": eff_allow_writes,
         "read_only": eff_read_only,
         "policy_path": eff_policy_path,
         "inline_write_policy": inline_wp,
         "context_snapshot": _first_not_none(getattr(args, "context_snapshot", None), _env_str("RISCV_MCP_CONTEXT_SNAPSHOT"), cfg_vals.get("context_snapshot")),
         "stdlib_stdio": eff_stdlib,
+        "auto_start_openocd": eff_auto_start_ocd,
     }
     return resolved, cfg_meta
 
@@ -496,8 +582,12 @@ _WRITE_ITEM_SCHEMA: Dict[str, Any] = {
 }
 
 
-def build_tool_registry(core: HeadlessDebuggerCore) -> List[Dict[str, Any]]:
-    """Defines the 11 v1 MCP tools, their typed callables, MCP ToolAnnotations, and JSON Schemas."""
+def build_tool_registry(
+    core: HeadlessDebuggerCore,
+    extension_paths: Optional[Sequence[str]] = None,
+    include_extensions: bool = True,
+) -> List[Dict[str, Any]]:
+    """Defines the 11 v1 core MCP tools plus any configured local/private user extension tools."""
 
     def load_firmware_context(
         elf_path: Optional[str] = None,
@@ -671,7 +761,7 @@ def build_tool_registry(core: HeadlessDebuggerCore) -> List[Dict[str, Any]]:
             "openWorldHint": False,
         }
 
-    return [
+    builtin_tools: List[Dict[str, Any]] = [
         {
             "name": "load_firmware_context",
             "fn": load_firmware_context,
@@ -881,6 +971,37 @@ def build_tool_registry(core: HeadlessDebuggerCore) -> List[Dict[str, Any]]:
         },
     ]
 
+    ext_cfg: Optional[Dict[str, Any]] = getattr(core, "extension_config", None)
+    if not include_extensions or (ext_cfg is None and extension_paths is None):
+        setattr(
+            core,
+            "extension_summary",
+            {
+                "enabled": False,
+                "auto_discover_dir": None,
+                "auto_discover_dir_exists": False,
+                "configured_paths": [],
+                "loaded_modules": [],
+                "custom_tools": [],
+                "errors": [],
+            },
+        )
+        return builtin_tools
+
+    cfg_paths = list(extension_paths) if extension_paths is not None else list((ext_cfg or {}).get("paths") or [])
+    auto_dir = (ext_cfg or {}).get("auto_discover_dir") if extension_paths is None else None
+    disabled = bool((ext_cfg or {}).get("disabled", False)) if extension_paths is None else False
+
+    custom_tools, ext_summary = load_user_extensions(
+        core=core,
+        builtin_tool_names={t["name"] for t in builtin_tools},
+        explicit_paths=cfg_paths,
+        auto_discover_dir=auto_dir,
+        disabled=disabled,
+    )
+    setattr(core, "extension_summary", ext_summary)
+    return builtin_tools + custom_tools
+
 
 # =========================================================================
 # STDIO JSON-RPC FALLBACK & OFFICIAL MCP SDK ADAPTER
@@ -932,7 +1053,7 @@ class StdlibStdioMCPServer:
                     "tools": [
                         {
                             "name": t["name"],
-                            "description": (inspect.getdoc(t["fn"]) or "").strip(),
+                            "description": t.get("description") or (inspect.getdoc(t["fn"]) or "").strip(),
                             "inputSchema": t["inputSchema"],
                             "annotations": t["annotations"],
                         }
@@ -959,7 +1080,8 @@ class StdlibStdioMCPServer:
                     "error": {"code": -32602, "message": f"Unknown tool: {t_name!r}"},
                 }
             sig = inspect.signature(spec["fn"])
-            unknown_keys = [k for k in t_args.keys() if k not in sig.parameters]
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            unknown_keys = [] if has_var_kw else [k for k in t_args.keys() if k not in sig.parameters]
             if unknown_keys:
                 return {
                     "jsonrpc": "2.0",
@@ -1108,7 +1230,8 @@ def _try_build_sdk_server(tools: List[Dict[str, Any]]):
 
         for t in tools:
             ann_dict = t["annotations"]
-            kwargs: Dict[str, Any] = {"name": t["name"], "description": inspect.getdoc(t["fn"]) or ""}
+            desc_txt = t.get("description") or (inspect.getdoc(t["fn"]) or "")
+            kwargs: Dict[str, Any] = {"name": t["name"], "description": desc_txt}
             if supports_annotations_kw:
                 if tool_annot_cls is not None:
                     try:
@@ -1176,10 +1299,40 @@ def _parse_cli_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=None,
         help="Optional pre-start JTAG clock speed override in kHz (e.g. 2000) or 'Default (.cfg)'",
     )
+    p.add_argument(
+        "--auto-start-openocd",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in: auto-launch headless OpenOCD when port 6666 is not already listening "
+            "(reuses external/GUI OpenOCD if running; shuts down only MCP-spawned OpenOCD on exit)"
+        ),
+    )
+    p.add_argument(
+        "--no-auto-start-openocd",
+        action="store_true",
+        default=False,
+        help="Force auto_start_openocd=False even if enabled in mcp_server_config.json or env",
+    )
     p.add_argument("--elf", default=None, help="Optional initial .elf path")
     p.add_argument("--map", default=None, help="Optional initial .map path")
     p.add_argument("--lst", default=None, help="Optional initial .lst path")
     p.add_argument("--source-root", action="append", default=[], help="C source root directory (repeatable)")
+    p.add_argument(
+        "--extension",
+        action="append",
+        default=[],
+        help=(
+            "Local/private Python MCP tool extension .py file or folder (repeatable; "
+            f"also auto-discovers '<repo>/{DEFAULT_LOCAL_EXTENSIONS_DIRNAME}/*.py')"
+        ),
+    )
+    p.add_argument(
+        "--no-extensions",
+        action="store_true",
+        default=False,
+        help="Disable all local/configured user MCP tool extensions",
+    )
     p.add_argument(
         "--allow-writes",
         action="store_true",
@@ -1253,9 +1406,23 @@ def create_core_from_args(args: argparse.Namespace) -> HeadlessDebuggerCore:
         jtag_speed_khz=resolved["jtag_speed_khz"],
         ocd_exe_path=resolved["ocd_exe"],
         context_snapshot_path=resolved["context_snapshot"],
+        auto_start_openocd=resolved["auto_start_openocd"],
     )
     setattr(core, "server_config_meta", cfg_meta)
     setattr(core, "force_stdlib_stdio", bool(resolved["stdlib_stdio"]))
+    setattr(
+        core,
+        "extension_config",
+        {
+            "paths": list(resolved["extensions"]),
+            "auto_discover_dir": (
+                os.path.join(PROJECT_ROOT, DEFAULT_LOCAL_EXTENSIONS_DIRNAME)
+                if resolved["auto_discover_extensions"]
+                else None
+            ),
+            "disabled": bool(resolved["disable_extensions"]),
+        },
+    )
 
     if any(
         [
@@ -1270,19 +1437,23 @@ def create_core_from_args(args: argparse.Namespace) -> HeadlessDebuggerCore:
             resolved["ocd_exe"],
         ]
     ):
-        res = core.load_firmware_context(
-            elf_path=resolved["elf"],
-            map_path=resolved["map"],
-            lst_path=resolved["lst"],
-            ocd_cfg_path=resolved["ocd_cfg"],
-            source_roots=resolved["source_roots"] or None,
-            ocd_host=resolved["ocd_host"],
-            ocd_port=resolved["ocd_port"],
-            target_hart=resolved["target_hart"],
-            extra_ocd_cmds=resolved["extra_ocd_cmds"] if resolved["extra_ocd_cmds"] else None,
-            jtag_speed_khz=resolved["jtag_speed_khz"],
-            ocd_exe_path=resolved["ocd_exe"],
-        )
+        setattr(core, "_suppress_autostart", True)
+        try:
+            res = core.load_firmware_context(
+                elf_path=resolved["elf"],
+                map_path=resolved["map"],
+                lst_path=resolved["lst"],
+                ocd_cfg_path=resolved["ocd_cfg"],
+                source_roots=resolved["source_roots"] or None,
+                ocd_host=resolved["ocd_host"],
+                ocd_port=resolved["ocd_port"],
+                target_hart=resolved["target_hart"],
+                extra_ocd_cmds=resolved["extra_ocd_cmds"] if resolved["extra_ocd_cmds"] else None,
+                jtag_speed_khz=resolved["jtag_speed_khz"],
+                ocd_exe_path=resolved["ocd_exe"],
+            )
+        finally:
+            setattr(core, "_suppress_autostart", False)
         if not res.get("ok"):
             log_stderr(f"Initial context warning: {res.get('error')}")
 
@@ -1306,6 +1477,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "transport_backend": sdk_lbl or "stdlib_stdio_jsonrpc",
             "tool_count": len(tools),
             "tools": [t["name"] for t in tools],
+            "extensions": getattr(core, "extension_summary", None),
             "server_config": cfg_meta,
             "ocd_endpoint": f"{core.ocd_host}:{core.ocd_port}",
             "hart_indicator": core.get_hart_indicator_status(),
@@ -1325,28 +1497,40 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         else ""
     )
 
-    if not use_stdlib:
-        sdk_srv, sdk_lbl = _try_build_sdk_server(tools)
-        if sdk_srv is not None:
-            log_stderr(
-                f"Starting {SERVER_NAME} v{SERVER_VERSION} via {sdk_lbl} "
-                f"(OCD {core.ocd_host}:{core.ocd_port}, hart={core.target_hart or 'auto'}, "
-                f"writes_enabled={core.write_policy.writes_enabled}{cfg_note})"
-            )
-            run_sig = inspect.signature(sdk_srv.run)
-            if "transport" in run_sig.parameters:
-                sdk_srv.run(transport="stdio")
-            else:
-                sdk_srv.run()
-            return 0
+    ext_sum: Dict[str, Any] = getattr(core, "extension_summary", {}) or {}
+    custom_n = len(ext_sum.get("custom_tools") or [])
+    ext_note = f", custom_tools={custom_n}" if custom_n else ""
 
-    log_stderr(
-        f"Starting {SERVER_NAME} v{SERVER_VERSION} via built-in stdlib stdio JSON-RPC "
-        f"(OCD {core.ocd_host}:{core.ocd_port}, hart={core.target_hart or 'auto'}, "
-        f"writes_enabled={core.write_policy.writes_enabled}{cfg_note})"
-    )
-    StdlibStdioMCPServer(tools).run_stdio()
-    return 0
+    try:
+        if core.auto_start_openocd and (core.ocd_cfg_path or core.extra_ocd_cmds):
+            core.ensure_openocd_running()
+
+        if not use_stdlib:
+            sdk_srv, sdk_lbl = _try_build_sdk_server(tools)
+            if sdk_srv is not None:
+                log_stderr(
+                    f"Starting {SERVER_NAME} v{SERVER_VERSION} via {sdk_lbl} "
+                    f"(OCD {core.ocd_host}:{core.ocd_port}, hart={core.target_hart or 'auto'}, "
+                    f"auto_start_openocd={core.auto_start_openocd}, "
+                    f"writes_enabled={core.write_policy.writes_enabled}{ext_note}{cfg_note})"
+                )
+                run_sig = inspect.signature(sdk_srv.run)
+                if "transport" in run_sig.parameters:
+                    sdk_srv.run(transport="stdio")
+                else:
+                    sdk_srv.run()
+                return 0
+
+        log_stderr(
+            f"Starting {SERVER_NAME} v{SERVER_VERSION} via built-in stdlib stdio JSON-RPC "
+            f"(OCD {core.ocd_host}:{core.ocd_port}, hart={core.target_hart or 'auto'}, "
+            f"auto_start_openocd={core.auto_start_openocd}, "
+            f"writes_enabled={core.write_policy.writes_enabled}{ext_note}{cfg_note})"
+        )
+        StdlibStdioMCPServer(tools).run_stdio()
+        return 0
+    finally:
+        core.shutdown_managed_openocd()
 
 
 if __name__ == "__main__":

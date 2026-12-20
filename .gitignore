@@ -18,6 +18,10 @@ env/
 *.tmp
 captures/
 
+# Private/local user MCP tool extensions & local server/policy config overrides
+mcp_extensions/
+*.local.json
+
 # OS / Editor metadata
 .DS_Store
 Thumbs.db
