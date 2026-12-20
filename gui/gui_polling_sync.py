@@ -43,6 +43,21 @@ class PollingSyncMixin:
                 pass
             self._read_all_timer = None
 
+    def has_armed_conditional_bp(self) -> bool:
+        """True when at least one armed breakpoint widget has an active software-evaluated condition."""
+        try:
+            for w in self.scrollable_frame.winfo_children():
+                if (
+                    w.winfo_exists()
+                    and getattr(w, "is_armed", False)
+                    and not getattr(w, "is_halted_here", False)
+                    and getattr(w, "_armed_cond", None) is not None
+                ):
+                    return True
+        except Exception:
+            pass
+        return False
+
     def disable_all_auto_poll(self):
         """Disables global Read All Auto, aligned plot timers, and per-widget Auto Poll immediately."""
         self._cancel_sync_plot_timer()
@@ -840,7 +855,7 @@ class PollingSyncMixin:
                                     "(check JTAG TCK speed or reduce block dump sizes if watchdogs trip)."
                                 )
 
-                    if saw_unexpected_halt:
+                    if saw_unexpected_halt and not self.has_armed_conditional_bp():
                         self.disable_all_auto_poll()
 
                     if (
@@ -1036,7 +1051,7 @@ class PollingSyncMixin:
                                 else:
                                     w.value_label.configure(text_color="#DCE4EE")
                                     w.process_read_result(resp_d, sync_gen=gen, from_sync_tick=True)
-                        if saw_unexpected_sync_halt:
+                        if saw_unexpected_sync_halt and not self.has_armed_conditional_bp():
                             self.disable_all_auto_poll()
                             return
 

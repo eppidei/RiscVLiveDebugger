@@ -925,7 +925,8 @@ class ReadMonitor(BaseWidget):
                             else:
                                 state = ocd.send("[target current] curstate")
                                 if "halted" in state:
-                                    self.after(0, self.app.disable_all_auto_poll)
+                                    if not (hasattr(self.app, "has_armed_conditional_bp") and self.app.has_armed_conditional_bp()):
+                                        self.after(0, self.app.disable_all_auto_poll)
                                     read_output = _do_planned_read()
                                 else:
                                     ocd.send("halt; wait_halt")

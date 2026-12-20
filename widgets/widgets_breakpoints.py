@@ -2,10 +2,17 @@
 import re
 import struct
 import threading
+import time
 import tkinter as tk
+from collections import deque
 import customtkinter as ctk
 
 from gui.gui_autocomplete import SymbolAutocomplete
+from core.bp_condition import (
+    ConditionCompileError,
+    ConditionEvalError,
+    compile_bp_condition,
+)
 from core.ocd_backend import (
     OpenOCDSession,
     get_active_ocd_bp_addrs,
@@ -87,7 +94,7 @@ class BaseBreakpointWidget(BaseWidget):
         super().__init__(
             parent,
             width=920,
-            height=435,
+            height=462,
             corner_radius=10,
             border_width=2,
             border_color=border_color,
@@ -116,6 +123,20 @@ class BaseBreakpointWidget(BaseWidget):
         self.watch_view_mode = ctk.StringVar(value="All")
         self.add_watch_var = ctk.StringVar(value="")
 
+        # Conditional breakpoint state (shared across Func, Line, and Var triggers)
+        self.cond_enabled = ctk.BooleanVar(value=False)
+        self.cond_expr = ctk.StringVar(value="")
+        self._compiled_cond = None
+        self._armed_cond = None
+        self._cond_error = ""
+        self._cond_total_hits = 0
+        self._cond_skipped_hits = 0
+        self._cond_last_obs = {}
+        self._cond_match_note = ""
+        self._cond_false_times = deque(maxlen=16)
+        self._cond_rate_warned = False
+        self._suppress_cond_trace = False
+
         # Persistent watch state across symbol reloads and layout JSON save/load
         self.watched_vars = set()            # Checked variable / expression names read on hit & step
         self._custom_watch_exprs = []        # Ordered user-added expressions (struct.field, arr[i], 0x...)
@@ -133,8 +154,72 @@ class BaseBreakpointWidget(BaseWidget):
 
         # 1. Top Control Row
         self.top_frame = ctk.CTkFrame(self, fg_color="transparent")
-        self.top_frame.pack(fill="x", padx=10, pady=(6, 3))
+        self.top_frame.pack(fill="x", padx=10, pady=(6, 2))
         self.build_specific_controls(self.top_frame)
+
+        # 1b. Optional Condition Row (shared by Break on Func, Line, and Var)
+        cond_frame = ctk.CTkFrame(self, fg_color="transparent")
+        cond_frame.pack(fill="x", padx=12, pady=(0, 3))
+
+        self.cond_chk = ctk.CTkCheckBox(
+            cond_frame,
+            text="If:",
+            variable=self.cond_enabled,
+            width=46,
+            checkbox_width=16,
+            checkbox_height=16,
+            font=("Consolas", 11, "bold"),
+            text_color="#80CBC4",
+            command=self._on_cond_toggled,
+        )
+        self.cond_chk.pack(side="left", padx=(0, 4))
+
+        self.cond_entry = ctk.CTkEntry(
+            cond_frame,
+            textvariable=self.cond_expr,
+            width=335,
+            height=24,
+            font=("Consolas", 11),
+            placeholder_text="Condition: e.g. r_gain > 50000 && mode == 2  |  $a0 == 1  |  $hits >= 5",
+        )
+        self.cond_entry.pack(side="left", padx=(0, 3))
+        self.cond_entry.bind("<KeyRelease>", self._on_cond_key_release)
+        self.cond_entry.bind("<FocusOut>", lambda _e: self._validate_condition_ui())
+
+        self.btn_clear_cond = ctk.CTkButton(
+            cond_frame,
+            text="✕",
+            width=22,
+            height=22,
+            font=("Consolas", 10, "bold"),
+            fg_color="#37474F",
+            hover_color="#546E7A",
+            command=self._clear_condition,
+        )
+        self.btn_clear_cond.pack(side="left", padx=(0, 8))
+
+        self.cond_status_lbl = ctk.CTkLabel(
+            cond_frame,
+            text="(Unconditional — stops on every hit)",
+            font=("Consolas", 10),
+            text_color="#78909C",
+            anchor="w",
+        )
+        self.cond_status_lbl.pack(side="left", fill="x", expand=True)
+
+        cond_tip = (
+            "Optional Conditional Breakpoint (software-evaluated over JTAG on trigger hit):\n"
+            "• Operators: == != < <= > >= && || ! & | ^ << >> + - * / % (and/or/not)\n"
+            "• Variables: DWARF/.map globals, struct.field, arr[idx], ptr->field, *ptr, &sym\n"
+            "• Raw Memory & Casts: *0x20002084, mem8/16/32/64(addr), int8..64(x), float32/64(x), abs(x)\n"
+            "• CPU Registers & Pass Count: $a0..$a7, $t0..$t6, $s0..$s11, $sp, $ra, $pc, $hits\n"
+            "• Real-Time Note: Each false hit briefly halts the CPU (~15–40 ms over USB JTAG) and auto-resumes.\n"
+            "  Great for moderate-rate paths (<25 hits/s); avoid arming conditions inside multi-kHz tight loops/ISRs."
+        )
+        self._tip_if_avail(self.cond_chk, cond_tip)
+        self._tip_if_avail(self.cond_entry, cond_tip)
+        self._tip_if_avail(self.cond_status_lbl, cond_tip)
+        self._tip_if_avail(self.btn_clear_cond, "Clear condition and return to unconditional hardware breakpoint")
 
         # 2. Status & Action Bar
         ctrl_frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -522,6 +607,7 @@ class BaseBreakpointWidget(BaseWidget):
         self.populate_selector_rows()
         self.populate_var_rows()
         self.setup_symbol_autocomplete()
+        self._validate_condition_ui()
 
     def _tip_if_avail(self, widget, text: str):
         if not hasattr(self.app, "_tip"):
@@ -547,7 +633,7 @@ class BaseBreakpointWidget(BaseWidget):
                 pass
 
     def _get_min_content_size(self):
-        return (830, 380)
+        return (830, 405)
 
     def build_specific_controls(self, parent):
         pass
@@ -556,10 +642,123 @@ class BaseBreakpointWidget(BaseWidget):
         pass
 
     def _set_target_inputs_locked(self, locked: bool):
+        st = "disabled" if locked else "normal"
         if hasattr(self, "target_entry") and self.target_entry.winfo_exists():
             if locked and self.sym_ctrl is not None:
                 self.sym_ctrl.hide_popup()
-            self.target_entry.configure(state="disabled" if locked else "normal")
+            self.target_entry.configure(state=st)
+        if hasattr(self, "cond_chk") and self.cond_chk.winfo_exists():
+            self.cond_chk.configure(state=st)
+        if hasattr(self, "cond_entry") and self.cond_entry.winfo_exists():
+            self.cond_entry.configure(state=st)
+        if hasattr(self, "btn_clear_cond") and self.btn_clear_cond.winfo_exists():
+            self.btn_clear_cond.configure(state=st)
+
+    def has_active_condition(self) -> bool:
+        return bool(self.cond_enabled.get() and self.cond_expr.get().strip())
+
+    def is_condition_valid(self) -> bool:
+        if not self.has_active_condition():
+            return True
+        return self._compiled_cond is not None and not self._cond_error
+
+    def _on_cond_key_release(self, _event=None):
+        if self._suppress_cond_trace or self.is_armed or self.is_halted_here:
+            return
+        txt = self.cond_expr.get().strip()
+        self._suppress_cond_trace = True
+        try:
+            if txt and not self.cond_enabled.get():
+                self.cond_enabled.set(True)
+            elif not txt and self.cond_enabled.get():
+                self.cond_enabled.set(False)
+        finally:
+            self._suppress_cond_trace = False
+        self._validate_condition_ui()
+
+    def _on_cond_toggled(self):
+        if self._suppress_cond_trace or self.is_armed or self.is_halted_here:
+            return
+        if self.cond_enabled.get() and not self.cond_expr.get().strip():
+            if hasattr(self, "cond_entry") and self.cond_entry.winfo_exists():
+                self.cond_entry.focus_set()
+        self._validate_condition_ui()
+
+    def _clear_condition(self):
+        if self.is_armed or self.is_halted_here or getattr(self.app, "session_detached", False):
+            return
+        self._suppress_cond_trace = True
+        try:
+            self.cond_expr.set("")
+            self.cond_enabled.set(False)
+        finally:
+            self._suppress_cond_trace = False
+        self._validate_condition_ui()
+
+    @staticmethod
+    def _format_cond_obs(obs: dict, max_items: int = 3) -> str:
+        if not obs:
+            return ""
+        items = list(obs.items())[:max_items]
+        extra = len(obs) - len(items)
+        s = ", ".join(f"{k}={v}" for k, v in items)
+        return f"{s} (+{extra})" if extra > 0 else s
+
+    def _validate_condition_ui(self):
+        if not hasattr(self, "cond_status_lbl") or not self.cond_status_lbl.winfo_exists():
+            return
+        raw = self.cond_expr.get().strip()
+        enabled = bool(self.cond_enabled.get())
+
+        if not raw:
+            self._compiled_cond = None
+            self._cond_error = ""
+            self.cond_entry.configure(border_color="#3E4C59")
+            if enabled:
+                self.cond_status_lbl.configure(
+                    text="Enter an expression (or uncheck 'If:' for unconditional)",
+                    text_color="#90A4AE",
+                )
+            else:
+                self.cond_status_lbl.configure(
+                    text="(Unconditional — stops on every hit)",
+                    text_color="#78909C",
+                )
+            self._sync_arm_and_border_state()
+            return
+
+        if not enabled:
+            self._compiled_cond = None
+            self._cond_error = ""
+            self.cond_entry.configure(border_color="#3E4C59")
+            self.cond_status_lbl.configure(
+                text="(Condition bypassed — check 'If:' to enable)",
+                text_color="#78909C",
+            )
+            self._sync_arm_and_border_state()
+            return
+
+        try:
+            comp = compile_bp_condition(raw, self.app, var_fmt_overrides=self._var_fmt_overrides)
+            self._compiled_cond = comp
+            self._cond_error = ""
+            if not self.is_armed and not self.is_halted_here:
+                self.cond_entry.configure(border_color="#2E7D32")
+                desc = comp.describe_targets() if comp else ""
+                self.cond_status_lbl.configure(
+                    text=f"✔ Ready: {self._clip(desc, 56)}",
+                    text_color="#69F0AE",
+                )
+        except ConditionCompileError as err:
+            self._compiled_cond = None
+            self._cond_error = str(err)
+            if not self.is_armed and not self.is_halted_here:
+                self.cond_entry.configure(border_color="#FF5252")
+                self.cond_status_lbl.configure(
+                    text=f"✖ {self._clip(self._cond_error, 68)}",
+                    text_color="#FF5252",
+                )
+        self._sync_arm_and_border_state()
 
     def is_target_valid(self) -> bool:
         if self.sym_ctrl is None:
@@ -578,7 +777,7 @@ class BaseBreakpointWidget(BaseWidget):
             return
 
         self._set_target_inputs_locked(False)
-        valid = self.is_target_valid()
+        valid = self.is_target_valid() and self.is_condition_valid()
         self.arm_btn.configure(state="normal" if valid else "disabled")
         self.configure(border_color=self._base_border_color if valid else "#FF5252")
 
@@ -631,13 +830,22 @@ class BaseBreakpointWidget(BaseWidget):
             self.configure(border_color=self._base_border_color)
             desc = getattr(self, "bp_desc", "Trigger")
             n_w = sum(1 for vn in self.watched_vars if vn in self.var_rows)
-            self.exec_badge.configure(text=" ● ARMED — WAITING ", fg_color="#6D4C00", text_color="#FFD740")
+            if self._armed_cond is not None:
+                sk = self._cond_skipped_hits
+                badge_s = f" ● ARMED (IF) — SKIPPED: {sk} " if sk > 0 else " ● ARMED (CONDITIONAL) "
+                self.exec_badge.configure(text=badge_s, fg_color="#6D4C00", text_color="#FFD740")
+                default_note = (
+                    f"If ({self._clip(self._armed_cond.expr, 42)}) — {n_w} var(s) queued on match."
+                )
+            else:
+                self.exec_badge.configure(text=" ● ARMED — WAITING ", fg_color="#6D4C00", text_color="#FFD740")
+                default_note = f"Monitoring hardware trigger ({desc}) — {n_w} var(s) queued for snapshot."
             self.exec_confirm_lbl.configure(
-                text=note or f"Monitoring hardware trigger ({desc}) — {n_w} var(s) queued for snapshot.",
+                text=note or default_note,
                 text_color="#FFD740",
             )
         else:
-            valid = self.is_target_valid()
+            valid = self.is_target_valid() and self.is_condition_valid()
             self.configure(border_color=self._base_border_color if valid else "#FF5252")
             self.exec_badge.configure(text=" DISARMED ", fg_color="#2E343B", text_color="#B0BEC5")
             self.exec_confirm_lbl.configure(
@@ -845,6 +1053,7 @@ class BaseBreakpointWidget(BaseWidget):
         self._cancel_flash_timer()
         self.is_armed = False
         self.is_halted_here = False
+        self._armed_cond = None
         if not self.winfo_exists():
             return
         self.arm_btn.configure(text="Arm Breakpoint", fg_color="#00838F", hover_color="#006064")
@@ -853,6 +1062,7 @@ class BaseBreakpointWidget(BaseWidget):
             text=f"Disarmed ({note})" if note else "Status: Disarmed",
             text_color="#FFB74D" if note else "gray",
         )
+        self._validate_condition_ui()
         self._set_banner_idle(armed=False, note=f"Disarmed: {note}" if note else None)
 
     def _set_halt_action_buttons(self, enabled: bool):
@@ -1093,6 +1303,7 @@ class BaseBreakpointWidget(BaseWidget):
                 self.add_watch_ctrl.revalidate()
             except Exception:
                 pass
+        self._validate_condition_ui()
         self._sync_arm_and_border_state()
 
         # Re-annotate active stop banner immediately if .lst or .map was loaded while already halted
@@ -1503,6 +1714,8 @@ class BaseBreakpointWidget(BaseWidget):
         if not info:
             return
         info["fmt_var"].set(fmt_choice)
+        if not self.is_armed and not self.is_halted_here:
+            self._validate_condition_ui()
         self.update_single_row_display(vn)
 
     def _remove_selected_custom_watch(self):
@@ -1711,6 +1924,8 @@ class BaseBreakpointWidget(BaseWidget):
                 self._recompute_row_formatted_text(var_name)
         self._render_var_listbox()
         self._sync_selected_row_bar()
+        if not self.is_armed and not self.is_halted_here:
+            self._validate_condition_ui()
         if need_64_upgrade:
             self._upgrade_halted_rows_to_64(need_64_upgrade)
 
@@ -1797,6 +2012,8 @@ class BaseBreakpointWidget(BaseWidget):
             "watched_vars": sorted(self.watched_vars),
             "custom_watch_exprs": list(self._custom_watch_exprs),
             "var_formats": dict(self._var_fmt_overrides),
+            "cond_enabled": bool(self.cond_enabled.get()),
+            "cond_expr": self.cond_expr.get(),
         }
 
     def _apply_watchlist_state(self, state: dict):
@@ -1814,8 +2031,16 @@ class BaseBreakpointWidget(BaseWidget):
         self._var_fmt_overrides = {
             str(k): str(v) for k, v in raw_fmts.items() if str(v) in self.FORMATS
         }
+        self._suppress_cond_trace = True
+        try:
+            saved_cexpr = str(state.get("cond_expr") or "")
+            self.cond_expr.set(saved_cexpr)
+            self.cond_enabled.set(bool(state.get("cond_enabled", False) and saved_cexpr.strip()))
+        finally:
+            self._suppress_cond_trace = False
         self.populate_selector_rows()
         self.populate_var_rows()
+        self._validate_condition_ui()
 
     # --- BREAKPOINT ARM / HALT / STEP / RESUME LIFECYCLE ---
     def toggle_arm(self):
@@ -1823,6 +2048,10 @@ class BaseBreakpointWidget(BaseWidget):
             if not self.is_target_valid():
                 if self.sym_ctrl is not None:
                     self.sym_ctrl.revalidate()
+                return
+            self._validate_condition_ui()
+            if not self.is_condition_valid():
+                self.app.log_msg(f"Breakpoint Condition ERROR: {self._cond_error}")
                 return
             trig = self.resolve_trigger_command()
             if not trig:
@@ -1832,8 +2061,16 @@ class BaseBreakpointWidget(BaseWidget):
             self.set_cmd = set_cmd
             self.clear_cmd = clear_cmd
             self.bp_desc = desc
+            self._armed_cond = self._compiled_cond if self.has_active_condition() else None
+            self._cond_total_hits = 0
+            self._cond_skipped_hits = 0
+            self._cond_last_obs = {}
+            self._cond_match_note = ""
+            self._cond_false_times.clear()
+            self._cond_rate_warned = False
 
             def _arm_task():
+                err_msg = None
                 with self.app.jtag_lock:
                     try:
                         with OpenOCDSession(timeout=12.0) as ocd:
@@ -1851,31 +2088,38 @@ class BaseBreakpointWidget(BaseWidget):
                                 raise RuntimeError(set_resp or "Hardware trigger slot unavailable on target.")
 
                         self.is_armed = True
-
-                        def _armed_ui():
-                            if not self.winfo_exists():
-                                return
-                            self.arm_btn.configure(text="Disarm", fg_color="#C62828", hover_color="#b71c1c")
-                            self.status_lbl.configure(text=f"Armed ({self.bp_desc})", text_color="#FFD740")
-                            self._set_banner_idle(armed=True)
-                            self.app.log_msg(f"Armed {self.bp_desc} at {self.active_bp_addr}")
-                            self._schedule_halt_poll(200)
-
-                        try:
-                            self.after(0, _armed_ui)
-                        except Exception:
-                            pass
                     except Exception as e:
+                        self._armed_cond = None
                         err_msg = str(e)
                         if "wp " in (self.set_cmd or "") and " 8 " in (self.set_cmd or ""):
                             err_msg += (
                                 " (Tip: 8-byte watchpoints require RV64 NAPOT trigger support & 8-byte alignment — "
                                 "set Bytes='4' on RV32 / exact-match triggers.)"
                             )
-                        try:
-                            self.after(0, lambda err=err_msg: self.app.log_msg(f"Breakpoint Arm ERROR: {err}"))
-                        except Exception:
-                            pass
+
+                if err_msg is not None:
+                    self.app.after(0, lambda err=err_msg: self.app.log_msg(f"Breakpoint Arm ERROR: {err}"))
+                    return
+
+                def _armed_ui():
+                    if not self.winfo_exists():
+                        return
+                    self.arm_btn.configure(text="Disarm", fg_color="#C62828", hover_color="#b71c1c")
+                    self.status_lbl.configure(text=f"Armed ({self.bp_desc})", text_color="#FFD740")
+                    if self._armed_cond is not None:
+                        self.cond_status_lbl.configure(
+                            text="● Active (0 hits skipped)",
+                            text_color="#FFD740",
+                        )
+                        self.app.log_msg(
+                            f"Armed {self.bp_desc} at {self.active_bp_addr} [If: {self._armed_cond.expr}]"
+                        )
+                    else:
+                        self.app.log_msg(f"Armed {self.bp_desc} at {self.active_bp_addr}")
+                    self._set_banner_idle(armed=True)
+                    self._schedule_halt_poll(120 if self._armed_cond is not None else 200)
+
+                self.app.after(0, _armed_ui)
 
             threading.Thread(target=_arm_task, daemon=True).start()
         else:
@@ -1887,6 +2131,7 @@ class BaseBreakpointWidget(BaseWidget):
         was_owner_of_halt = self.is_halted_here
         self.is_armed = False
         self.is_halted_here = False
+        self._armed_cond = None
 
         def _disarm_task():
             with self.app.jtag_lock:
@@ -1913,13 +2158,11 @@ class BaseBreakpointWidget(BaseWidget):
                 self.arm_btn.configure(text="Arm Breakpoint", fg_color="#00838F", hover_color="#006064")
                 self._set_halt_action_buttons(False)
                 self.status_lbl.configure(text="Status: Disarmed", text_color="gray")
+                self._validate_condition_ui()
                 self._set_banner_idle(armed=False)
                 self.app.log_msg("Breakpoint disarmed.")
 
-            try:
-                self.after(0, _disarmed_ui)
-            except Exception:
-                pass
+            self.app.after(0, _disarmed_ui)
 
         threading.Thread(target=_disarm_task, daemon=True).start()
 
@@ -1935,6 +2178,9 @@ class BaseBreakpointWidget(BaseWidget):
 
         def _check_task():
             hit_detected = False
+            false_skipped = False
+            cond_eval_err = None
+            obs_snapshot = {}
             with self.app.jtag_lock:
                 if (
                     self.is_armed
@@ -1942,12 +2188,74 @@ class BaseBreakpointWidget(BaseWidget):
                     and not getattr(self.app, "target_halted_at_bp", False)
                 ):
                     try:
-                        with OpenOCDSession(timeout=1.5) as ocd:
-                            state = ocd.send("[target current] curstate")
+                        armed_cond = self._armed_cond
+                        sess_to = 5.0 if armed_cond is not None else 1.5
+                        with OpenOCDSession(timeout=sess_to) as ocd:
+                            state = (ocd.send("[target current] curstate") or "").strip().lower()
                             if "halted" in state:
-                                hit_detected = True
-                                self.is_halted_here = True
-                                self.app.target_halted_at_bp = True
+                                self._cond_total_hits += 1
+                                hit_num = self._cond_total_hits
+                                if armed_cond is None:
+                                    self._cond_match_note = ""
+                                    hit_detected = True
+                                    self.is_halted_here = True
+                                    self.app.target_halted_at_bp = True
+                                else:
+                                    is_wp_trig = bool(
+                                        getattr(self, "set_cmd", None)
+                                        and self.set_cmd.strip().lower().startswith("wp ")
+                                    )
+                                    try:
+                                        if is_wp_trig:
+                                            # RISC-V mcontrol triggers halt BEFORE the memory access commits;
+                                            # step 1 instruction with wp cleared so RAM reflects the newly written value.
+                                            if getattr(self, "clear_cmd", None):
+                                                ocd.send(self.clear_cmd)
+                                            try:
+                                                ocd.send("step")
+                                                matched, obs_snapshot = armed_cond.evaluate(ocd, hit_count=hit_num)
+                                            finally:
+                                                if getattr(self, "set_cmd", None):
+                                                    ocd.send(self.set_cmd)
+                                            if not matched:
+                                                ocd.send("resume")
+                                        else:
+                                            matched, obs_snapshot = armed_cond.evaluate(ocd, hit_count=hit_num)
+                                            if not matched:
+                                                cur_pc = read_riscv_pc(ocd)
+                                                if getattr(self, "clear_cmd", None):
+                                                    ocd.send(self.clear_cmd)
+                                                active_bps = get_active_ocd_bp_addrs(ocd)
+                                                had_other_bp = (cur_pc is not None) and (cur_pc in active_bps)
+                                                if had_other_bp:
+                                                    ocd.send(f"rbp 0x{cur_pc:08X}")
+                                                ocd.send("step")
+                                                if had_other_bp:
+                                                    ocd.send(f"bp 0x{cur_pc:08X} 2 hw")
+                                                if getattr(self, "set_cmd", None):
+                                                    ocd.send(self.set_cmd)
+                                                ocd.send("resume")
+
+                                        self._cond_last_obs = dict(obs_snapshot)
+                                        if matched:
+                                            hit_detected = True
+                                            self.is_halted_here = True
+                                            self.app.target_halted_at_bp = True
+                                            obs_s = self._format_cond_obs(obs_snapshot)
+                                            obs_part = f" [{obs_s}]" if obs_s else ""
+                                            self._cond_match_note = (
+                                                f"If ({self._clip(armed_cond.expr, 34)}) TRUE on hit #{hit_num} "
+                                                f"({self._cond_skipped_hits} skipped){obs_part}"
+                                            )
+                                        else:
+                                            false_skipped = True
+                                            self._cond_skipped_hits += 1
+                                    except ConditionEvalError as ce:
+                                        cond_eval_err = str(ce)
+                                        hit_detected = True
+                                        self.is_halted_here = True
+                                        self.app.target_halted_at_bp = True
+                                        self._cond_match_note = f"⚠ Halted (Condition Error: {cond_eval_err})"
                     except Exception:
                         pass
 
@@ -1955,14 +2263,43 @@ class BaseBreakpointWidget(BaseWidget):
                 if not self.winfo_exists():
                     return
                 if hit_detected:
+                    if cond_eval_err:
+                        self.app.log_msg(f"[Conditional Breakpoint] Kept target HALTED due to evaluation error: {cond_eval_err}")
                     self.on_breakpoint_hit()
+                elif false_skipped and self.is_armed and not getattr(self.app, "session_detached", False):
+                    now_t = time.monotonic()
+                    self._cond_false_times.append(now_t)
+                    recent = [t for t in self._cond_false_times if (now_t - t) <= 2.0]
+                    high_rate = len(recent) >= 8
+                    obs_s = self._format_cond_obs(obs_snapshot)
+                    obs_part = f" [{obs_s}]" if obs_s else ""
+                    sk = self._cond_skipped_hits
+                    if high_rate:
+                        self.cond_status_lbl.configure(
+                            text=f"⚠ Skipped: {sk} (>4 hits/s — JTAG halts may slow loop){obs_part}",
+                            text_color="#FFB74D",
+                        )
+                        if not self._cond_rate_warned:
+                            self._cond_rate_warned = True
+                            self.app.log_msg(
+                                f"[Conditional Breakpoint] Notice: High false-hit rate on '{self.bp_desc}' "
+                                f"({sk} hits auto-resumed). Frequent JTAG halts can throttle tight real-time loops."
+                            )
+                    else:
+                        self.cond_status_lbl.configure(
+                            text=f"● Skipped: {sk} (False{obs_part})",
+                            text_color="#4DD0E1",
+                        )
+                    self.exec_badge.configure(
+                        text=f" ● ARMED (IF) — SKIPPED: {sk} ",
+                        fg_color="#6D4C00",
+                        text_color="#FFD740",
+                    )
+                    self._schedule_halt_poll(60 if high_rate else 100)
                 elif self.is_armed and not getattr(self.app, "session_detached", False):
-                    self._schedule_halt_poll(200)
+                    self._schedule_halt_poll(120 if self._armed_cond is not None else 200)
 
-            try:
-                self.after(0, _after_check)
-            except Exception:
-                pass
+            self.app.after(0, _after_check)
 
         threading.Thread(target=_check_task, daemon=True).start()
 
@@ -2012,15 +2349,25 @@ class BaseBreakpointWidget(BaseWidget):
 
                 if ctx:
                     trig_desc = getattr(self, "bp_desc", "Trigger")
+                    if self._cond_match_note:
+                        confirm_s = f"{self._cond_match_note}  |  {snap_note}"
+                        is_err_note = self._cond_match_note.startswith("⚠")
+                        self.cond_status_lbl.configure(
+                            text=self._clip(self._cond_match_note, 72),
+                            text_color="#FFB74D" if is_err_note else "#00E676",
+                        )
+                    else:
+                        confirm_s = f"Caught {trig_desc}  |  {snap_note}"
                     self._render_execution_context(
                         ctx,
                         badge_text=f"● STOPPED AT BREAKPOINT{hart_tag}",
-                        confirm_text=f"Caught {trig_desc}  |  {snap_note}",
+                        confirm_text=confirm_s,
                         is_step=False,
                     )
 
+                cond_log = f" [{self._cond_match_note}]" if self._cond_match_note else ""
                 self.app.log_msg(
-                    f"Breakpoint hit{hart_tag} at PC={loc_str}. Auto-poll disabled; {snap_note}."
+                    f"Breakpoint hit{hart_tag} at PC={loc_str}.{cond_log} Auto-poll disabled; {snap_note}."
                 )
                 self.app.refresh_other_widgets_halted()
 
@@ -2225,6 +2572,8 @@ class BaseBreakpointWidget(BaseWidget):
         keep = self.keep_armed.get()
 
         def _resume_task():
+            rearmed_ok = False
+            resume_err = None
             with self.app.jtag_lock:
                 try:
                     with OpenOCDSession(timeout=10.0) as ocd:
@@ -2241,7 +2590,6 @@ class BaseBreakpointWidget(BaseWidget):
 
                         if had_other_bp:
                             ocd.send(f"bp 0x{cur_pc:08X} 2 hw")
-                        rearmed_ok = False
                         if keep and getattr(self, "set_cmd", None):
                             set_resp = (ocd.send(self.set_cmd) or "").lower()
                             if not any(err in set_resp for err in ("error", "can't add", "failed", "resource", "unable")):
@@ -2251,32 +2599,43 @@ class BaseBreakpointWidget(BaseWidget):
                     self.app.target_halted_at_bp = False
                     self.is_halted_here = False
                     self.is_armed = rearmed_ok
-
-                    def _update_ui():
-                        if not self.winfo_exists():
-                            return
-                        if hasattr(self.app, "update_hart_badge_state"):
-                            self.app.update_hart_badge_state("running")
-                        if rearmed_ok:
-                            self.arm_btn.configure(text="Disarm", fg_color="#C62828", hover_color="#b71c1c")
-                            self._set_halt_action_buttons(False)
-                            self.status_lbl.configure(text=f"Armed ({self.bp_desc})", text_color="#FFD740")
-                            self._set_banner_idle(
-                                armed=True, note=f"Target resumed — trigger re-armed ({self.bp_desc})."
-                            )
-                            self.app.log_msg("Target resumed (breakpoint re-armed).")
-                            self._schedule_halt_poll(200)
-                        else:
-                            self.is_armed = False
-                            self._set_halt_action_buttons(False)
-                            self.arm_btn.configure(text="Arm Breakpoint", fg_color="#00838F", hover_color="#006064")
-                            self.status_lbl.configure(text="Status: Disarmed", text_color="gray")
-                            self._set_banner_idle(armed=False, note="Target resumed — trigger disarmed.")
-                            self.app.log_msg("Target resumed (breakpoint disarmed).")
-
-                    self.after(0, _update_ui)
                 except Exception as e:
-                    self.after(0, lambda err=str(e): self.app.log_msg(f"Resume ERROR: {err}"))
+                    resume_err = str(e)
+
+            if resume_err is not None:
+                self.app.after(0, lambda err=resume_err: self.app.log_msg(f"Resume ERROR: {err}"))
+                return
+
+            def _update_ui():
+                if not self.winfo_exists():
+                    return
+                if hasattr(self.app, "update_hart_badge_state"):
+                    self.app.update_hart_badge_state("running")
+                if rearmed_ok:
+                    self.arm_btn.configure(text="Disarm", fg_color="#C62828", hover_color="#b71c1c")
+                    self._set_halt_action_buttons(False)
+                    self.status_lbl.configure(text=f"Armed ({self.bp_desc})", text_color="#FFD740")
+                    if self._armed_cond is not None:
+                        self.cond_status_lbl.configure(
+                            text=f"● Active ({self._cond_skipped_hits} skipped, {self._cond_total_hits} total hits)",
+                            text_color="#FFD740",
+                        )
+                    self._set_banner_idle(
+                        armed=True, note=f"Target resumed — trigger re-armed ({self.bp_desc})."
+                    )
+                    self.app.log_msg("Target resumed (breakpoint re-armed).")
+                    self._schedule_halt_poll(120 if self._armed_cond is not None else 200)
+                else:
+                    self.is_armed = False
+                    self._armed_cond = None
+                    self._set_halt_action_buttons(False)
+                    self.arm_btn.configure(text="Arm Breakpoint", fg_color="#00838F", hover_color="#006064")
+                    self.status_lbl.configure(text="Status: Disarmed", text_color="gray")
+                    self._validate_condition_ui()
+                    self._set_banner_idle(armed=False, note="Target resumed — trigger disarmed.")
+                    self.app.log_msg("Target resumed (breakpoint disarmed).")
+
+            self.app.after(0, _update_ui)
 
         threading.Thread(target=_resume_task, daemon=True).start()
 
