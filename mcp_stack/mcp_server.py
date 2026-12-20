@@ -80,6 +80,8 @@ _KNOWN_CONFIG_KEYS = {
     "jtag_speed",
     "auto_start_openocd",
     "auto_start_ocd",
+    "launch",
+    "launch_path",
     "elf",
     "elf_path",
     "map",
@@ -355,6 +357,7 @@ def load_server_config_file(
             if _pick("auto_start_openocd", "auto_start_ocd") is not None
             else None
         ),
+        "launch": _resolve_cfg_path_value(_pick("launch", "launch_path"), base_dir),
         "elf": _resolve_cfg_path_value(_pick("elf", "elf_path"), base_dir),
         "map": _resolve_cfg_path_value(_pick("map", "map_path"), base_dir),
         "lst": _resolve_cfg_path_value(_pick("lst", "lst_path"), base_dir),
@@ -501,6 +504,7 @@ def _resolve_startup_settings(args: argparse.Namespace) -> Tuple[Dict[str, Any],
         "ocd_cfg": _first_not_none(getattr(args, "ocd_cfg", None), _env_str("RISCV_MCP_OCD_CFG"), cfg_vals.get("ocd_cfg")),
         "extra_ocd_cmds": _first_not_none(getattr(args, "extra_ocd_cmds", None), _env_str("RISCV_MCP_EXTRA_OCD_CMDS"), cfg_vals.get("extra_ocd_cmds"), default=""),
         "jtag_speed_khz": _first_not_none(getattr(args, "jtag_speed_khz", None), _env_str("RISCV_MCP_JTAG_SPEED_KHZ"), cfg_vals.get("jtag_speed_khz")),
+        "launch": _first_not_none(getattr(args, "launch", None), _env_str("RISCV_MCP_LAUNCH"), cfg_vals.get("launch")),
         "elf": _first_not_none(getattr(args, "elf", None), _env_str("RISCV_MCP_ELF"), cfg_vals.get("elf")),
         "map": _first_not_none(getattr(args, "map", None), _env_str("RISCV_MCP_MAP"), cfg_vals.get("map")),
         "lst": _first_not_none(getattr(args, "lst", None), _env_str("RISCV_MCP_LST"), cfg_vals.get("lst")),
@@ -582,6 +586,55 @@ _WRITE_ITEM_SCHEMA: Dict[str, Any] = {
 }
 
 
+_TRIGGER_SPEC_SCHEMA: Dict[str, Any] = {
+    "type": ["object", "null"],
+    "default": None,
+    "description": (
+        "Optional software-polled oscilloscope trigger (bounded synchronous wait, max 25s). "
+        "Monitors channels[0] by default or an external `source_expr` sampled in the same JTAG halt."
+    ),
+    "properties": {
+        "condition": {
+            "type": "string",
+            "enum": [
+                "rising", "falling", "either", "above", "below",
+                "equal", "change", "bit_set", "bit_rise",
+                "Rising ↗", "Falling ↘", "Either ⇅", "Above (>)", "Below (<)",
+                "Equal (==)", "Change (≠)", "Bit Set (&)", "Bit Rise (&↗)",
+            ],
+            "default": "rising",
+            "description": "Edge, level, or bitmask trigger condition.",
+        },
+        "level": {
+            "type": ["number", "string", "null"],
+            "default": 1,
+            "description": "Threshold number or integer bitmask (e.g. 50000, -12.5, '0x08'). Ignored for 'change'.",
+        },
+        "source_expr": {
+            "type": ["string", "null"],
+            "default": None,
+            "description": "Optional external C variable / struct.field / 0xAddr to trigger on (sampled in the same halt). Omit or 'Self' to trigger on channels[0].",
+        },
+        "pre_trigger_pct": {
+            "type": ["integer", "string"],
+            "default": 25,
+            "description": "Percentage of num_samples captured BEFORE T=0 (e.g. 0, 25, 50, 75).",
+        },
+        "timeout_s": {
+            "type": "number",
+            "default": 5.0,
+            "description": "Maximum seconds to wait while armed (clamped to 0.1..25.0s so MCP calls never hang).",
+        },
+        "on_timeout": {
+            "type": "string",
+            "enum": ["abort", "force"],
+            "default": "abort",
+            "description": "'abort' returns timed_out=true error if trigger does not fire; 'force' captures a baseline window immediately on timeout.",
+        },
+    },
+}
+
+
 def build_tool_registry(
     core: HeadlessDebuggerCore,
     extension_paths: Optional[Sequence[str]] = None,
@@ -601,8 +654,9 @@ def build_tool_registry(
         extra_ocd_cmds: Optional[str] = None,
         jtag_speed_khz: Optional[Union[int, str]] = None,
         ocd_exe_path: Optional[str] = None,
+        launch_path: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Load .elf / .map / .lst symbols, OpenOCD .cfg, C source roots, global target hart ('auto', name, or index), extra pre-CFG OCD commands (e.g. 'set DEVICE MPFS'), and JTAG speed override (kHz)."""
+        """Load .elf / .map / .lst symbols, SoftConsole .launch profile, OpenOCD .cfg, C source roots, global target hart ('auto', name, or index), extra pre-CFG OCD commands (e.g. 'set DEVICE MPFS'), and JTAG speed override (kHz)."""
         return json_safe(
             core.load_firmware_context(
                 elf_path=elf_path,
@@ -616,6 +670,7 @@ def build_tool_registry(
                 extra_ocd_cmds=extra_ocd_cmds,
                 jtag_speed_khz=jtag_speed_khz,
                 ocd_exe_path=ocd_exe_path,
+                launch_path=launch_path,
             )
         )
 
@@ -656,12 +711,14 @@ def build_tool_registry(
     def get_target_status(
         include_halt_source_window: bool = True,
         target_hart: Optional[str] = None,
+        evaluate_conditions: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
-        """Check OpenOCD connection, global hart indicator, running/halted state, active hardware triggers, and halted PC/RA/SP/C-source context without resuming."""
+        """Check OpenOCD connection, global hart indicator, running/halted state, active hardware triggers, halted PC/RA/SP/C-source context without resuming, and optionally evaluate read-only C/register boolean conditions (e.g. 'r_gain > 50000 && $a0 == 1')."""
         return json_safe(
             core.get_target_status(
                 include_halt_source_window=include_halt_source_window,
                 target_hart=target_hart,
+                evaluate_conditions=evaluate_conditions,
             )
         )
 
@@ -700,14 +757,16 @@ def build_tool_registry(
         interval_ms: int = 100,
         save_csv_path: Optional[str] = None,
         target_hart: Optional[str] = None,
+        trigger: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Sample 1..8 C expressions in lockstep over time (interval_ms >= 50, JTAG duty-cycle guarded) into a server-side capture_id."""
+        """Sample 1..8 C expressions in lockstep over time (interval_ms >= 50, JTAG duty-cycle guarded, optional bounded-timeout software oscilloscope `trigger` with pre/post window and external `source_expr`) into a server-side capture_id."""
         return core.capture_time_series(
             channels=channels,
             num_samples=num_samples,
             interval_ms=interval_ms,
             save_csv_path=save_csv_path,
             target_hart=target_hart,
+            trigger=trigger,
         )
 
     def analyze_waveform(
@@ -798,6 +857,11 @@ def build_tool_registry(
                         "description": "Optional pre-start JTAG clock speed in kHz (e.g. 2000) or 'Default (.cfg)'.",
                     },
                     "ocd_exe_path": {"type": ["string", "null"], "default": None},
+                    "launch_path": {
+                        "type": ["string", "null"],
+                        "default": None,
+                        "description": "Optional Microchip SoftConsole / Eclipse Embedded CDT *.launch file to auto-import .elf, .cfg, extra_ocd_cmds (e.g. 'set DEVICE MPFS'), and JTAG speed.",
+                    },
                 },
             },
         },
@@ -850,6 +914,12 @@ def build_tool_registry(
                 "properties": {
                     "include_halt_source_window": {"type": "boolean", "default": True},
                     "target_hart": {"type": ["string", "null"], "default": None},
+                    "evaluate_conditions": {
+                        "type": ["array", "null"],
+                        "items": {"type": "string"},
+                        "default": None,
+                        "description": "Optional 1..16 read-only C/Python boolean expressions over DWARF globals, struct.field, ptr->field, *0xAddr / mem32(), and RISC-V registers ($pc, $ra, $sp, $a0..$a7).",
+                    },
                 },
             },
         },
@@ -888,6 +958,7 @@ def build_tool_registry(
                     "ring_head_expr": {"type": ["string", "null"], "default": None},
                     "save_csv_path": {"type": ["string", "null"], "default": None},
                     "target_hart": {"type": ["string", "null"], "default": None},
+                    "trigger": _TRIGGER_SPEC_SCHEMA,
                 },
                 "required": ["base_expr"],
             },
@@ -904,6 +975,7 @@ def build_tool_registry(
                     "interval_ms": {"type": "integer", "default": 100},
                     "save_csv_path": {"type": ["string", "null"], "default": None},
                     "target_hart": {"type": ["string", "null"], "default": None},
+                    "trigger": _TRIGGER_SPEC_SCHEMA,
                 },
                 "required": ["channels"],
             },
@@ -1314,6 +1386,11 @@ def _parse_cli_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=False,
         help="Force auto_start_openocd=False even if enabled in mcp_server_config.json or env",
     )
+    p.add_argument(
+        "--launch",
+        default=None,
+        help="Optional Microchip SoftConsole *.launch file to auto-populate .elf, .cfg, extra OCD cmds, and JTAG speed",
+    )
     p.add_argument("--elf", default=None, help="Optional initial .elf path")
     p.add_argument("--map", default=None, help="Optional initial .map path")
     p.add_argument("--lst", default=None, help="Optional initial .lst path")
@@ -1426,6 +1503,7 @@ def create_core_from_args(args: argparse.Namespace) -> HeadlessDebuggerCore:
 
     if any(
         [
+            resolved["launch"],
             resolved["elf"],
             resolved["map"],
             resolved["lst"],
@@ -1451,6 +1529,7 @@ def create_core_from_args(args: argparse.Namespace) -> HeadlessDebuggerCore:
                 extra_ocd_cmds=resolved["extra_ocd_cmds"] if resolved["extra_ocd_cmds"] else None,
                 jtag_speed_khz=resolved["jtag_speed_khz"],
                 ocd_exe_path=resolved["ocd_exe"],
+                launch_path=resolved["launch"],
             )
         finally:
             setattr(core, "_suppress_autostart", False)

@@ -19,8 +19,6 @@ matplotlib.use("TkAgg")
 from core.ocd_backend import (
     AUTO_HART_LABEL,
     DEFAULT_SOFTCONSOLE_GCC_BIN,
-    get_requested_target_hart,
-    normalize_hart_spec,
     set_hart_event_callback,
     set_requested_target_hart,
     stop_openocd_console,
@@ -184,6 +182,8 @@ class ModernOpenOCD_GUI(
         self._sync_plot_interval = 500
         self._sync_overrun_streak = 0
         self._sync_fail_streak = 0
+        self.acquisition_paused = False
+        self._acq_pause_gen = 0
         self.read_all_auto = ctk.BooleanVar(value=False)
         self.read_all_interval = ctk.StringVar(value="1000")
         self._read_all_timer = None
@@ -214,6 +214,7 @@ class ModernOpenOCD_GUI(
         self.ocd_jtag_speed = ctk.StringVar(value="Default (.cfg)")
 
         self.DEFAULT_HART_CHOICES = [AUTO_HART_LABEL, "hart0", "hart1", "hart2", "hart3", "hart4"]
+        set_requested_target_hart("auto")
         self.target_hart_var = ctk.StringVar(value=AUTO_HART_LABEL)
         self._known_ocd_targets = []
         self._last_hart_evt = None
@@ -936,7 +937,7 @@ class ModernOpenOCD_GUI(
         self._tip(btn_align, "Align active Auto-Poll Read plots on the X-axis and poll together in one halt")
 
         # =====================================================================
-        # BAR 3: WIDGET PALETTE GROUPED BY ROLE (MONITOR | WRITE / TUNE | BREAKPOINTS)
+        # BAR 3: WIDGET PALETTE & CAPTURE (MONITOR | WRITE / TUNE | BREAKPOINTS | CAPTURE)
         # =====================================================================
         palette_bar = ctk.CTkFrame(self, fg_color="transparent")
         palette_bar.pack(fill="x", padx=20, pady=(3, 6))
@@ -1089,6 +1090,43 @@ class ModernOpenOCD_GUI(
             "(Note: 8-byte watchpoints require RV64 NAPOT trigger support & 8B alignment; RV32 defaults to 4B)",
         )
 
+        # Group 3D: Global Acquisition Pause / Resume & MATLAB / CSV / JSON Export
+        cap_cap = self._make_capsule(palette_bar, "CAPTURE", tag_color="#FFD54F", border_color="#4A3F23")
+        cap_cap.pack(side="right")
+
+        self.btn_pause_acq = ctk.CTkButton(
+            cap_cap,
+            text="⏸ Pause",
+            width=72,
+            height=btn_h,
+            fg_color="#455A64",
+            hover_color="#37474F",
+            text_color="#DCE4EE",
+            command=self.toggle_pause_acquisition,
+        )
+        self.btn_pause_acq.pack(side="left", padx=(0, 5), pady=4)
+        self._tip(
+            self.btn_pause_acq,
+            "Temporarily freeze all active plot & memory Auto-Poll loops in place (zero JTAG micro-halts).\n"
+            "Click '▶ Resume' to restore the exact pre-pause polling & trigger configuration.",
+        )
+
+        self.btn_export_data = ctk.CTkButton(
+            cap_cap,
+            text="📥 Export",
+            width=72,
+            height=btn_h,
+            fg_color="#00897B",
+            hover_color="#00695C",
+            command=self.export_workspace_data,
+        )
+        self.btn_export_data.pack(side="left", padx=(0, 8), pady=4)
+        self._tip(
+            self.btn_export_data,
+            "Export all Read Var waveforms (with timestamps, trigger T=0 & Mark: overlays), Mem Plotter RAM dumps\n"
+            "(exact 64-bit unsigned raw words), and scalar/bitfield snapshots to MATLAB (.mat), CSV (.csv), or JSON (.json).",
+        )
+
         # =====================================================================
         # 2D WIDGET WORKSPACE, LOG CONSOLE & FOOTER
         # =====================================================================
@@ -1168,7 +1206,7 @@ class ModernOpenOCD_GUI(
 
     # --- PERSISTENT LAST-SESSION MENU CONFIGURATION ---
     def _load_session_config(self) -> bool:
-        """Restores OpenOCD exe, cfg, extra args, JTAG speed, target hart, objcopy & poll period from last session."""
+        """Restores OpenOCD exe, cfg, extra args, JTAG speed, objcopy & poll period from last session (TARGET HART always starts at Auto)."""
         if not os.path.isfile(SESSION_CONFIG_PATH):
             return False
         self._loading_session_cfg = True
@@ -1182,7 +1220,6 @@ class ModernOpenOCD_GUI(
             cfg_p = str(data.get("ocd_cfg_path") or "").strip()
             extra_s = str(data.get("extra_ocd_cmds") or "").strip()
             spd_s = str(data.get("jtag_speed") or "").strip()
-            hart_s = str(data.get("target_hart") or "").strip()
             objcopy_s = str(data.get("objcopy_path") or "").strip()
             iv_s = str(data.get("read_all_interval") or "").strip()
             rst_mode_s = str(data.get("reset_mode") or "").strip()
@@ -1209,18 +1246,11 @@ class ModernOpenOCD_GUI(
                         merged_prof[k] = saved_prof[k]
                 self.launch_profile = merged_prof
 
-            if hart_s:
-                norm_hart = normalize_hart_spec(hart_s)
-                set_requested_target_hart(norm_hart)
-                if norm_hart == "auto":
-                    self._set_hart_combo_display(AUTO_HART_LABEL)
-                else:
-                    cur_vals = list(self.DEFAULT_HART_CHOICES)
-                    if hart_s not in cur_vals:
-                        cur_vals.insert(1, hart_s)
-                        self.hart_combo.configure(values=cur_vals)
-                    self._set_hart_combo_display(hart_s)
-                self._set_hart_badge_offline(connecting=False)
+            # Always start TARGET HART at Auto (OCD Current) with clean default choices
+            set_requested_target_hart("auto")
+            self.hart_combo.configure(values=self.DEFAULT_HART_CHOICES)
+            self._set_hart_combo_display(AUTO_HART_LABEL)
+            self._set_hart_badge_offline(connecting=False)
 
             self._refresh_cfg_smp_hint()
             self._refresh_launch_btn_badge()
@@ -1230,7 +1260,6 @@ class ModernOpenOCD_GUI(
                 or cfg_p
                 or extra_s
                 or (spd_s and spd_s != "Default (.cfg)")
-                or (hart_s and normalize_hart_spec(hart_s) != "auto")
                 or self.launch_profile.get("launch_name")
             )
         except Exception as exc:
@@ -1251,15 +1280,9 @@ class ModernOpenOCD_GUI(
                 return
             self._schedule_save_session_config()
 
-        def _on_hart_var_changed(*_args):
-            if self._loading_session_cfg or self._suppress_hart_cb:
-                return
-            self._schedule_save_session_config()
-
         self.ocd_exe_path.trace_add("write", _on_var_changed)
         self.ocd_cfg_path.trace_add("write", _on_cfg_var_changed)
         self.ocd_jtag_speed.trace_add("write", _on_var_changed)
-        self.target_hart_var.trace_add("write", _on_hart_var_changed)
         self.read_all_interval.trace_add("write", _on_var_changed)
         self.reset_mode_var.trace_add("write", _on_var_changed)
 
@@ -1287,19 +1310,11 @@ class ModernOpenOCD_GUI(
                 pass
             self._session_save_timer = None
 
-        req_hart = get_requested_target_hart()
-        if req_hart == "auto":
-            hart_to_save = AUTO_HART_LABEL
-        else:
-            typed_hart = self.target_hart_var.get().strip()
-            hart_to_save = typed_hart if (typed_hart and normalize_hart_spec(typed_hart) != "auto") else req_hart
-
         payload = {
             "ocd_exe_path": self.ocd_exe_path.get().strip(),
             "ocd_cfg_path": self.ocd_cfg_path.get().strip(),
             "extra_ocd_cmds": self.get_ocd_extra_cmds(),
             "jtag_speed": self.ocd_jtag_speed.get().strip() or "Default (.cfg)",
-            "target_hart": hart_to_save,
             "objcopy_path": self.get_objcopy_input_path(),
             "read_all_interval": self.read_all_interval.get().strip() or "1000",
             "reset_mode": self.reset_mode_var.get().strip() or RESET_MODE_RESTART_ALL_HARTS,

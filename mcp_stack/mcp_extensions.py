@@ -285,6 +285,21 @@ class ExtensionToolAPI:
         """Shortcut for `core.analyze_waveform(...)`."""
         return json_safe(self.core.analyze_waveform(capture_id=capture_id, **kwargs))
 
+    def eval_condition(self, expr: str, target_hart: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Read-only evaluation of a C/Python boolean expression over DWARF globals, struct/pointer
+        chains, raw memory (*0xAddr / mem32()), and RISC-V CPU registers ($pc, $ra, $sp, $a0..$a7).
+        """
+        res = self.core.evaluate_conditions([expr], target_hart=target_hart)
+        evals = res.get("evaluations") or []
+        if not res.get("ok") or not evals:
+            return json_safe({"ok": False, "expr": expr, "error": res.get("error") or "No result returned"})
+        return json_safe(evals[0])
+
+    def eval_conditions(self, conditions: Sequence[str], target_hart: Optional[str] = None) -> Dict[str, Any]:
+        """Batch read-only evaluation of 1..16 C/register boolean expressions inside a single JTAG session."""
+        return json_safe(self.core.evaluate_conditions(conditions=conditions, target_hart=target_hart))
+
     # --- Tool registration ---
 
     def add_tool(

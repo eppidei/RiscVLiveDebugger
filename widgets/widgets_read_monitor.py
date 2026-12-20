@@ -1,6 +1,5 @@
 # widgets_read_monitor.py
 import math
-import re
 import struct
 import threading
 import time
@@ -12,9 +11,17 @@ from matplotlib.figure import Figure
 from matplotlib.ticker import FuncFormatter
 
 from core.elf_dwarf import execute_address_plan
-from gui.gui_autocomplete import SymbolAutocomplete
 from core.ocd_backend import OpenOCDSession, format_ocd_read_cmd, parse_ocd_scalar_word
 from core.ocd_logger import debug_logger
+from core.read_trigger import (
+    LEVEL_LINE_CONDITIONS,
+    TRIG_CONDITIONS,
+    TRIG_MODES,
+    TRIG_PRE_CHOICES,
+)
+from gui.gui_autocomplete import SymbolAutocomplete
+from widgets.read_monitor_bitfields import ReadMonitorBitfieldsMixin
+from widgets.read_monitor_trigger import ReadMonitorTriggerMixin
 from widgets.widgets_base import (
     BITFIELD_FORMATS,
     MONITOR_FORMATS,
@@ -27,11 +34,12 @@ from widgets.widgets_base import (
 debug_logger.register_module("widgets_read_monitor", __file__)
 
 
-class ReadMonitor(BaseWidget):
+class ReadMonitor(ReadMonitorBitfieldsMixin, ReadMonitorTriggerMixin, BaseWidget):
     # --- SINGLE VARIABLE READ, PLOT, INDEPENDENT FORMAT & DYNAMIC BITFIELD WIDGET ---
     SUPPORTS_PORTRAIT = True
-    MAX_AUTO_TILE_H_LANDSCAPE = 580
-    MAX_AUTO_TILE_H_PORTRAIT = 740
+    MAX_AUTO_TILE_H_LANDSCAPE = 640
+    MAX_AUTO_TILE_H_PORTRAIT = 835
+    MAX_OVERLAY_LABELS = 6
 
     def __init__(self, parent, app):
         self._base_border_color = "#0277BD"
@@ -58,6 +66,40 @@ class ReadMonitor(BaseWidget):
         self.x_data = deque(maxlen=100)
         self.y_data = deque(maxlen=100)
         self._sample_idx = 0
+
+        # Phase-1 Software Oscilloscope Trigger State
+        self.trig_mode = ctk.StringVar(value="Free")
+        self.trig_cond = ctk.StringVar(value="Rising ↗")
+        self.trig_level = ctk.StringVar(value="1")
+        self.trig_pre_pct = ctk.StringVar(value="25%")
+        self.trig_src = ctk.StringVar(value="")  # Empty or 'Self' = trigger on own plotted variable
+        self._trig_state = "IDLE"         # "IDLE" | "ARMED" | "POST" | "CAPTURED"
+        self._trig_x = None               # Sample X coordinate of T=0 on displayed trace
+        self._trig_prev_val = None
+        self._trig_prev_raw = None
+        self._trig_post_rem = 0
+        self._trig_post_total = 0
+        self._trig_n_pre = 0
+        self._trig_force_next = False
+        self._trig_capture_cnt = 0
+        self._has_captured_frame = False
+        self._stage_x = deque()
+        self._stage_y = deque()
+        self._stage_ts = deque()
+        self._stage_trig_x = None
+        self._last_sample_ts = None
+        self._avg_dt_ms = None
+        self._last_tick_event = None
+        self._follower_trig_active = False
+        self._follower_mode = "Free"
+
+        # Free-Plot Trigger Event Overlay Markers ('Mark:' from another widget)
+        self._x_timestamps = deque(maxlen=100)
+        self._overlay_marks = deque(maxlen=64)  # [{"ts": float, "x_pos": float|None, "finalized": bool, "label": str}]
+        self._mark_source_spec = "none"         # "none" | "*ALL*" | "var:<name>" | "bp:<key>"
+        self._mark_source_widget = None
+        self._picker_popup = None
+        self.src_sym_ctrl = None
 
         self._busy = False
         self._poll_timer = None
@@ -219,6 +261,203 @@ class ReadMonitor(BaseWidget):
             self.plot_ctrl_frame, text="Clear", width=56, fg_color="#555555", command=self.clear_plot
         )
 
+        # Oscilloscope Software Trigger Sub-Bar (inside plot_frame)
+        self.trig_ctrl_frame = ctk.CTkFrame(self.plot_frame, fg_color="#1B2127", corner_radius=4)
+        self.trig_ctrl_frame.pack(fill="x", padx=8, pady=(1, 3))
+
+        self.lbl_trig = ctk.CTkLabel(
+            self.trig_ctrl_frame, text="Trig:", font=("Consolas", 11, "bold"), text_color="#80CBC4"
+        )
+        self.seg_trig_mode = ctk.CTkSegmentedButton(
+            self.trig_ctrl_frame,
+            values=TRIG_MODES,
+            variable=self.trig_mode,
+            width=142,
+            height=23,
+            font=("Consolas", 10, "bold"),
+            command=self._on_trig_mode_changed,
+        )
+        self.cmb_trig_cond = ctk.CTkComboBox(
+            self.trig_ctrl_frame,
+            variable=self.trig_cond,
+            values=TRIG_CONDITIONS,
+            width=108,
+            height=23,
+            font=("Consolas", 10),
+            command=self._on_trig_param_changed,
+        )
+        self.lbl_trig_lvl = ctk.CTkLabel(
+            self.trig_ctrl_frame, text="Lvl:", font=("Consolas", 10), text_color="#B0BEC5"
+        )
+        self.ent_trig_lvl = ctk.CTkEntry(
+            self.trig_ctrl_frame,
+            textvariable=self.trig_level,
+            width=62,
+            height=23,
+            font=("Consolas", 10),
+        )
+        self.ent_trig_lvl.bind("<KeyRelease>", lambda _e: self._on_trig_param_changed())
+        self.ent_trig_lvl.bind("<Return>", lambda _e: self._on_trig_param_changed(rearm_if_needed=True))
+
+        self.lbl_trig_pre = ctk.CTkLabel(
+            self.trig_ctrl_frame, text="Pre:", font=("Consolas", 10), text_color="#B0BEC5"
+        )
+        self.cmb_trig_pre = ctk.CTkComboBox(
+            self.trig_ctrl_frame,
+            variable=self.trig_pre_pct,
+            values=TRIG_PRE_CHOICES,
+            width=62,
+            height=23,
+            font=("Consolas", 10),
+            command=lambda _c: self._on_trig_param_changed(),
+        )
+        self.btn_trig_arm = ctk.CTkButton(
+            self.trig_ctrl_frame,
+            text="Arm",
+            width=64,
+            height=23,
+            font=("Consolas", 10, "bold"),
+            fg_color="#00838F",
+            hover_color="#006064",
+            command=self._on_trig_arm_or_force_clicked,
+        )
+        self.lbl_trig_status = ctk.CTkLabel(
+            self.trig_ctrl_frame,
+            text="Free-run",
+            font=("Consolas", 10, "bold"),
+            text_color="#78909C",
+            anchor="w",
+        )
+
+        # Context-Sensitive Row 2 inside trig_ctrl_frame:
+        #   - Single/Normal mode -> 'Src:' (Self or external symbol / 0xAddr / scrollable tile picker)
+        #   - Free mode          -> 'Mark:' (scrollable widget picker to overlay trigger marks onto free plot)
+        self.trig_sub_frame = ctk.CTkFrame(self.trig_ctrl_frame, fg_color="transparent")
+
+        # Sub-bar A: External Trigger Source ('Src:') for Single / Normal
+        self.src_bar = ctk.CTkFrame(self.trig_sub_frame, fg_color="transparent")
+        self.lbl_trig_src = ctk.CTkLabel(
+            self.src_bar, text="Src:", font=("Consolas", 10, "bold"), text_color="#80CBC4"
+        )
+        self.lbl_trig_src.pack(side="left", padx=(0, 4))
+        self.ent_trig_src = ctk.CTkEntry(
+            self.src_bar,
+            textvariable=self.trig_src,
+            width=210,
+            height=22,
+            font=("Consolas", 10),
+            placeholder_text="Self (or external var / struct.field / 0xAddr)",
+        )
+        self.ent_trig_src.pack(side="left", padx=(0, 3))
+        self.btn_pick_src = ctk.CTkButton(
+            self.src_bar,
+            text="▾ Tiles",
+            width=58,
+            height=22,
+            font=("Consolas", 10),
+            fg_color="#37474F",
+            hover_color="#455A64",
+            command=self._open_src_tile_picker,
+        )
+        self.btn_pick_src.pack(side="left", padx=(0, 3))
+        self.btn_clear_src = ctk.CTkButton(
+            self.src_bar,
+            text="✕",
+            width=22,
+            height=22,
+            font=("Consolas", 10, "bold"),
+            fg_color="#37474F",
+            hover_color="#546E7A",
+            command=self._clear_trig_src,
+        )
+        self.btn_clear_src.pack(side="left", padx=(0, 6))
+        self.lbl_trig_src_hint = ctk.CTkLabel(
+            self.src_bar,
+            text="Self (own plotted signal)",
+            font=("Consolas", 10),
+            text_color="#78909C",
+            anchor="w",
+        )
+        self.lbl_trig_src_hint.pack(side="left", fill="x", expand=True)
+
+        # Sub-bar B: Trigger Event Overlay Marker ('Mark:') for Free-running plots
+        self.mark_bar = ctk.CTkFrame(self.trig_sub_frame, fg_color="transparent")
+        self.lbl_mark = ctk.CTkLabel(
+            self.mark_bar, text="Mark:", font=("Consolas", 10, "bold"), text_color="#F48FB1"
+        )
+        self.lbl_mark.pack(side="left", padx=(0, 4))
+        self.btn_mark_picker = ctk.CTkButton(
+            self.mark_bar,
+            text="None (overlay trigger from widget...) ▾",
+            width=255,
+            height=22,
+            font=("Consolas", 10),
+            anchor="w",
+            fg_color="#263238",
+            hover_color="#37474F",
+            border_width=1,
+            border_color="#455A64",
+            command=self._open_mark_widget_picker,
+        )
+        self.btn_mark_picker.pack(side="left", padx=(0, 4))
+        self.btn_clear_marks = ctk.CTkButton(
+            self.mark_bar,
+            text="Clear Marks",
+            width=76,
+            height=22,
+            font=("Consolas", 10),
+            fg_color="#37474F",
+            hover_color="#546E7A",
+            command=self.clear_overlay_marks,
+        )
+        self.btn_clear_marks.pack(side="left", padx=(0, 6))
+        self.lbl_mark_hint = ctk.CTkLabel(
+            self.mark_bar,
+            text="No overlay trigger selected",
+            font=("Consolas", 10),
+            text_color="#78909C",
+            anchor="w",
+        )
+        self.lbl_mark_hint.pack(side="left", fill="x", expand=True)
+
+        trig_tip = (
+            "Software-Polled Oscilloscope Trigger (JTAG Sampling):\n"
+            "• Free: Continuous scrolling strip-chart. Use 'Mark:' to overlay vertical event markers (magenta '-.')\n"
+            "  whenever another triggered Read Var or Breakpoint widget fires (zero extra JTAG reads)!\n"
+            "• Single: Captures Pre-Trigger + Post-Trigger window around T=0, then freezes & stops Auto-Poll.\n"
+            "• Normal: Holds last triggered frame frozen on screen and updates each time a new trigger completes.\n"
+            "• Src (External Trigger): Leave empty/'Self' to trigger on this variable, or type/pick any external\n"
+            "  C symbol / struct.field / 0xAddr (sampled coherently inside the exact same JTAG halt).\n"
+            "• SW Trigger Limitation: Evaluates host-polled JTAG samples (~50–1000+ ms/sample with USB jitter).\n"
+            "  Pulses shorter than ~2× poll interval can be missed (sub-Nyquist)."
+        )
+        for tw in (
+            self.lbl_trig,
+            self.cmb_trig_cond,
+            self.ent_trig_lvl,
+            self.cmb_trig_pre,
+            self.btn_trig_arm,
+            self.lbl_trig_status,
+            self.lbl_trig_src,
+            self.btn_pick_src,
+            self.lbl_trig_src_hint,
+            self.lbl_mark,
+            self.btn_mark_picker,
+            self.btn_clear_marks,
+            self.lbl_mark_hint,
+        ):
+            if hasattr(self.app, "_tip"):
+                try:
+                    self.app._tip(tw, trig_tip)
+                except Exception:
+                    pass
+        if hasattr(self.app, "_tip"):
+            for b in getattr(self.seg_trig_mode, "_buttons_dict", {}).values():
+                try:
+                    self.app._tip(b, trig_tip)
+                except Exception:
+                    pass
+
         self.fig = Figure(figsize=(5.5, 2.0), dpi=100)
         self.fig.patch.set_facecolor("#242424")
 
@@ -229,6 +468,39 @@ class ReadMonitor(BaseWidget):
             spine.set_color("#555555")
 
         (self.line,) = self.ax.plot([], [], color="#00a8ff", linewidth=1.5)
+        (self.trig_lvl_line,) = self.ax.plot(
+            [], [], color="#26C6DA", linestyle=":", linewidth=1.1, alpha=0.75, visible=False
+        )
+        (self.trig_pos_line,) = self.ax.plot(
+            [], [], color="#FFD740", linestyle="--", linewidth=1.4, alpha=0.92, visible=False
+        )
+        self.trig_marker_txt = self.ax.text(
+            0,
+            0,
+            "▼ T=0",
+            color="#FFD740",
+            fontsize=8,
+            fontweight="bold",
+            visible=False,
+            clip_on=True,
+        )
+        # NaN-segmented single artist + reusable text pool for Free-mode overlay trigger marks
+        (self.overlay_marks_line,) = self.ax.plot(
+            [], [], color="#FF4081", linestyle="-.", linewidth=1.25, alpha=0.88, visible=False
+        )
+        self.overlay_mark_texts = [
+            self.ax.text(
+                0,
+                0,
+                "",
+                color="#FF80AB",
+                fontsize=7.5,
+                fontweight="bold",
+                visible=False,
+                clip_on=True,
+            )
+            for _ in range(self.MAX_OVERLAY_LABELS)
+        ]
 
         self.canvas = FigureCanvasTkAgg(self.fig, master=self.plot_frame)
         self.canvas.get_tk_widget().pack(fill="both", expand=True, padx=8, pady=(0, 8))
@@ -248,8 +520,44 @@ class ReadMonitor(BaseWidget):
                 on_commit=self._on_symbol_committed,
             )
         )
+        self.src_sym_ctrl = SymbolAutocomplete(
+            entry=self.ent_trig_src,
+            textvariable=self.trig_src,
+            app=self.app,
+            owner_widget=None,
+            mode="var_any",
+            allow_raw_hex=True,
+            allow_aggregate_base=False,
+            allow_empty_when=lambda: True,
+            on_validation_changed=self._on_trig_src_validation_changed,
+            on_commit=self._on_trig_src_committed,
+        )
+        self._update_trig_ui_state()
+
+    @staticmethod
+    def _monotonic_now() -> float:
+        """Patch-safe monotonic clock accessor (respects patch('widgets.widgets_read_monitor.time.monotonic'))."""
+        return time.monotonic()
 
     # --- AUTOCOMPLETE & STRICT VALIDATION LOCKING ---
+    def _hide_symbol_popups(self):
+        super()._hide_symbol_popups()
+        if self.src_sym_ctrl is not None:
+            try:
+                self.src_sym_ctrl.hide_popup()
+            except Exception:
+                pass
+        self._close_picker_popup()
+
+    def on_symbol_files_updated(self):
+        super().on_symbol_files_updated()
+        if self.src_sym_ctrl is not None:
+            try:
+                self.src_sym_ctrl.revalidate()
+            except Exception:
+                pass
+        self._update_trig_ui_state()
+
     def is_var_valid(self) -> bool:
         return bool(getattr(self, "sym_ctrl", None) and self.sym_ctrl.is_valid)
 
@@ -279,23 +587,6 @@ class ReadMonitor(BaseWidget):
             else:
                 self._render_main_value(self._last_raw_val)
 
-    def _sync_bitfield_bounds_for_type(self):
-        max_bits = self._get_data_bits()
-        self.lbl_bf_max.configure(text=f"(1..{max_bits})")
-
-        cur_count = len(self.bitfield_rows)
-        try:
-            typed_count = int(self.num_bitfields.get().strip())
-        except ValueError:
-            typed_count = cur_count
-
-        if cur_count > max_bits or typed_count > max_bits:
-            self.num_bitfields.set(str(max_bits))
-            self._set_bitfield_row_count(max_bits, resize_tile=self.show_bitfields.get())
-            self.app.log_msg(
-                f"ReadVar Bitfields: Clamped num_bitfields to {max_bits} (max bits for {self.var_type.get()})."
-            )
-
     def _on_symbol_committed(self, _expr: str, plan, trigger: str):
         self._last_raw_val = None
         if plan:
@@ -313,7 +604,7 @@ class ReadMonitor(BaseWidget):
         if trigger == "return" and self.is_var_valid():
             self.execute_read()
 
-    # --- DATA WIDTH, DISPLAY FORMATTING & DYNAMIC BITFIELDS ---
+    # --- DATA WIDTH & DISPLAY FORMATTING ---
     def _get_data_bits(self) -> int:
         return type_bit_width(self.var_type.get())
 
@@ -332,14 +623,14 @@ class ReadMonitor(BaseWidget):
             if n_bf > 0:
                 min_h += 58 + n_bf * 54
             if self.show_plot.get():
-                min_h += 260
+                min_h += 356
             return min_w, min_h
 
         min_w, min_h = 675, 115
         if n_bf > 0:
             min_h += 46 + n_bf * 32
         if self.show_plot.get():
-            min_h += 230
+            min_h += 290
         return min_w, min_h
 
     def _render_main_value(self, raw_val: int):
@@ -395,196 +686,6 @@ class ReadMonitor(BaseWidget):
                 self._update_bitfield_labels(self._last_raw_val)
 
         self.execute_read()
-
-    def _step_num_bitfields(self, delta: int):
-        max_bits = self._get_data_bits()
-        try:
-            cur = int(self.num_bitfields.get().strip())
-        except ValueError:
-            cur = len(self.bitfield_rows)
-        new_count = max(1, min(max_bits, cur + delta))
-        self.num_bitfields.set(str(new_count))
-        self._set_bitfield_row_count(new_count, resize_tile=True)
-
-    def _on_num_bf_key_release(self, _event=None):
-        if self._bf_count_timer is not None:
-            try:
-                self.after_cancel(self._bf_count_timer)
-            except Exception:
-                pass
-        self._bf_count_timer = self.after(250, lambda: self._commit_num_bitfields(clamp_entry=False))
-
-    def _commit_num_bitfields(self, clamp_entry: bool = True):
-        self._bf_count_timer = None
-        if not self.winfo_exists():
-            return
-
-        max_bits = self._get_data_bits()
-        raw_txt = self.num_bitfields.get().strip()
-        try:
-            requested = int(raw_txt)
-        except ValueError:
-            if clamp_entry:
-                self.num_bitfields.set(str(len(self.bitfield_rows)))
-            return
-
-        if not clamp_entry and (requested < 1 or requested > max_bits):
-            return
-
-        clamped = max(1, min(max_bits, requested))
-        if clamp_entry:
-            self.num_bitfields.set(str(clamped))
-            if requested > max_bits:
-                self.app.log_msg(
-                    f"ReadVar Bitfields: Clamped num_bitfields from {requested} to {max_bits} "
-                    f"(data size of {self.var_type.get()} is {max_bits} bits)."
-                )
-
-        if clamped != len(self.bitfield_rows):
-            self._set_bitfield_row_count(clamped, resize_tile=True)
-
-    def _layout_single_bitfield_row(self, idx: int, bf: dict, is_vertical: bool):
-        rf = bf["frame"]
-        for w in rf.winfo_children():
-            w.grid_forget()
-        for c in range(5):
-            rf.grid_columnconfigure(c, weight=0)
-
-        if is_vertical:
-            rf.grid_columnconfigure(1, weight=1)
-            bf["lbl_f"].configure(text=f"#{idx + 1}:")
-            bf["ent_name"].configure(width=86)
-            bf["ent_rng"].configure(width=50)
-            bf["lbl_f"].grid(row=0, column=0, padx=(2, 2), pady=1, sticky="w")
-            bf["ent_name"].grid(row=0, column=1, padx=(2, 6), pady=1, sticky="ew")
-            bf["lbl_b"].grid(row=0, column=2, padx=(2, 2), pady=1, sticky="e")
-            bf["ent_rng"].grid(row=0, column=3, padx=(2, 2), pady=1, sticky="e")
-            bf["label"].grid(row=1, column=0, columnspan=4, padx=(6, 2), pady=(0, 3), sticky="w")
-        else:
-            bf["lbl_f"].configure(text=f"#{idx + 1:<2} Field:")
-            bf["ent_name"].configure(width=120)
-            bf["ent_rng"].configure(width=76)
-            bf["lbl_f"].grid(row=0, column=0, padx=(2, 4), pady=1, sticky="w")
-            bf["ent_name"].grid(row=0, column=1, padx=(0, 12), pady=1)
-            bf["lbl_b"].grid(row=0, column=2, padx=(2, 4), pady=1)
-            bf["ent_rng"].grid(row=0, column=3, padx=(0, 12), pady=1)
-            bf["label"].grid(row=0, column=4, padx=4, pady=1, sticky="w")
-
-    def _create_bitfield_row(self, idx: int) -> dict:
-        row_frame = ctk.CTkFrame(self.bf_rows_frame, fg_color="transparent")
-        row_frame.pack(fill="x", pady=2, padx=4)
-
-        saved_name, saved_rng = self._bf_backup.get(idx, ("", ""))
-        name_var = ctk.StringVar(value=saved_name)
-        range_var = ctk.StringVar(value=saved_rng)
-
-        lbl_f = ctk.CTkLabel(row_frame, text=f"#{idx + 1:<2} Field:", font=("Consolas", 11))
-        ent_name = ctk.CTkEntry(row_frame, textvariable=name_var, width=120)
-        lbl_b = ctk.CTkLabel(row_frame, text="Bits:", font=("Consolas", 11))
-        ent_rng = ctk.CTkEntry(row_frame, textvariable=range_var, width=76)
-        val_lbl = ctk.CTkLabel(
-            row_frame, text="-", font=("Consolas", 13, "bold"), text_color="#00FF00", width=135, anchor="w"
-        )
-
-        ent_rng.bind("<Return>", lambda e: self._refresh_cached_bitfields())
-        ent_rng.bind("<FocusOut>", lambda e: self._refresh_cached_bitfields())
-
-        for w in (row_frame, lbl_f, ent_name, lbl_b, ent_rng, val_lbl):
-            w.bind("<MouseWheel>", self._on_tile_mousewheel, add="+")
-
-        bf = {
-            "frame": row_frame,
-            "lbl_f": lbl_f,
-            "ent_name": ent_name,
-            "lbl_b": lbl_b,
-            "ent_rng": ent_rng,
-            "name": name_var,
-            "range": range_var,
-            "label": val_lbl,
-        }
-        self._layout_single_bitfield_row(idx, bf, getattr(self, "_is_vertical", False))
-        return bf
-
-    def _set_bitfield_row_count(self, target_count: int, resize_tile: bool = True):
-        max_bits = self._get_data_bits()
-        target_count = max(1, min(max_bits, int(target_count)))
-        self.lbl_bf_max.configure(text=f"(1..{max_bits})")
-
-        cur_count = len(self.bitfield_rows)
-        if target_count > cur_count:
-            for idx in range(cur_count, target_count):
-                self.bitfield_rows.append(self._create_bitfield_row(idx))
-        elif target_count < cur_count:
-            for idx in range(cur_count - 1, target_count - 1, -1):
-                removed = self.bitfield_rows.pop()
-                self._bf_backup[idx] = (removed["name"].get(), removed["range"].get())
-                removed["frame"].destroy()
-
-        if self._last_raw_val is not None and self.show_bitfields.get():
-            self._update_bitfield_labels(self._last_raw_val)
-
-        if resize_tile and self.show_bitfields.get():
-            self._recalc_read_tile_height()
-        else:
-            self._on_viewport_configure()
-
-    def _autofill_sequential_bits(self):
-        max_bits = self._get_data_bits()
-        for idx, bf in enumerate(self.bitfield_rows):
-            if idx >= max_bits:
-                break
-            if not bf["range"].get().strip():
-                bf["range"].set(str(idx))
-            if not bf["name"].get().strip():
-                bf["name"].set(f"bit_{idx}")
-        self._refresh_cached_bitfields()
-
-    def _refresh_cached_bitfields(self):
-        if self._last_raw_val is not None and self.show_bitfields.get():
-            self._update_bitfield_labels(self._last_raw_val)
-
-    def _format_bitfield_slice(self, bf_val: int, width: int) -> str:
-        bf_fmt = self.bf_display_fmt.get()
-        if bf_fmt == "Dec":
-            return str(bf_val)
-        if bf_fmt == "Hex":
-            nibbles = max(1, (width + 3) // 4)
-            return f"0x{bf_val:0{nibbles}X}"
-        if bf_fmt == "Bin":
-            return format_monitor_word(bf_val, bits=width, is_signed=False, fmt="Bin", group_bin=True)
-        # Default "Dec+Hex"
-        return f"{bf_val}" if width == 1 else f"{bf_val} (0x{bf_val:X})"
-
-    def _update_bitfield_labels(self, raw_val: int):
-        bits = self._get_data_bits()
-        word_val = raw_val & ((1 << bits) - 1)
-
-        for bf in self.bitfield_rows:
-            rng_str = bf["range"].get().strip()
-            if not rng_str:
-                bf["label"].configure(text="-", text_color="#888888")
-                continue
-            try:
-                m = re.match(r"^(\d+)(?:[:-](\d+))?$", rng_str)
-                if not m:
-                    bf["label"].configure(text="SYNTAX ERR", text_color="#FF5252")
-                    continue
-
-                high = int(m.group(1))
-                low = int(m.group(2)) if m.group(2) else high
-                if low > high:
-                    high, low = low, high
-
-                if high >= bits:
-                    bf["label"].configure(text=f"ERR (0..{bits - 1})", text_color="#FF5252")
-                    continue
-
-                width = high - low + 1
-                mask = ((1 << width) - 1) << low
-                bf_val = (word_val & mask) >> low
-                bf["label"].configure(text=self._format_bitfield_slice(bf_val, width), text_color="#00FF00")
-            except Exception:
-                bf["label"].configure(text="ERR", text_color="#FF5252")
 
     # --- ORIENTATION REFLOW (LANDSCAPE / PORTRAIT) ---
     def _apply_orientation(self, is_vertical: bool):
@@ -722,6 +823,43 @@ class ReadMonitor(BaseWidget):
 
             self.fig.subplots_adjust(left=0.12, right=0.98, top=0.90, bottom=0.20)
 
+        # 5. Oscilloscope Trigger Bar Orientation
+        for w in self.trig_ctrl_frame.winfo_children():
+            w.grid_forget()
+        for c in range(10):
+            self.trig_ctrl_frame.grid_columnconfigure(c, weight=0)
+
+        if is_vertical:
+            self.trig_ctrl_frame.grid_columnconfigure(3, weight=1)
+            self.lbl_trig.grid(row=0, column=0, padx=(4, 2), pady=(3, 1), sticky="w")
+            self.seg_trig_mode.grid(row=0, column=1, columnspan=2, padx=2, pady=(3, 1), sticky="w")
+            self.btn_trig_arm.grid(row=0, column=3, padx=(2, 4), pady=(3, 1), sticky="e")
+
+            self.cmb_trig_cond.grid(row=1, column=0, columnspan=2, padx=(4, 2), pady=1, sticky="ew")
+            self.lbl_trig_lvl.grid(row=1, column=2, padx=(4, 1), pady=1, sticky="e")
+            self.ent_trig_lvl.grid(row=1, column=3, padx=(1, 4), pady=1, sticky="ew")
+
+            self.lbl_trig_pre.grid(row=2, column=0, padx=(4, 1), pady=(1, 2), sticky="w")
+            self.cmb_trig_pre.grid(row=2, column=1, padx=2, pady=(1, 2), sticky="w")
+            self.lbl_trig_status.grid(row=2, column=2, columnspan=2, padx=(4, 4), pady=(1, 2), sticky="ew")
+            self.trig_sub_frame.grid(row=3, column=0, columnspan=4, padx=4, pady=(0, 3), sticky="ew")
+            self.ent_trig_src.configure(width=125)
+            self.btn_mark_picker.configure(width=155)
+        else:
+            self.trig_ctrl_frame.grid_columnconfigure(8, weight=1)
+            self.lbl_trig.grid(row=0, column=0, padx=(6, 3), pady=(3, 1), sticky="w")
+            self.seg_trig_mode.grid(row=0, column=1, padx=2, pady=(3, 1))
+            self.cmb_trig_cond.grid(row=0, column=2, padx=(5, 3), pady=(3, 1))
+            self.lbl_trig_lvl.grid(row=0, column=3, padx=(4, 1), pady=(3, 1))
+            self.ent_trig_lvl.grid(row=0, column=4, padx=(0, 4), pady=(3, 1))
+            self.lbl_trig_pre.grid(row=0, column=5, padx=(3, 1), pady=(3, 1))
+            self.cmb_trig_pre.grid(row=0, column=6, padx=(0, 5), pady=(3, 1))
+            self.btn_trig_arm.grid(row=0, column=7, padx=(2, 6), pady=(3, 1))
+            self.lbl_trig_status.grid(row=0, column=8, padx=(2, 6), pady=(3, 1), sticky="ew")
+            self.trig_sub_frame.grid(row=1, column=0, columnspan=9, padx=6, pady=(0, 3), sticky="ew")
+            self.ent_trig_src.configure(width=210)
+            self.btn_mark_picker.configure(width=255)
+
         if self.show_plot.get():
             self.update_plot_visuals()
 
@@ -790,33 +928,50 @@ class ReadMonitor(BaseWidget):
             target_h = max(self._tile_w + 20, target_h)
         self.set_tile_size(h=target_h)
 
-    def toggle_bitfields(self):
-        self._apply_optional_panes()
-        self._recalc_read_tile_height()
-        if self.show_bitfields.get():
-            if self._last_raw_val is not None:
-                self._update_bitfield_labels(self._last_raw_val)
-            if self.is_var_valid():
-                self.execute_read()
-
     def toggle_plot(self):
         self._apply_optional_panes()
+        self._update_trig_ui_state()
         self._recalc_read_tile_height()
         if not self.show_plot.get() and self._plot_synced:
             self._plot_synced = False
-            if self.auto_poll.get() and self.is_var_valid():
-                self.execute_read()
+            if (
+                self.auto_poll.get()
+                and self.is_var_valid()
+                and not getattr(self.app, "acquisition_paused", False)
+            ):
+                self.execute_read(from_auto=True)
 
     def clear_plot(self):
         self.x_data.clear()
         self.y_data.clear()
+        self._x_timestamps.clear()
+        self._overlay_marks.clear()
+        self._stage_x.clear()
+        self._stage_y.clear()
+        self._stage_ts.clear()
         self._sample_idx = 0
+        self._trig_x = None
+        self._stage_trig_x = None
+        self._has_captured_frame = False
+        self._trig_prev_val = None
+        self._trig_prev_raw = None
+        self._trig_force_next = False
+        if self.trig_mode.get() in ("Single", "Normal") and self.auto_poll.get():
+            self._arm_trigger_state(clear_display=False)
+        elif self.trig_mode.get() in ("Single", "Normal"):
+            self._trig_state = "IDLE"
+        self._update_trig_ui_state()
         if self._plot_synced:
             self._plot_synced = False
+            self._follower_trig_active = False
             self._sync_gen += 1
-            if self.auto_poll.get() and self.is_var_valid():
-                self._poll_start_time = time.monotonic()
-                self.execute_read()
+            if (
+                self.auto_poll.get()
+                and self.is_var_valid()
+                and not getattr(self.app, "acquisition_paused", False)
+            ):
+                self._poll_start_time = self._monotonic_now()
+                self.execute_read(from_auto=True)
         self.update_plot_visuals()
 
     def toggle_poll(self):
@@ -824,17 +979,44 @@ class ReadMonitor(BaseWidget):
             if not self.is_var_valid():
                 self.auto_poll.set(False)
                 return
+            if self.trig_mode.get() in ("Single", "Normal"):
+                if not self.is_trig_src_valid():
+                    self.auto_poll.set(False)
+                    self.app.log_msg(f"[Trigger] Invalid external Src '{self.trig_src.get().strip()}'.")
+                    self._update_trig_ui_state()
+                    return
+                lvl_ok, _, _, err_s = self._get_parsed_trig_level()
+                if not lvl_ok:
+                    self.auto_poll.set(False)
+                    self.app.log_msg(f"[Trigger] Cannot start Auto-Poll: {err_s}.")
+                    self._update_trig_ui_state()
+                    return
+                if self._trig_state in ("IDLE", "CAPTURED"):
+                    self._arm_trigger_state(clear_display=(self.trig_mode.get() == "Single"))
             self.app.abort_transfers = False
-            self._poll_start_time = time.monotonic()
+            self._poll_start_time = self._monotonic_now()
+            self._last_sample_ts = None
             self._plot_synced = False
+            self._follower_trig_active = False
             self._sync_gen += 1
+            self._update_trig_ui_state()
             if hasattr(self.app, "notify_auto_poll_started"):
                 self.app.notify_auto_poll_started(self)
-            self.execute_read()
+            if getattr(self.app, "acquisition_paused", False):
+                self.app.log_msg(
+                    f"[Capture] Auto-Poll armed on '{self.var_name.get().strip()}' while paused — "
+                    "click '▶ Resume' to start polling."
+                )
+            else:
+                self.execute_read(from_auto=True)
         else:
             self._plot_synced = False
+            self._follower_trig_active = False
             self._sync_gen += 1
             self.cancel_poll_timer()
+            if self.trig_mode.get() in ("Single", "Normal") and self._trig_state in ("ARMED", "POST"):
+                self._trig_state = "IDLE"
+            self._update_trig_ui_state()
 
     def show_special_status(self, label_txt: str, color: str = "#FFB74D", from_sync_tick: bool = False):
         if not self.winfo_exists():
@@ -846,14 +1028,12 @@ class ReadMonitor(BaseWidget):
         self.value_label.configure(text=label_txt, font=("Consolas", 18, "bold"), text_color=color)
         self.progress.set(0)
         if from_sync_tick:
-            self.x_data.append(self._sample_idx)
-            self.y_data.append(float("nan"))
-            self._sample_idx += 1
-            if self.show_plot.get():
-                self.update_plot_visuals()
+            self._ingest_plot_sample(float("nan"), raw_val=None)
 
-    def execute_read(self, halted_only=False):
+    def execute_read(self, halted_only=False, from_auto=False):
         if not self.winfo_exists() or not self.is_var_valid():
+            return
+        if from_auto and getattr(self.app, "acquisition_paused", False):
             return
         if not self.auto_poll.get() and not halted_only:
             self.app.abort_transfers = False
@@ -892,15 +1072,18 @@ class ReadMonitor(BaseWidget):
 
         req_interval = self.get_poll_interval_ms()
         read_bits = elem_bytes * 8
+        ext_spec = self.get_external_trig_read_spec()
 
         self._busy = True
         my_gen = self._sync_gen
+        pause_gen = getattr(self.app, "_acq_pause_gen", 0)
         is_manual_while_synced = self._plot_synced and not halted_only
 
         def _read_task():
             t_start = time.perf_counter()
             jtag_ms = 0.0
             read_output = None
+            ext_output = None
             resolved_hex = plan["static_addr"]
             special_tag = None
             ok = False
@@ -908,24 +1091,43 @@ class ReadMonitor(BaseWidget):
                 with self.app.jtag_lock:
                     if getattr(self.app, "abort_transfers", False):
                         return
+                    if from_auto and (
+                        getattr(self.app, "acquisition_paused", False)
+                        or getattr(self.app, "_acq_pause_gen", 0) != pause_gen
+                    ):
+                        return
                     t_lock = time.perf_counter()
                     try:
                         with OpenOCDSession(timeout=2.0) as ocd:
                             def _do_planned_read():
-                                nonlocal resolved_hex, special_tag
+                                nonlocal resolved_hex, special_tag, ext_output
                                 addr_hex, p_err = execute_address_plan(plan, ocd, final_align=access_align)
                                 if not addr_hex:
                                     special_tag = p_err or "ERR"
                                     return None
                                 resolved_hex = addr_hex
-                                return ocd.send(format_ocd_read_cmd(addr_hex, bits=read_bits))
+                                main_out = ocd.send(format_ocd_read_cmd(addr_hex, bits=read_bits))
+                                if ext_spec is not None:
+                                    e_plan, e_bits, _ = ext_spec
+                                    e_align = min(e_bits // 8, 4)
+                                    e_addr, _ = execute_address_plan(e_plan, ocd, final_align=e_align)
+                                    if e_addr:
+                                        if e_addr == addr_hex and e_bits == read_bits:
+                                            ext_output = main_out
+                                        else:
+                                            ext_output = ocd.send(format_ocd_read_cmd(e_addr, bits=e_bits))
+                                return main_out
 
                             if halted_only or self.app.target_halted_at_bp:
                                 read_output = _do_planned_read()
                             else:
                                 state = ocd.send("[target current] curstate")
                                 if "halted" in state:
-                                    self.after(0, self.app.disable_all_auto_poll)
+                                    if not (
+                                        hasattr(self.app, "has_armed_conditional_bp")
+                                        and self.app.has_armed_conditional_bp()
+                                    ):
+                                        self.after(0, self.app.disable_all_auto_poll)
                                     read_output = _do_planned_read()
                                 else:
                                     ocd.send("halt; wait_halt")
@@ -946,6 +1148,11 @@ class ReadMonitor(BaseWidget):
                     self._busy = False
                     if not self.winfo_exists() or getattr(self.app, "abort_transfers", False):
                         return
+                    if from_auto and (
+                        getattr(self.app, "acquisition_paused", False)
+                        or getattr(self.app, "_acq_pause_gen", 0) != pause_gen
+                    ):
+                        return
 
                     if special_tag == "NULL":
                         self.show_special_status("NULL", "#FFB74D")
@@ -961,10 +1168,15 @@ class ReadMonitor(BaseWidget):
                                 self.app.log_msg(
                                     f"ReadVar {kind_lbl}: '{name.strip()}' ({v_type}) -> {resolved_hex}{bit_note}"
                                 )
+                        ext_sample = None
+                        if ext_spec is not None and ext_output is not None:
+                            _, e_bits, e_vtype = ext_spec
+                            ext_sample = self.decode_external_trig_response(ext_output, e_bits, e_vtype)
                         self.process_read_result(
                             read_output,
                             sync_gen=my_gen,
                             skip_plot_append=is_manual_while_synced,
+                            ext_trig_sample=ext_sample,
                         )
 
                     if not halted_only and hasattr(self.app, "record_refresh_metrics"):
@@ -978,14 +1190,24 @@ class ReadMonitor(BaseWidget):
                         and not halted_only
                         and my_gen == self._sync_gen
                         and not getattr(self.app, "abort_transfers", False)
+                        and not getattr(self.app, "acquisition_paused", False)
                     ):
-                        self._poll_timer = self.after(self.get_poll_interval_ms(), self.execute_read)
+                        self._poll_timer = self.after(
+                            self.get_poll_interval_ms(), lambda: self.execute_read(from_auto=True)
+                        )
 
                 self.after(0, _finish_ui)
 
         threading.Thread(target=_read_task, daemon=True).start()
 
-    def process_read_result(self, response, sync_gen=None, from_sync_tick=False, skip_plot_append=False):
+    def process_read_result(
+        self,
+        response,
+        sync_gen=None,
+        from_sync_tick=False,
+        skip_plot_append=False,
+        ext_trig_sample=None,
+    ):
         if not self.winfo_exists() or not self.is_var_valid():
             return
         if sync_gen is not None and sync_gen != self._sync_gen:
@@ -1033,21 +1255,13 @@ class ReadMonitor(BaseWidget):
                     self._update_bitfield_labels(raw_val)
 
                 if not skip_plot_append:
-                    self.x_data.append(self._sample_idx)
-                    self.y_data.append(numeric_val)
-                    self._sample_idx += 1
-                    if self.show_plot.get():
-                        self.update_plot_visuals()
+                    self._ingest_plot_sample(numeric_val, raw_val=raw_val, ext_trig_sample=ext_trig_sample)
                 return
             except ValueError:
                 pass
 
         if from_sync_tick and not skip_plot_append:
-            self.x_data.append(self._sample_idx)
-            self.y_data.append(float("nan"))
-            self._sample_idx += 1
-            if self.show_plot.get():
-                self.update_plot_visuals()
+            self._ingest_plot_sample(float("nan"), raw_val=None, ext_trig_sample=ext_trig_sample)
 
     def update_plot_visuals(self):
         xs = list(self.x_data)
@@ -1057,7 +1271,10 @@ class ReadMonitor(BaseWidget):
             xs = list(range(len(ys)))
 
         buf_sz = self.y_data.maxlen if self.y_data.maxlen else 100
-        if xs and xs[-1] >= buf_sz:
+        in_scope_mode = (self.trig_mode.get() != "Free") or self._follower_trig_active
+        if in_scope_mode and xs:
+            idx_min, idx_max = xs[0], xs[0] + max(1, buf_sz - 1)
+        elif xs and xs[-1] >= buf_sz:
             idx_min, idx_max = xs[-1] - buf_sz + 1, xs[-1]
         else:
             idx_min, idx_max = 0, max(1, buf_sz - 1)
@@ -1117,6 +1334,96 @@ class ReadMonitor(BaseWidget):
             self.ax.yaxis.set_major_formatter(FuncFormatter(_val_tick_fmt))
             self.ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{int(round(v))}"))
 
+        # Render optional Trigger Threshold line (cyan ':', only when triggering on Self so Y units match)
+        mode = self.trig_mode.get()
+        cond = self.trig_cond.get()
+        show_lvl = (mode != "Free") and (not self.has_external_trig_src()) and (cond in LEVEL_LINE_CONDITIONS)
+        lvl_ok, lvl_f, _, _ = self._get_parsed_trig_level() if show_lvl else (False, None, None, "")
+        if show_lvl and lvl_ok and lvl_f is not None:
+            if is_vert:
+                self.trig_lvl_line.set_xdata([lvl_f, lvl_f])
+                self.trig_lvl_line.set_ydata([idx_min, idx_max])
+            else:
+                self.trig_lvl_line.set_xdata([idx_min, idx_max])
+                self.trig_lvl_line.set_ydata([lvl_f, lvl_f])
+            self.trig_lvl_line.set_visible(True)
+        else:
+            self.trig_lvl_line.set_visible(False)
+
+        tx = self._trig_x
+        if in_scope_mode and tx is not None and (idx_min <= tx <= idx_max):
+            v_lo, v_hi = val_bounds
+            span_v = v_hi - v_lo
+            t0_lbl = (
+                f"▼ T=0 ({self._clip_str(self.trig_src.get().strip(), 14)})"
+                if self.has_external_trig_src()
+                else "▼ T=0"
+            )
+            self.trig_marker_txt.set_text(t0_lbl)
+            if is_vert:
+                self.trig_pos_line.set_xdata([v_lo, v_hi])
+                self.trig_pos_line.set_ydata([tx, tx])
+                self.trig_marker_txt.set_position((v_hi - 0.03 * span_v, tx))
+                self.trig_marker_txt.set_ha("right")
+                self.trig_marker_txt.set_va("bottom")
+            else:
+                self.trig_pos_line.set_xdata([tx, tx])
+                self.trig_pos_line.set_ydata([v_lo, v_hi])
+                self.trig_marker_txt.set_position((tx, v_hi - 0.03 * span_v))
+                self.trig_marker_txt.set_ha("left")
+                self.trig_marker_txt.set_va("top")
+            self.trig_pos_line.set_visible(True)
+            self.trig_marker_txt.set_visible(True)
+        else:
+            self.trig_pos_line.set_visible(False)
+            self.trig_marker_txt.set_visible(False)
+
+        # Render Free-mode external trigger overlay markers (magenta '-.' NaN-segmented lines + labels)
+        vis_marks = (
+            [m for m in self._overlay_marks if m["x_pos"] is not None and (idx_min <= m["x_pos"] <= idx_max)]
+            if not in_scope_mode
+            else []
+        )
+        if vis_marks:
+            v_lo, v_hi = val_bounds
+            span_v = v_hi - v_lo
+            seg_x, seg_y = [], []
+            nan_f = float("nan")
+            for mk in vis_marks:
+                mx = mk["x_pos"]
+                if is_vert:
+                    seg_x.extend([v_lo, v_hi, nan_f])
+                    seg_y.extend([mx, mx, nan_f])
+                else:
+                    seg_x.extend([mx, mx, nan_f])
+                    seg_y.extend([v_lo, v_hi, nan_f])
+            self.overlay_marks_line.set_xdata(seg_x)
+            self.overlay_marks_line.set_ydata(seg_y)
+            self.overlay_marks_line.set_visible(True)
+
+            recent_marks = vis_marks[-self.MAX_OVERLAY_LABELS :]
+            for idx_lbl, txt_artist in enumerate(self.overlay_mark_texts):
+                if idx_lbl < len(recent_marks):
+                    mk = recent_marks[idx_lbl]
+                    mx = mk["x_pos"]
+                    stagger = 0.03 + (idx_lbl % 3) * 0.09
+                    txt_artist.set_text(f"▼ {mk['label']}")
+                    if is_vert:
+                        txt_artist.set_position((v_hi - stagger * span_v, mx))
+                        txt_artist.set_ha("right")
+                        txt_artist.set_va("bottom")
+                    else:
+                        txt_artist.set_position((mx, v_hi - stagger * span_v))
+                        txt_artist.set_ha("left")
+                        txt_artist.set_va("top")
+                    txt_artist.set_visible(True)
+                else:
+                    txt_artist.set_visible(False)
+        else:
+            self.overlay_marks_line.set_visible(False)
+            for txt_artist in self.overlay_mark_texts:
+                txt_artist.set_visible(False)
+
         self.canvas.draw_idle()
 
     # --- LAYOUT PERSISTENCE & CLEANUP ---
@@ -1137,6 +1444,12 @@ class ReadMonitor(BaseWidget):
             "auto_scale": self.auto_scale.get(),
             "y_min": self.y_min.get(),
             "y_max": self.y_max.get(),
+            "trig_mode": self.trig_mode.get(),
+            "trig_cond": self.trig_cond.get(),
+            "trig_level": self.trig_level.get(),
+            "trig_pre_pct": self.trig_pre_pct.get(),
+            "trig_src": self.trig_src.get(),
+            "mark_source": self._serialize_mark_source(),
             "bitfields": bfs,
         }
 
@@ -1162,6 +1475,21 @@ class ReadMonitor(BaseWidget):
         self.y_min.set(state.get("y_min", "-10"))
         self.y_max.set(state.get("y_max", "100"))
 
+        t_mode = state.get("trig_mode", "Free")
+        self.trig_mode.set(t_mode if t_mode in TRIG_MODES else "Free")
+        t_cond = state.get("trig_cond", "Rising ↗")
+        self.trig_cond.set(t_cond if t_cond in TRIG_CONDITIONS else "Rising ↗")
+        self.trig_level.set(str(state.get("trig_level", "1")))
+        t_pre = state.get("trig_pre_pct", "25%")
+        self.trig_pre_pct.set(t_pre if t_pre in TRIG_PRE_CHOICES else "25%")
+        self.trig_src.set(str(state.get("trig_src", "")))
+        self._mark_source_spec = str(state.get("mark_source") or "none")
+        self._mark_source_widget = None
+        self._overlay_marks.clear()
+        self._trig_state = "IDLE"
+        self._trig_x = None
+        self._has_captured_frame = False
+
         saved_bfs = state.get("bitfields", [])
         raw_num_bf = state.get("num_bitfields", len(saved_bfs) if saved_bfs else 4)
         try:
@@ -1184,8 +1512,11 @@ class ReadMonitor(BaseWidget):
 
         self.var_name.set(state.get("var_name", ""))
         self.sym_ctrl.revalidate()
+        if self.src_sym_ctrl is not None:
+            self.src_sym_ctrl.revalidate()
 
         self._apply_optional_panes()
+        self._update_trig_ui_state()
         if "h" not in state and (self.show_bitfields.get() or self.show_plot.get()):
             self._recalc_read_tile_height()
 
@@ -1195,6 +1526,12 @@ class ReadMonitor(BaseWidget):
 
     def destroy(self):
         self.cancel_poll_timer()
+        self._close_picker_popup()
+        if self.src_sym_ctrl is not None and hasattr(self.src_sym_ctrl, "cleanup"):
+            try:
+                self.src_sym_ctrl.cleanup()
+            except Exception:
+                pass
         if self._bf_count_timer is not None:
             try:
                 self.after_cancel(self._bf_count_timer)

@@ -8,7 +8,7 @@ This guide covers the interactive dashboard layout, symbol management (`.elf`, `
 
 ## 1. Grouped 3-Bar Capsule Toolbar, Session Persistence & Diagnostic Footer
 
-Controls are organized into seven labeled capsules across three compact top bars—plus an optional diagnostic logger bar in the footer—with hover tooltips on every control:
+Controls are organized into eight labeled capsules across three compact top bars—plus an optional diagnostic logger bar in the footer—with hover tooltips on every control:
 
 1. **Bar 1 — `OPENOCD` (3 Compact Sub-Rows + 1 Collapsible `ELF64 BIN` Row):**
    - **Connection Row:** `openocd.exe` and `.cfg` selectors, **Start / Stop OpenOCD**, **Detach / Resume Session** (external JTAG handoff), **`⚙ .launch`** (Microchip SoftConsole `.launch` XML importer & Startup/Restart editor), **Target Mode Dropdown** (`Attach (Running)` / `Load .elf & Run (Soft)` / `Load .elf & Run (Reset)` / `Load .elf & Break @ main` / `Load .elf (Launch Config)`), and **Load**.
@@ -21,11 +21,11 @@ Controls are organized into seven labeled capsules across three compact top bars
    - **`SYMBOLS`:** **Load .elf**, **Load .map**, **Load .lst**, and **`✕`** (clear symbols).
    - **`LIVE SYNC`:** **Read All**, **Auto** switch + **`ms`** period, **Sync Target**, and **Align Plots**.
    - **`LAYOUT`:** **Arrange**, **Load**, **Save**, and **Delete All**.
-3. **Bar 3 — `MONITOR` | `WRITE / TUNE` | `BREAKPOINTS`:** Groups all 10 widget spawners by hardware impact—passive readers (`+ Read Var`, `+ Mem Plotter`, `+ Alive Light`), active RAM writers (`+ Slider`, `+ Enum`, `+ ROI`, `+ Mem Loader`), and CPU-halting hardware triggers (`+ Func`, `+ Line`, `+ Var`).
+3. **Bar 3 — `MONITOR` | `WRITE / TUNE` | `BREAKPOINTS` | `CAPTURE`:** Groups all 10 widget spawners by hardware impact—passive readers (`+ Read Var`, `+ Mem Plotter`, `+ Alive Light`), active RAM writers (`+ Slider`, `+ Enum`, `+ ROI`, `+ Mem Loader`), and CPU-halting hardware triggers (`+ Func`, `+ Line`, `+ Var`)—plus right-aligned **`⏸ Pause` ↔ `▶ Resume`** and **`📥 Export`** (`*.mat` / `*.csv` / `*.json`) controls.
 4. **Footer — Optional Diagnostic Logger (`Debug Log` | `Standard` / `Verbose TCL` | `Open Log`):** Right-aligned footer controls (`OFF` by default for zero polling overhead) to toggle timestamped session logging into `./logs/ocd_debug_*.log`, switch verbosity on the fly, and open the active `.log` file in your system editor.
 
 ### Automatic Last-Session Menu Persistence (`.gui_session.json`)
-Your OpenOCD `Exe:`, `CFG:`, `Extra Cmds:`, `JTAG Clock:`, `TARGET HART`, `Objcopy / Bin:` path, `Read All` interval (`ms`), selected `RESET` mode, and `⚙ .launch` profile settings are saved automatically to a git-ignored `.gui_session.json` file whenever modified, when OpenOCD starts, and on window close—and restored on the next launch (seeding `Browse` dialogs to your last-used directories). For hardware safety, `Target Mode` always starts in passive **`Attach (Running)`**, and **`ELF64 (.bin)`** / **`Read All Auto`** always start **`OFF`**.
+Your OpenOCD `Exe:`, `CFG:`, `Extra Cmds:`, `JTAG Clock:`, `Objcopy / Bin:` path, `Read All` interval (`ms`), selected `RESET` mode, and `⚙ .launch` profile settings are saved automatically to a git-ignored `.gui_session.json` file whenever modified, when OpenOCD starts, and on window close—and restored on the next launch (seeding `Browse` dialogs to your last-used directories). For hardware safety and target neutrality, `TARGET HART` always starts at **`Auto (OCD Current)`**, `Target Mode` always starts in passive **`Attach (Running)`**, and **`ELF64 (.bin)`** / **`Read All Auto`** always start **`OFF`**.
 
 ---
 
@@ -104,6 +104,22 @@ Toggling **`Auto`** next to **`Read All`** polls all workspace monitors inside a
 - **`Sync Target`:** Reads live target RAM once and silently updates valid `VarSlider`, `EnumSelectorWidget`, and `RoiCropWidget` controls to match current firmware state without echoing writes back to RAM.
 - **`Align Plots`:** Locks multiple `Auto`-polling `Read Var` plots onto the longest-running master trace's X axis (`NaN` pre-padded) and samples them together in one halt cycle.
 
+### 4. Global Acquisition Freeze & MATLAB / CSV / JSON Export (`CAPTURE` Capsule)
+- **`⏸ Pause` ↔ `▶ Resume` (Non-Destructive Global Freeze):**
+  - Freezes all active polling loops in place—including **`Read All + Auto`**, **`Align Plots`** lockstep groups, and individual **`Auto`** timers on `Read Var`, `Mem Plotter`, and `Alive Light`—and drops any late in-flight auto-poll JTAG workers so screen buffers stay 100% static and the target CPU runs with **zero JTAG micro-halts**.
+  - Preserves your exact polling & trigger topology (`Auto` switches, `Align Plots` membership, and `ARMED` / `POST` / `CAPTURED` oscilloscope trigger windows). Clicking **`▶ Resume`** restores the active loops and resets per-plot wall-clock `Δt` baselines so the pause duration never skews `Δt≈...ms` or `Mark:` interpolation. *(Manual one-shot `Read Now` / `Dump & Plot` / `Read All` clicks remain available while paused without restarting periodic timers, and hitting a hardware breakpoint or clicking `Delete All` clears pause state automatically.)*
+- **`📥 Export` (`core/telemetry_export.py`):**
+  - Opens a Save-As dialog (`capture_YYYYMMDD_HHMMSS.mat`) supporting **MATLAB MAT-File (`*.mat`, default)**, **CSV Table (`*.csv`)**, and **Strict RFC-8259 JSON (`*.json`)**:
+    - **MATLAB `.mat` (`S = load('capture.mat')`):** Uses `scipy.io.savemat` (compressed) with a zero-dependency pure-Python Level-5 `.mat` fallback so `.mat` export works in MATLAB and GNU Octave even without `scipy`. Exports `S.meta`, `S.plots.<var>` (`expr`, `x`, relative seconds `t_s`, `y`, trigger `trig_x` & interpolated `t0_s`, and `mark_x` / `mark_t_s` / `mark_labels`), `S.mem_blocks.<buf>` (`addrs` as `uint64`, native typed `values`, `values_double`, and bit-exact unsigned `uint8`..`uint64` `raw_words` without 53-bit float rounding), and `S.scalars.<var>` (including decoded `bitfields`).
+    - **Example MATLAB Inspection:**
+      ```matlab
+      S = load('capture_20261221_143000.mat');
+      ch = S.plots.motor_rpm;
+      plot(ch.t_s - ch.t0_s, ch.y, 'LineWidth', 1.5); grid on;
+      xlabel('Time relative to Trigger T=0 (s)'); ylabel(ch.expr);
+      ```
+    - **CSV (`T = readtable('capture.csv')`) & JSON (`jsondecode(fileread('capture.json'))`):** Header-first multi-column CSV (padded across varying buffer lengths) for Excel/pandas/MATLAB `readtable`, and RFC-8259 JSON (`NaN` -> `null`, plus exact `0x...` hex & decimal strings for 64-bit integers).
+
 ---
 
 ## 6. Complete Widget Reference (`widgets/`)
@@ -121,7 +137,17 @@ Across all three monitor widgets (**`+ Read Var`**, **`+ Mem Plotter`**, and **`
    - Supports loaded RAM symbols (`uint8`..`int64`, `float`, `double`), static DWARF struct/array expressions, runtime pointer chains (`*ptr`, `ptr->field`), and raw `0x` hex addresses.
    - **Fixed-Point Scaling (`Frac`):** Converts raw integers ($Q$-format) in `Dec` mode into engineering units ($\text{Displayed Value} = \text{Raw Integer} / 2^{\text{Frac Bits}}$).
    - **Dynamic Bitfield Inspector (`Bitfields`, `1 .. Data Width`):** Configurable **`Num Bitfields`** scaling up to `8`, `16`, `32`, or `64` rows with non-destructive field backup, one-click **`Fill 0..N-1`**, and independent **`BF Fmt`** (`Dec+Hex`, `Dec`, `Hex`, `Bin`).
-   - **Live Time-Series Plot (`Plot`):** Configurable buffer depth, `Auto-Y` (or portrait `Auto-X`) scaling, and manual axis bounds.
+   - **Live Time-Series Plot & Software Oscilloscope Trigger (`Plot` / `core/read_trigger.py`):**
+     - Configurable buffer depth, `Auto-Y` (or portrait `Auto-X`) scaling, and manual axis bounds.
+     - **Oscilloscope Trigger Modes (`Trig: Free | Single | Normal`):**
+       - **`Free`:** Continuous scrolling strip-chart.
+       - **`Single`:** Streams into a rolling pre-trigger window (`Pre: 0% / 25% / 50% / 75%`), marks **`▼ T=0`** (gold dashed line) when the trigger condition fires, captures the remaining post-trigger samples, freezes the waveform, and stops `Auto` polling automatically.
+       - **`Normal`:** Holds the last completed triggered frame frozen on screen while staging the next pre/post capture in the background, swapping the display atomically each time a new event completes.
+       - **Slopes & Conditions:** `Rising ↗`, `Falling ↘`, `Either ⇅` (true edge crossings requiring a baseline sample), `Above (>)`, `Below (<)`, `Equal (==)` (with dotted cyan threshold line on chart when triggering on `Self`), `Change (≠)`, `Bit Set (&)`, and `Bit Rise (&↗)`, plus 1-click **`Arm` / `Force` / `Re-Arm`**.
+       - **External Trigger Source (`Src:` in `Single` / `Normal`):** Leave empty/`Self` to trigger on the tile's own variable, or type/autocomplete any external C symbol / `struct.field` / `0xAddr` (or pick from **`▾ Tiles`**) to sample both signals coherently inside the **same single JTAG halt** and trigger on `Src`.
+       - **Free-Plot Trigger Overlay Markers (`Mark:` in `Free`):** Select another triggered `Read Var` or Breakpoint widget (or `★ All Active Triggers`) from the scrollable **`Mark:`** popup to stamp wall-clock interpolated magenta vertical event markers (`▼ label`) onto a free-running strip chart with **zero extra JTAG reads** (`Clear Marks` wipes old markers without clearing the trace).
+       - **Multi-Channel Cross-Triggering (`Align Plots`):** Aligning 2+ `Read Var` plots and arming a trigger on one channel links all aligned `Free` channels (`⛓ Linked`) to capture and freeze the exact same `[Pre + T=0 + Post]` sample window together.
+       - **SW Trigger Limitations:** Evaluates host-polled JTAG samples (`~50–1000+ ms/sample`, shown live as `Δt≈...ms` in the trigger badge) with USB/OS scheduling jitter; pulses shorter than `~2×` the poll period can be missed (sub-Nyquist).
 2. **Memory Block Plotter (`+ Mem Plotter` / `widgets/widgets_telemetry.py`):**
    - Dumps contiguous arrays (`uint8`..`int64`, `float`, `double`) with automatic `128`-word micro-halt slicing when running, rendering **Bar (Histogram)** or **Line (Waveform)** plots with auto-filled DWARF `Type`/`Count`, independent **`Fmt`**, and mouse-hover value inspection (`[index | +0xOffset] = formatted_value`).
 3. **Alive Light Indicator (`+ Alive Light` / `widgets/widgets_telemetry.py`):**
@@ -144,6 +170,10 @@ All three breakpoint widgets (`+ Func`, `+ Line`, `+ Var`) use native RISC-V Deb
 | **`+ Line`** | `bp <addr> 2 hw` | Autocomplete or scroll & click any `file.c:line` from `.elf` DWARF `.debug_line` or `.lst` (or enter a `0x` hex address). |
 | **`+ Var`** | `wp <addr> <len> <r\|w\|a>` | Autocomplete or scroll & click any variable (`1`/`2`/`4`/`8` bytes; `8`-byte auto-selected on RV64 and capped at `4`-byte on RV32 triggers) to halt on **Write (`w`)**, **Read (`r`)**, or **Access (`a`)**. |
 
+- **Optional Conditional Breakpoints (`If:` Row — Shared Across `+ Func`, `+ Line`, & `+ Var`):**
+  - **Zero-`eval()` C / Python Expression Compiler (`core/bp_condition.py`):** Supports `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`/`and`, `||`/`or`, `!`/`not`, bitwise `&`, `|`, `^`, `<<`, `>>`, `+`, `-`, `*`, `/`, `%`, DWARF-typed variables (`r_gain > 50000`, `cfg.kp < 0.5`, `arr[2] != 0`, `ptr != 0 && ptr->val > 10`), symbol addresses (`$a0 == &ch0_cfg`), raw memory dereferences (`*0x20002084 == 1`, `mem8/16/32/64(addr)`), type/sign casts (`int8..64`, `uint8..64`, `float32/64`, `abs`), RISC-V CPU registers (`$a0..$a7`, `$t0..$t6`, `$s0..$s11`, `$x0..$x31`, `$sp`, `$ra`, `$pc`), and 1-based hit counter **`$hits`** (e.g. `$hits >= 10` or `$hits % 25 == 0`).
+  - **Live Validation & Atomic Auto-Resume:** Validates syntax and symbols as you type (locking `Arm Breakpoint` in red if a symbol or register is misspelled). When armed, false hits evaluate, step past the trigger, re-arm, and resume inside a single atomic `jtag_lock` window—incrementing a live **`Skipped: N`** counter without interrupting active `Auto Poll` plots. On **`+ Var`** watchpoints, the single triggering store/load instruction is stepped before evaluating the condition so RAM reflects the newly written value.
+  - **Real-Time JTAG Limitation:** Because RISC-V hardware triggers match addresses in silicon, software-evaluated conditions briefly halt the CPU over JTAG (~15–40 ms per false hit). Ideal for moderate-rate paths (<25 hits/s, state transitions, shared drivers, rare faults); avoid arming conditions inside multi-kHz tight loops/ISRs (an amber `⚠ >4 hits/s` advisor warns automatically if false-hit rate is high).
 - **3-Row Visual Execution & Next-Step Inspector (`exec_card`):**
   - **State Badge & Step Confirmation Header:** Live status pills (`● ARMED — WAITING`, `● STOPPED AT BREAKPOINT [<active_hart>]`, `⏳ STEP OVER...`, `✔ STEP #N CONFIRMED`, `✔ ENTERED <func>`, `✔ RETURNED`, `↻ SAME C LINE`) with exact transition telemetry.
   - **`STOPPED ▶` Row:** Shows halted `PC`, enclosing `[function+0xOffset]`, `file.c:line`, C source snippet, and RISC-V instruction mnemonic. On **`+ Var`** watchpoints, immediately pinpoints the function and C statement that accessed the variable.

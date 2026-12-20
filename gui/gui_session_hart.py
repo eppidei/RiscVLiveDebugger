@@ -304,8 +304,8 @@ class SessionHartMixin:
         if self._suppress_hart_cb or getattr(self, "session_detached", False):
             return
         set_requested_target_hart(choice)
-        if hasattr(self, "save_session_config"):
-            self.save_session_config()
+        if not self._known_ocd_targets:
+            self.hart_combo.configure(values=self.DEFAULT_HART_CHOICES)
         self.probe_target_harts(silent_if_offline=True, user_switched=True)
 
     def _on_hart_entry_commit(self, event=None):
@@ -316,8 +316,8 @@ class SessionHartMixin:
         is_return = bool(event is not None and getattr(event, "keysym", "") == "Return")
         if norm != get_requested_target_hart() or is_return:
             set_requested_target_hart(typed)
-            if hasattr(self, "save_session_config"):
-                self.save_session_config()
+            if not self._known_ocd_targets:
+                self.hart_combo.configure(values=self.DEFAULT_HART_CHOICES)
             self.probe_target_harts(silent_if_offline=True, user_switched=True)
 
     def probe_target_harts(self, silent_if_offline: bool = False, user_switched: bool = False):
@@ -355,6 +355,8 @@ class SessionHartMixin:
 
                 if not res.get("ok"):
                     self._last_hart_evt = None
+                    self._known_ocd_targets = []
+                    self.hart_combo.configure(values=self.DEFAULT_HART_CHOICES)
                     self._set_hart_badge_offline(connecting=False)
                     req = get_requested_target_hart()
                     disp = AUTO_HART_LABEL if req == "auto" else req
@@ -432,6 +434,8 @@ class SessionHartMixin:
             }
             set_session_detached(False)
             clear_openocd_target_cache()
+            self._known_ocd_targets = []
+            self.hart_combo.configure(values=self.DEFAULT_HART_CHOICES)
             self.session_detached = False
             self.detached_context = None
             self.stop_all_activity()
@@ -556,6 +560,8 @@ class SessionHartMixin:
             self.ocd_process = None
             clear_openocd_target_cache()
             self._last_hart_evt = None
+            self._known_ocd_targets = []
+            self.hart_combo.configure(values=self.DEFAULT_HART_CHOICES)
             self._set_prestart_ocd_controls_state(True)
             self._set_hart_badge_offline(connecting=False)
             self.btn_start_ocd.configure(text="Start OpenOCD", fg_color="#00695C", hover_color="#004D40")
@@ -1109,6 +1115,8 @@ class SessionHartMixin:
         is_mpfs_extra = bool(re.search(r"\bset\s+DEVICE\s+(?:MPFS|G5SOC)", self.get_ocd_extra_cmds(), re.IGNORECASE))
         if meta.get("ok") and not is_mpfs_extra and get_requested_target_hart().lower().startswith("mpfs."):
             set_requested_target_hart("auto")
+            if not self._known_ocd_targets:
+                self.hart_combo.configure(values=self.DEFAULT_HART_CHOICES)
             self._set_hart_combo_display(AUTO_HART_LABEL)
             if not ocd_running:
                 self._set_hart_badge_offline(connecting=False)

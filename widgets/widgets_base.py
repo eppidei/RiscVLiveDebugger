@@ -120,9 +120,9 @@ class BaseWidget(ctk.CTkFrame):
         "ReadMonitor": (750, 145),
         "MemBlockPlotter": (750, 400),
         "RoiCropWidget": (860, 390),
-        "BreakOnFuncWidget": (920, 435),
-        "BreakOnLineWidget": (920, 435),
-        "BreakOnVarWidget": (920, 435),
+        "BreakOnFuncWidget": (920, 462),
+        "BreakOnLineWidget": (920, 462),
+        "BreakOnVarWidget": (920, 462),
     }
 
     MIN_CONTENT_SIZES = {
@@ -133,9 +133,9 @@ class BaseWidget(ctk.CTkFrame):
         "ReadMonitor": (675, 115),
         "MemBlockPlotter": (720, 340),
         "RoiCropWidget": (810, 340),
-        "BreakOnFuncWidget": (830, 380),
-        "BreakOnLineWidget": (830, 380),
-        "BreakOnVarWidget": (830, 380),
+        "BreakOnFuncWidget": (830, 405),
+        "BreakOnLineWidget": (830, 405),
+        "BreakOnVarWidget": (830, 405),
     }
 
     SUPPORTS_PORTRAIT = False
@@ -249,7 +249,7 @@ class BaseWidget(ctk.CTkFrame):
                 if hasattr(self, "show_bitfields") and self.show_bitfields.get():
                     min_h += 210
                 if hasattr(self, "show_plot") and self.show_plot.get():
-                    min_h += 260
+                    min_h += 356
             return min_w, min_h
 
         min_w, min_h = self.MIN_CONTENT_SIZES.get(cls_name, (550, 130))
@@ -257,7 +257,7 @@ class BaseWidget(ctk.CTkFrame):
             if hasattr(self, "show_bitfields") and self.show_bitfields.get():
                 min_h += 140
             if hasattr(self, "show_plot") and self.show_plot.get():
-                min_h += 230
+                min_h += 290
         return min_w, min_h
 
     def _check_orientation(self):
