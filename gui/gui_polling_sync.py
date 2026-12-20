@@ -216,6 +216,74 @@ class PollingSyncMixin:
         self._sync_plot_interval = master_w.get_poll_interval_ms()
         self._run_synced_plot_tick()
 
+    # --- TRIGGER EVENT PUB/SUB & SCROLLABLE 'MARK:' CATALOG FOR FREE-RUNNING PLOTS ---
+    def get_trigger_source_catalog(self, exclude_widget=None) -> list:
+        """Returns catalog entries of other ReadMonitor and Breakpoint tiles for the scrollable 'Mark:' picker."""
+        catalog = []
+        r_idx = 0
+        bp_idx = 0
+        for w in self.scrollable_frame.winfo_children():
+            if not w.winfo_exists() or w is exclude_widget:
+                continue
+            if isinstance(w, ReadMonitor):
+                r_idx += 1
+                nm = w.var_name.get().strip() or f"ReadVar#{r_idx}"
+                tm = w.trig_mode.get()
+                if tm != "Free":
+                    src_s = f" (Src: {w.trig_src.get().strip()})" if w.has_external_trig_src() else ""
+                    lvl_s = "" if w.trig_cond.get() == "Change (≠)" else f" {w.trig_level.get()}"
+                    desc = f"{tm}: {w.trig_cond.get()}{lvl_s}{src_s}"
+                    fg = "#69F0AE" if w._trig_state in ("ARMED", "POST") else "#80DEEA"
+                    bullet = "●"
+                else:
+                    desc = "Free (set Single/Normal on tile to emit marks)"
+                    fg = "#B0BEC5"
+                    bullet = "○"
+                catalog.append(
+                    {
+                        "label": f"{bullet} [Read #{r_idx}] {nm}  —  {desc}",
+                        "spec": f"var:{nm}",
+                        "widget": w,
+                        "fg": fg,
+                    }
+                )
+            elif hasattr(w, "get_current_target_key") and hasattr(w, "is_armed"):
+                bp_idx += 1
+                tgt = w.get_current_target_key() or f"BP#{bp_idx}"
+                cls_tag = w.__class__.__name__.replace("BreakOn", "").replace("Widget", "")
+                st_s = "Armed" if getattr(w, "is_armed", False) else "Disarmed"
+                cond_s = f", If: {w.cond_expr.get().strip()}" if getattr(w, "has_active_condition", lambda: False)() else ""
+                catalog.append(
+                    {
+                        "label": f"⚡ [BP {cls_tag} #{bp_idx}] {tgt}  —  {st_s}{cond_s}",
+                        "spec": f"bp:{tgt}",
+                        "widget": w,
+                        "fg": "#FFAB91" if getattr(w, "is_armed", False) else "#B0BEC5",
+                    }
+                )
+        return catalog
+
+    def find_widget_by_mark_spec(self, spec: str, exclude_widget=None):
+        if not spec or spec in ("none", "*ALL*"):
+            return None
+        for w in self.scrollable_frame.winfo_children():
+            if not w.winfo_exists() or w is exclude_widget:
+                continue
+            if spec.startswith("var:") and isinstance(w, ReadMonitor):
+                if w.var_name.get().strip() == spec[4:]:
+                    return w
+            elif spec.startswith("bp:") and hasattr(w, "get_current_target_key"):
+                if w.get_current_target_key() == spec[3:]:
+                    return w
+        return None
+
+    def notify_trigger_event(self, source_widget, label: str, timestamp: float = None):
+        """Broadcasts a trigger firing event to all Free-running ReadMonitor plots subscribed via 'Mark:'."""
+        ts = float(timestamp if timestamp is not None else time.monotonic())
+        for w in self.scrollable_frame.winfo_children():
+            if isinstance(w, ReadMonitor) and w.winfo_exists() and w is not source_widget:
+                w.record_external_trigger_mark(source_widget, label, event_ts=ts)
+
     # --- REFRESH-TIME SAFETY GUARD & BATCH READ / AUTO-POLL ENGINE ---
     def _sanitize_read_all_interval(self, log_clamp: bool = False) -> int:
         raw = self.read_all_interval.get().strip()
@@ -528,6 +596,7 @@ class PollingSyncMixin:
         seen = set()
         dyn_plans = {}
         widget_jobs = []
+        ext_trig_jobs = {}
         total_words = 0
 
         for w in read_widgets:
@@ -562,6 +631,28 @@ class PollingSyncMixin:
                     widget_jobs.append((w, "read_ptr", key, w._sync_gen))
                     unique_keys.append(key)
                     total_words += 1 + sc_cnt
+
+                ext_spec = w.get_external_trig_read_spec()
+                if ext_spec is not None:
+                    e_plan, e_bits, e_vtype = ext_spec
+                    e_eb = max(1, e_bits // 8)
+                    e_cmd = "mdb" if e_eb == 1 else ("mdh" if e_eb == 2 else "mdw")
+                    e_cnt = 2 if e_eb == 8 else 1
+                    e_align = min(e_eb, 4)
+                    if e_plan["is_static"]:
+                        if e_align == 1 or (int(e_plan["static_addr"], 16) % e_align) == 0:
+                            ekey = ("scalar", e_plan["static_addr"], e_cmd, e_cnt)
+                            ext_trig_jobs[w] = ("scalar", ekey, e_bits, e_vtype)
+                            if ekey not in seen:
+                                seen.add(ekey)
+                                unique_keys.append(ekey)
+                                total_words += e_cnt
+                    else:
+                        ekey = ("dyn_ptr", ("ext", id(w)), e_cmd, e_eb)
+                        dyn_plans[ekey] = e_plan
+                        ext_trig_jobs[w] = ("dyn_ptr", ekey, e_bits, e_vtype)
+                        unique_keys.append(ekey)
+                        total_words += 1 + e_cnt
 
             elif isinstance(w, AliveLightWidget):
                 raw_name = w.var_name.get()
@@ -841,12 +932,21 @@ class PollingSyncMixin:
                             if not w.winfo_exists() or key not in outputs:
                                 continue
                             resp = outputs[key]
+                            ext_sample = None
+                            if w in ext_trig_jobs:
+                                ekind, ekey, ebits, evtype = ext_trig_jobs[w]
+                                eresp = outputs.get(ekey)
+                                if ekind == "scalar" and eresp:
+                                    ext_sample = w.decode_external_trig_response(eresp, ebits, evtype)
+                                elif ekind == "dyn_ptr" and eresp and not eresp[0]:
+                                    ext_sample = w.decode_external_trig_response(eresp[1], ebits, evtype)
                             if kind == "read":
                                 w.value_label.configure(text_color="#DCE4EE")
                                 w.process_read_result(
                                     resp,
                                     sync_gen=gen,
                                     skip_plot_append=bool(w._plot_synced and not halted_only),
+                                    ext_trig_sample=ext_sample,
                                 )
                             elif kind == "read_ptr":
                                 p_err, ptr_resp = resp
@@ -860,6 +960,7 @@ class PollingSyncMixin:
                                         ptr_resp,
                                         sync_gen=gen,
                                         skip_plot_append=bool(w._plot_synced and not halted_only),
+                                        ext_trig_sample=ext_sample,
                                     )
                             elif kind == "alive":
                                 w.process_read(resp)
@@ -945,6 +1046,7 @@ class PollingSyncMixin:
 
         static_jobs = []
         dynamic_jobs = []
+        ext_sync_jobs = {}
         unique_reads = []
         seen = set()
         cmd_map = {1: ("mdb", 1), 2: ("mdh", 1), 4: ("mdw", 1), 8: ("mdw", 2)}
@@ -972,6 +1074,24 @@ class PollingSyncMixin:
                 static_jobs.append((w, key, w._sync_gen))
             else:
                 dynamic_jobs.append((w, plan, mem_cmd, eb, w._sync_gen))
+
+            ext_spec = w.get_external_trig_read_spec()
+            if ext_spec is not None:
+                e_plan, e_bits, e_vtype = ext_spec
+                e_eb = max(1, e_bits // 8)
+                e_cmd, e_cnt = cmd_map.get(e_eb, ("mdw", 1))
+                if e_plan["is_static"]:
+                    e_align = min(e_eb, 4)
+                    if e_align == 1 or (int(e_plan["static_addr"], 16) % e_align) == 0:
+                        ekey = (e_plan["static_addr"], e_cmd, e_cnt)
+                        if ekey not in seen:
+                            seen.add(ekey)
+                            unique_reads.append(ekey)
+                        ext_sync_jobs[w] = ("static", ekey, e_bits, e_vtype)
+                else:
+                    dyn_idx = len(dynamic_jobs)
+                    dynamic_jobs.append((None, e_plan, e_cmd, e_eb, 0))
+                    ext_sync_jobs[w] = ("dyn", ("dyn", dyn_idx), e_bits, e_vtype)
 
         if not static_jobs and not dynamic_jobs:
             return
@@ -1084,12 +1204,28 @@ class PollingSyncMixin:
                             return
                     else:
                         self._sync_fail_streak = 0
+                        def _resolve_ext_sync(widget):
+                            if widget not in ext_sync_jobs:
+                                return None
+                            ekind, ekey, ebits, evtype = ext_sync_jobs[widget]
+                            eresp = outputs.get(ekey)
+                            if ekind == "static" and eresp:
+                                return widget.decode_external_trig_response(eresp, ebits, evtype)
+                            if ekind == "dyn" and eresp and not eresp[0]:
+                                return widget.decode_external_trig_response(eresp[1], ebits, evtype)
+                            return None
+
                         for w, key, gen in static_jobs:
                             if w.winfo_exists() and w._plot_synced:
                                 w.value_label.configure(text_color="#DCE4EE")
-                                w.process_read_result(outputs.get(key, ""), sync_gen=gen, from_sync_tick=True)
+                                w.process_read_result(
+                                    outputs.get(key, ""),
+                                    sync_gen=gen,
+                                    from_sync_tick=True,
+                                    ext_trig_sample=_resolve_ext_sync(w),
+                                )
                         for idx_d, (w, _, _, _, gen) in enumerate(dynamic_jobs):
-                            if w.winfo_exists() and w._plot_synced:
+                            if w is not None and w.winfo_exists() and w._plot_synced:
                                 p_err, resp_d = outputs.get(("dyn", idx_d), ("ERR", ""))
                                 if p_err == "NULL":
                                     w.show_special_status("NULL", "#FFB74D", from_sync_tick=True)
@@ -1097,7 +1233,12 @@ class PollingSyncMixin:
                                     w.show_special_status("ALIGN", "#FFB74D", from_sync_tick=True)
                                 else:
                                     w.value_label.configure(text_color="#DCE4EE")
-                                    w.process_read_result(resp_d, sync_gen=gen, from_sync_tick=True)
+                                    w.process_read_result(
+                                        resp_d,
+                                        sync_gen=gen,
+                                        from_sync_tick=True,
+                                        ext_trig_sample=_resolve_ext_sync(w),
+                                    )
 
                         # Coordinate multi-channel oscilloscope trigger state across aligned plots
                         synced_now = self._get_synced_plot_widgets()

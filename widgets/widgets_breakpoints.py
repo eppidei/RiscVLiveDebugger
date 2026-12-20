@@ -2369,6 +2369,9 @@ class BaseBreakpointWidget(BaseWidget):
                 self.app.log_msg(
                     f"Breakpoint hit{hart_tag} at PC={loc_str}.{cond_log} Auto-poll disabled; {snap_note}."
                 )
+                if hasattr(self.app, "notify_trigger_event"):
+                    bp_lbl = self.get_current_target_key() or getattr(self, "bp_desc", "BP")
+                    self.app.notify_trigger_event(self, f"BP:{bp_lbl}")
                 self.app.refresh_other_widgets_halted()
 
             self.after(0, _apply_ui)
