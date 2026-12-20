@@ -182,6 +182,8 @@ class ModernOpenOCD_GUI(
         self._sync_plot_interval = 500
         self._sync_overrun_streak = 0
         self._sync_fail_streak = 0
+        self.acquisition_paused = False
+        self._acq_pause_gen = 0
         self.read_all_auto = ctk.BooleanVar(value=False)
         self.read_all_interval = ctk.StringVar(value="1000")
         self._read_all_timer = None
@@ -935,7 +937,7 @@ class ModernOpenOCD_GUI(
         self._tip(btn_align, "Align active Auto-Poll Read plots on the X-axis and poll together in one halt")
 
         # =====================================================================
-        # BAR 3: WIDGET PALETTE GROUPED BY ROLE (MONITOR | WRITE / TUNE | BREAKPOINTS)
+        # BAR 3: WIDGET PALETTE & CAPTURE (MONITOR | WRITE / TUNE | BREAKPOINTS | CAPTURE)
         # =====================================================================
         palette_bar = ctk.CTkFrame(self, fg_color="transparent")
         palette_bar.pack(fill="x", padx=20, pady=(3, 6))
@@ -1086,6 +1088,43 @@ class ModernOpenOCD_GUI(
             b_bpv,
             "Hardware data watchpoint on variable read/write/access (.elf/.map, 1/2/4/8B)\n"
             "(Note: 8-byte watchpoints require RV64 NAPOT trigger support & 8B alignment; RV32 defaults to 4B)",
+        )
+
+        # Group 3D: Global Acquisition Pause / Resume & MATLAB / CSV / JSON Export
+        cap_cap = self._make_capsule(palette_bar, "CAPTURE", tag_color="#FFD54F", border_color="#4A3F23")
+        cap_cap.pack(side="right")
+
+        self.btn_pause_acq = ctk.CTkButton(
+            cap_cap,
+            text="⏸ Pause",
+            width=72,
+            height=btn_h,
+            fg_color="#455A64",
+            hover_color="#37474F",
+            text_color="#DCE4EE",
+            command=self.toggle_pause_acquisition,
+        )
+        self.btn_pause_acq.pack(side="left", padx=(0, 5), pady=4)
+        self._tip(
+            self.btn_pause_acq,
+            "Temporarily freeze all active plot & memory Auto-Poll loops in place (zero JTAG micro-halts).\n"
+            "Click '▶ Resume' to restore the exact pre-pause polling & trigger configuration.",
+        )
+
+        self.btn_export_data = ctk.CTkButton(
+            cap_cap,
+            text="📥 Export",
+            width=72,
+            height=btn_h,
+            fg_color="#00897B",
+            hover_color="#00695C",
+            command=self.export_workspace_data,
+        )
+        self.btn_export_data.pack(side="left", padx=(0, 8), pady=4)
+        self._tip(
+            self.btn_export_data,
+            "Export all Read Var waveforms (with timestamps, trigger T=0 & Mark: overlays), Mem Plotter RAM dumps\n"
+            "(exact 64-bit unsigned raw words), and scalar/bitfield snapshots to MATLAB (.mat), CSV (.csv), or JSON (.json).",
         )
 
         # =====================================================================

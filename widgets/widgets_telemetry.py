@@ -120,6 +120,7 @@ class MemBlockPlotter(BaseWidget):
 
         self.last_raw_words = []
         self.last_values = []
+        self._last_resolved_addr = None
         self.canvas = FigureCanvasTkAgg(self.fig, master=self)
         self.canvas.get_tk_widget().pack(fill="both", expand=True, padx=10, pady=(5, 10))
         self.canvas.mpl_connect("motion_notify_event", self._on_plot_hover)
@@ -262,7 +263,13 @@ class MemBlockPlotter(BaseWidget):
             self.app.abort_transfers = False
             if hasattr(self.app, "notify_auto_poll_started"):
                 self.app.notify_auto_poll_started(self)
-            self.execute_dump()
+            if getattr(self.app, "acquisition_paused", False):
+                self.app.log_msg(
+                    f"[Capture] Auto-Poll armed on Plotter '{self.base_addr.get().strip()}' while paused — "
+                    "click '▶ Resume' to start polling."
+                )
+            else:
+                self.execute_dump(from_auto=True)
         else:
             self.cancel_poll_timer()
 
@@ -273,8 +280,10 @@ class MemBlockPlotter(BaseWidget):
         elif self.last_values:
             self.draw_graph(self.last_values)
 
-    def execute_dump(self, halted_only=False):
+    def execute_dump(self, halted_only=False, from_auto=False):
         if not self.winfo_exists() or not self.is_var_valid():
+            return
+        if from_auto and getattr(self.app, "acquisition_paused", False):
             return
         if not self.auto_poll.get() and not halted_only:
             self.app.abort_transfers = False
@@ -289,6 +298,7 @@ class MemBlockPlotter(BaseWidget):
             self.cancel_poll_timer()
             self.sym_ctrl.revalidate()
             return
+        self._last_resolved_addr = addr
 
         try:
             count = max(1, int(self.word_count.get()))
@@ -320,6 +330,7 @@ class MemBlockPlotter(BaseWidget):
         ocd_count = count * 2 if bits == 64 else count
         byte_step = 1 if bits == 8 else (2 if bits == 16 else 4)
         self._busy = True
+        pause_gen = getattr(self.app, "_acq_pause_gen", 0)
 
         def _dump_task():
             t_start = time.perf_counter()
@@ -329,6 +340,11 @@ class MemBlockPlotter(BaseWidget):
             try:
                 with self.app.jtag_lock:
                     if getattr(self.app, "abort_transfers", False):
+                        return
+                    if from_auto and (
+                        getattr(self.app, "acquisition_paused", False)
+                        or getattr(self.app, "_acq_pause_gen", 0) != pause_gen
+                    ):
                         return
                     t_lock = time.perf_counter()
                     dyn_timeout = min(10.0, max(3.0, 1.5 + ocd_count * 0.015))
@@ -370,6 +386,11 @@ class MemBlockPlotter(BaseWidget):
                     self._busy = False
                     if not self.winfo_exists() or getattr(self.app, "abort_transfers", False):
                         return
+                    if from_auto and (
+                        getattr(self.app, "acquisition_paused", False)
+                        or getattr(self.app, "_acq_pause_gen", 0) != pause_gen
+                    ):
+                        return
                     if ok and raw_data is not None:
                         self.process_dump(raw_data)
                     if not halted_only and hasattr(self.app, "record_refresh_metrics"):
@@ -381,12 +402,13 @@ class MemBlockPlotter(BaseWidget):
                         and self.is_var_valid()
                         and not halted_only
                         and not getattr(self.app, "abort_transfers", False)
+                        and not getattr(self.app, "acquisition_paused", False)
                     ):
                         try:
                             next_ms = max(100, int(self.poll_interval.get()))
                         except ValueError:
                             next_ms = 1000
-                        self._poll_timer = self.after(next_ms, self.execute_dump)
+                        self._poll_timer = self.after(next_ms, lambda: self.execute_dump(from_auto=True))
 
                 self.after(0, _finish_dump)
 
@@ -661,7 +683,13 @@ class AliveLightWidget(BaseWidget):
             self.app.abort_transfers = False
             if hasattr(self.app, "notify_auto_poll_started"):
                 self.app.notify_auto_poll_started(self)
-            self.execute_read()
+            if getattr(self.app, "acquisition_paused", False):
+                self.app.log_msg(
+                    f"[Capture] Auto-Poll armed on Alive Light '{self.var_name.get().strip()}' while paused — "
+                    "click '▶ Resume' to start polling."
+                )
+            else:
+                self.execute_read(from_auto=True)
         else:
             self.cancel_poll_timer()
             self._last_raw_val = None
@@ -669,8 +697,10 @@ class AliveLightWidget(BaseWidget):
                 self.light.configure(fg_color="#424242")
                 self.status_lbl.configure(text="Stopped", text_color="gray", font=("Consolas", 14, "bold"))
 
-    def execute_read(self, halted_only=False):
+    def execute_read(self, halted_only=False, from_auto=False):
         if not self.winfo_exists() or not self.is_var_valid():
+            return
+        if from_auto and getattr(self.app, "acquisition_paused", False):
             return
         if not self.auto_poll.get() and not halted_only:
             self.app.abort_transfers = False
@@ -705,6 +735,7 @@ class AliveLightWidget(BaseWidget):
             return
         read_cmd = format_ocd_read_cmd(addr, bits=bits)
         self._busy = True
+        pause_gen = getattr(self.app, "_acq_pause_gen", 0)
 
         def _read_task():
             t_start = time.perf_counter()
@@ -714,6 +745,11 @@ class AliveLightWidget(BaseWidget):
             try:
                 with self.app.jtag_lock:
                     if getattr(self.app, "abort_transfers", False):
+                        return
+                    if from_auto and (
+                        getattr(self.app, "acquisition_paused", False)
+                        or getattr(self.app, "_acq_pause_gen", 0) != pause_gen
+                    ):
                         return
                     t_lock = time.perf_counter()
                     try:
@@ -743,6 +779,11 @@ class AliveLightWidget(BaseWidget):
                     self._busy = False
                     if not self.winfo_exists() or getattr(self.app, "abort_transfers", False):
                         return
+                    if from_auto and (
+                        getattr(self.app, "acquisition_paused", False)
+                        or getattr(self.app, "_acq_pause_gen", 0) != pause_gen
+                    ):
+                        return
                     if ok and output is not None:
                         self.process_read(output)
                     else:
@@ -756,12 +797,13 @@ class AliveLightWidget(BaseWidget):
                         and self.is_var_valid()
                         and not halted_only
                         and not getattr(self.app, "abort_transfers", False)
+                        and not getattr(self.app, "acquisition_paused", False)
                     ):
                         try:
                             next_ms = max(50, int(self.poll_interval.get()))
                         except ValueError:
                             next_ms = 500
-                        self._poll_timer = self.after(next_ms, self.execute_read)
+                        self._poll_timer = self.after(next_ms, lambda: self.execute_read(from_auto=True))
 
                 self.after(0, _finish_alive)
 

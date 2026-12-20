@@ -24,13 +24,14 @@ RiscVLiveDebugger/
 │   ├── bp_condition.py              # Zero-eval() conditional breakpoint C/Python compiler & JTAG evaluator
 │   ├── read_trigger.py              # Software oscilloscope trigger level parser & edge/level/bitmask evaluator
 │   ├── softconsole_launch.py        # SoftConsole (.launch) XML parser & multi-hart Reset / Soft-Restart engine
+│   ├── telemetry_export.py          # MATLAB Level-5 .mat (SciPy + pure-Python fallback), .csv & .json snapshot exporter
 │   └── waveform_analysis.py         # Pure-Python stats, signal health, step-response solver, radix-2 FFT & grading
 ├── gui/                             # CustomTkinter dashboard shell, toolbar/session mixins & popups
 │   ├── app.py                       # ModernOpenOCD_GUI, ToolTip, 3-bar capsule UI, session persistence & footer log
 │   ├── gui_session_hart.py          # SessionHartMixin: OpenOCD start/stop, .launch/reset actions & Detach/Resume
 │   ├── gui_launch_dialog.py         # SoftConsole (.launch) importer/editor dialog & GDB-vs-OpenOCD Reset Guide
 │   ├── gui_symbols_loader.py        # SymbolsLoaderMixin: .elf/.map/.lst merging, Target Mode gating & ELF64 loader UI
-│   ├── gui_polling_sync.py          # PollingSyncMixin: Read All / Auto micro-halt engine, Refresh Guard & Align Plots
+│   ├── gui_polling_sync.py          # PollingSyncMixin: Read All / Auto engine, Refresh Guard, Align Plots & Pause/Export
 │   ├── gui_workspace.py             # WorkspaceMixin: 2D grid Arrange, Delete All (hw trigger cleanup), Save/Load JSON
 │   ├── gui_autocomplete.py          # Floating dark-mode autocomplete popup, 4-color safety legend & red-border lock
 │   └── gui_picker_popup.py          # Reusable dark-mode scrollable popup list picker (tk.Toplevel + CTkScrollbar)

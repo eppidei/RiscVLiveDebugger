@@ -85,6 +85,7 @@ class ReadMonitor(ReadMonitorBitfieldsMixin, ReadMonitorTriggerMixin, BaseWidget
         self._has_captured_frame = False
         self._stage_x = deque()
         self._stage_y = deque()
+        self._stage_ts = deque()
         self._stage_trig_x = None
         self._last_sample_ts = None
         self._avg_dt_ms = None
@@ -933,8 +934,12 @@ class ReadMonitor(ReadMonitorBitfieldsMixin, ReadMonitorTriggerMixin, BaseWidget
         self._recalc_read_tile_height()
         if not self.show_plot.get() and self._plot_synced:
             self._plot_synced = False
-            if self.auto_poll.get() and self.is_var_valid():
-                self.execute_read()
+            if (
+                self.auto_poll.get()
+                and self.is_var_valid()
+                and not getattr(self.app, "acquisition_paused", False)
+            ):
+                self.execute_read(from_auto=True)
 
     def clear_plot(self):
         self.x_data.clear()
@@ -943,6 +948,7 @@ class ReadMonitor(ReadMonitorBitfieldsMixin, ReadMonitorTriggerMixin, BaseWidget
         self._overlay_marks.clear()
         self._stage_x.clear()
         self._stage_y.clear()
+        self._stage_ts.clear()
         self._sample_idx = 0
         self._trig_x = None
         self._stage_trig_x = None
@@ -959,9 +965,13 @@ class ReadMonitor(ReadMonitorBitfieldsMixin, ReadMonitorTriggerMixin, BaseWidget
             self._plot_synced = False
             self._follower_trig_active = False
             self._sync_gen += 1
-            if self.auto_poll.get() and self.is_var_valid():
+            if (
+                self.auto_poll.get()
+                and self.is_var_valid()
+                and not getattr(self.app, "acquisition_paused", False)
+            ):
                 self._poll_start_time = self._monotonic_now()
-                self.execute_read()
+                self.execute_read(from_auto=True)
         self.update_plot_visuals()
 
     def toggle_poll(self):
@@ -992,7 +1002,13 @@ class ReadMonitor(ReadMonitorBitfieldsMixin, ReadMonitorTriggerMixin, BaseWidget
             self._update_trig_ui_state()
             if hasattr(self.app, "notify_auto_poll_started"):
                 self.app.notify_auto_poll_started(self)
-            self.execute_read()
+            if getattr(self.app, "acquisition_paused", False):
+                self.app.log_msg(
+                    f"[Capture] Auto-Poll armed on '{self.var_name.get().strip()}' while paused — "
+                    "click '▶ Resume' to start polling."
+                )
+            else:
+                self.execute_read(from_auto=True)
         else:
             self._plot_synced = False
             self._follower_trig_active = False
@@ -1014,8 +1030,10 @@ class ReadMonitor(ReadMonitorBitfieldsMixin, ReadMonitorTriggerMixin, BaseWidget
         if from_sync_tick:
             self._ingest_plot_sample(float("nan"), raw_val=None)
 
-    def execute_read(self, halted_only=False):
+    def execute_read(self, halted_only=False, from_auto=False):
         if not self.winfo_exists() or not self.is_var_valid():
+            return
+        if from_auto and getattr(self.app, "acquisition_paused", False):
             return
         if not self.auto_poll.get() and not halted_only:
             self.app.abort_transfers = False
@@ -1058,6 +1076,7 @@ class ReadMonitor(ReadMonitorBitfieldsMixin, ReadMonitorTriggerMixin, BaseWidget
 
         self._busy = True
         my_gen = self._sync_gen
+        pause_gen = getattr(self.app, "_acq_pause_gen", 0)
         is_manual_while_synced = self._plot_synced and not halted_only
 
         def _read_task():
@@ -1071,6 +1090,11 @@ class ReadMonitor(ReadMonitorBitfieldsMixin, ReadMonitorTriggerMixin, BaseWidget
             try:
                 with self.app.jtag_lock:
                     if getattr(self.app, "abort_transfers", False):
+                        return
+                    if from_auto and (
+                        getattr(self.app, "acquisition_paused", False)
+                        or getattr(self.app, "_acq_pause_gen", 0) != pause_gen
+                    ):
                         return
                     t_lock = time.perf_counter()
                     try:
@@ -1124,6 +1148,11 @@ class ReadMonitor(ReadMonitorBitfieldsMixin, ReadMonitorTriggerMixin, BaseWidget
                     self._busy = False
                     if not self.winfo_exists() or getattr(self.app, "abort_transfers", False):
                         return
+                    if from_auto and (
+                        getattr(self.app, "acquisition_paused", False)
+                        or getattr(self.app, "_acq_pause_gen", 0) != pause_gen
+                    ):
+                        return
 
                     if special_tag == "NULL":
                         self.show_special_status("NULL", "#FFB74D")
@@ -1161,8 +1190,11 @@ class ReadMonitor(ReadMonitorBitfieldsMixin, ReadMonitorTriggerMixin, BaseWidget
                         and not halted_only
                         and my_gen == self._sync_gen
                         and not getattr(self.app, "abort_transfers", False)
+                        and not getattr(self.app, "acquisition_paused", False)
                     ):
-                        self._poll_timer = self.after(self.get_poll_interval_ms(), self.execute_read)
+                        self._poll_timer = self.after(
+                            self.get_poll_interval_ms(), lambda: self.execute_read(from_auto=True)
+                        )
 
                 self.after(0, _finish_ui)
 

@@ -395,16 +395,20 @@ class ReadMonitorTriggerMixin:
         self._trig_force_next = False
         self._stage_x = deque(maxlen=buf_sz)
         self._stage_y = deque(maxlen=buf_sz)
+        self._stage_ts = deque(maxlen=buf_sz)
         self._stage_trig_x = None
         if clear_display:
             self.x_data = deque(maxlen=buf_sz)
             self.y_data = deque(maxlen=buf_sz)
+            self._x_timestamps = deque(maxlen=buf_sz)
             self._trig_x = None
             self._has_captured_frame = False
         elif not self._has_captured_frame:
             while len(self.y_data) > self._trig_n_pre:
                 self.x_data.popleft()
                 self.y_data.popleft()
+                if self._x_timestamps:
+                    self._x_timestamps.popleft()
             self._trig_x = None
 
         # If this tile is part of an 'Align Plots' group, arm aligned 'Free' follower plots in lockstep!
@@ -420,6 +424,7 @@ class ReadMonitorTriggerMixin:
             self._trig_x = None
             self._stage_x.clear()
             self._stage_y.clear()
+            self._stage_ts.clear()
             self._has_captured_frame = False
             if self._plot_synced and hasattr(self.app, "release_aligned_followers"):
                 self.app.release_aligned_followers(self)
@@ -495,6 +500,11 @@ class ReadMonitorTriggerMixin:
         mode = self.trig_mode.get()
         cond = self.trig_cond.get()
 
+        is_paused = bool(getattr(self.app, "acquisition_paused", False))
+        has_auto_src = self.auto_poll.get() or bool(
+            hasattr(self.app, "read_all_auto") and self.app.read_all_auto.get()
+        )
+
         if mode == "Free":
             self.src_bar.pack_forget()
             self.mark_bar.pack(fill="x")
@@ -515,7 +525,9 @@ class ReadMonitorTriggerMixin:
                     text=f"▼ {n_mk} mark(s) (last: {last_m['label']}{xp_s})",
                     text_color="#FF80AB",
                 )
-            if self._follower_trig_active:
+            if is_paused and has_auto_src:
+                self.lbl_trig_status.configure(text="⏸ Paused", text_color="#FFD54F")
+            elif self._follower_trig_active:
                 st_txt = f"⛓ Linked ({self._trig_state})"
                 col = "#4DD0E1" if self._trig_state in ("ARMED", "POST") else "#69F0AE"
                 self.lbl_trig_status.configure(text=st_txt, text_color=col)
@@ -564,9 +576,8 @@ class ReadMonitorTriggerMixin:
             return
 
         self.btn_trig_arm.configure(state="normal")
-        is_streaming = self.auto_poll.get() or bool(
-            hasattr(self.app, "read_all_auto") and self.app.read_all_auto.get()
-        )
+        is_streaming = has_auto_src
+        pause_prefix = "⏸ " if (is_paused and has_auto_src) else ""
 
         if self._trig_state == "ARMED" and is_streaming:
             self.btn_trig_arm.configure(text="Force", fg_color="#EF6C00", hover_color="#E65100")
@@ -576,14 +587,14 @@ class ReadMonitorTriggerMixin:
             pre_s = f"Pre {cur_pre}/{n_pre}" if n_pre > 0 else "0% Pre"
             cnt_tag = f"#{self._trig_capture_cnt} • " if (mode == "Normal" and self._trig_capture_cnt > 0) else ""
             self.lbl_trig_status.configure(
-                text=f"● {cnt_tag}ARMED ({pre_s}, {self._format_dt_tag()})",
+                text=f"{pause_prefix}● {cnt_tag}ARMED ({pre_s}, {self._format_dt_tag()})",
                 text_color="#FFD740",
             )
         elif self._trig_state == "POST":
             self.btn_trig_arm.configure(text="Re-Arm", fg_color="#00838F", hover_color="#006064")
             done_n = max(0, self._trig_post_total - self._trig_post_rem)
             self.lbl_trig_status.configure(
-                text=f"⚡ TRIG'D (Post {done_n}/{self._trig_post_total})",
+                text=f"{pause_prefix}⚡ TRIG'D (Post {done_n}/{self._trig_post_total})",
                 text_color="#4DD0E1",
             )
         elif self._trig_state == "CAPTURED":
@@ -604,6 +615,7 @@ class ReadMonitorTriggerMixin:
         if not use_live:
             self.x_data = deque(self._stage_x, maxlen=buf_sz)
             self.y_data = deque(self._stage_y, maxlen=buf_sz)
+            self._x_timestamps = deque(self._stage_ts, maxlen=buf_sz)
             self._trig_x = self._stage_trig_x
 
         mode = self.trig_mode.get()
@@ -622,6 +634,7 @@ class ReadMonitorTriggerMixin:
             # Normal mode: keep captured trace frozen on display and immediately stage next trigger!
             self._stage_x = deque(maxlen=buf_sz)
             self._stage_y = deque(maxlen=buf_sz)
+            self._stage_ts = deque(maxlen=buf_sz)
             self._stage_trig_x = None
             self._trig_prev_val = None
             self._trig_prev_raw = None
@@ -641,11 +654,13 @@ class ReadMonitorTriggerMixin:
         self._trig_state = "ARMED"
         self._stage_x = deque(maxlen=buf_sz)
         self._stage_y = deque(maxlen=buf_sz)
+        self._stage_ts = deque(maxlen=buf_sz)
         self._stage_trig_x = None
         self._sample_idx = start_x
         if clear_display:
             self.x_data = deque(maxlen=buf_sz)
             self.y_data = deque(maxlen=buf_sz)
+            self._x_timestamps = deque(maxlen=buf_sz)
             self._trig_x = None
             self._has_captured_frame = False
         self._update_trig_ui_state()
@@ -658,6 +673,7 @@ class ReadMonitorTriggerMixin:
         self._trig_x = None
         self._stage_x.clear()
         self._stage_y.clear()
+        self._stage_ts.clear()
         self._has_captured_frame = False
         self._update_trig_ui_state()
         if self.show_plot.get():
@@ -690,12 +706,14 @@ class ReadMonitorTriggerMixin:
         if not use_live:
             self.x_data = deque(self._stage_x, maxlen=buf_sz)
             self.y_data = deque(self._stage_y, maxlen=buf_sz)
+            self._x_timestamps = deque(self._stage_ts, maxlen=buf_sz)
             self._trig_x = self._stage_trig_x
         if self._follower_mode == "Single":
             self._trig_state = "CAPTURED"
         else:
             self._stage_x = deque(maxlen=buf_sz)
             self._stage_y = deque(maxlen=buf_sz)
+            self._stage_ts = deque(maxlen=buf_sz)
             self._stage_trig_x = None
             self._trig_state = "ARMED"
         self._update_trig_ui_state()
@@ -736,27 +754,37 @@ class ReadMonitorTriggerMixin:
             if self._trig_state == "CAPTURED":
                 return
             use_live = (self._follower_mode == "Single") or (not self._has_captured_frame)
-            tx, ty = (self.x_data, self.y_data) if use_live else (self._stage_x, self._stage_y)
+            tx, ty, tts = (
+                (self.x_data, self.y_data, self._x_timestamps)
+                if use_live
+                else (self._stage_x, self._stage_y, self._stage_ts)
+            )
             sample_x = self._sample_idx
             self._sample_idx += 1
             if self._trig_state == "ARMED":
                 if self._trig_n_pre > 0:
                     tx.append(sample_x)
                     ty.append(numeric_val)
+                    tts.append(now_ts)
                     # Leave +1 slot temporarily so if master fires on this exact tick, T=0 sample is kept!
                     while len(ty) > (self._trig_n_pre + 1):
                         tx.popleft()
                         ty.popleft()
+                        if tts:
+                            tts.popleft()
                 else:
                     tx.clear()
                     ty.clear()
+                    tts.clear()
                     tx.append(sample_x)
                     ty.append(numeric_val)
+                    tts.append(now_ts)
                 if use_live and self.show_plot.get():
                     self.update_plot_visuals()
             elif self._trig_state == "POST":
                 tx.append(sample_x)
                 ty.append(numeric_val)
+                tts.append(now_ts)
                 self._trig_post_rem = max(0, self._trig_post_rem - 1)
                 if use_live and self.show_plot.get():
                     self.update_plot_visuals()
@@ -776,7 +804,11 @@ class ReadMonitorTriggerMixin:
         n_pre = parse_pre_trigger_count(self.trig_pre_pct.get(), buf_sz)
         self._trig_n_pre = n_pre
         use_live = (mode == "Single") or (not self._has_captured_frame)
-        tx, ty = (self.x_data, self.y_data) if use_live else (self._stage_x, self._stage_y)
+        tx, ty, tts = (
+            (self.x_data, self.y_data, self._x_timestamps)
+            if use_live
+            else (self._stage_x, self._stage_y, self._stage_ts)
+        )
         sample_x = self._sample_idx
         self._sample_idx += 1
 
@@ -807,12 +839,16 @@ class ReadMonitorTriggerMixin:
                 if n_pre > 0:
                     tx.append(sample_x)
                     ty.append(numeric_val)
+                    tts.append(now_ts)
                     while len(ty) > n_pre:
                         tx.popleft()
                         ty.popleft()
+                        if tts:
+                            tts.popleft()
                 else:
                     tx.clear()
                     ty.clear()
+                    tts.clear()
                 self._update_trig_ui_state()
                 if use_live and self.show_plot.get():
                     self.update_plot_visuals()
@@ -823,8 +859,11 @@ class ReadMonitorTriggerMixin:
             while len(ty) > n_pre:
                 tx.popleft()
                 ty.popleft()
+                if tts:
+                    tts.popleft()
             tx.append(sample_x)
             ty.append(numeric_val)
+            tts.append(now_ts)
 
             post_total = max(0, buf_sz - n_pre - 1)
             self._trig_post_total = post_total
@@ -854,6 +893,7 @@ class ReadMonitorTriggerMixin:
         if self._trig_state == "POST":
             tx.append(sample_x)
             ty.append(numeric_val)
+            tts.append(now_ts)
             self._trig_post_rem = max(0, self._trig_post_rem - 1)
             if self._trig_post_rem == 0:
                 self._complete_trigger_capture(use_live)

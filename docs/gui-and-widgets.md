@@ -8,7 +8,7 @@ This guide covers the interactive dashboard layout, symbol management (`.elf`, `
 
 ## 1. Grouped 3-Bar Capsule Toolbar, Session Persistence & Diagnostic Footer
 
-Controls are organized into seven labeled capsules across three compact top bars—plus an optional diagnostic logger bar in the footer—with hover tooltips on every control:
+Controls are organized into eight labeled capsules across three compact top bars—plus an optional diagnostic logger bar in the footer—with hover tooltips on every control:
 
 1. **Bar 1 — `OPENOCD` (3 Compact Sub-Rows + 1 Collapsible `ELF64 BIN` Row):**
    - **Connection Row:** `openocd.exe` and `.cfg` selectors, **Start / Stop OpenOCD**, **Detach / Resume Session** (external JTAG handoff), **`⚙ .launch`** (Microchip SoftConsole `.launch` XML importer & Startup/Restart editor), **Target Mode Dropdown** (`Attach (Running)` / `Load .elf & Run (Soft)` / `Load .elf & Run (Reset)` / `Load .elf & Break @ main` / `Load .elf (Launch Config)`), and **Load**.
@@ -21,7 +21,7 @@ Controls are organized into seven labeled capsules across three compact top bars
    - **`SYMBOLS`:** **Load .elf**, **Load .map**, **Load .lst**, and **`✕`** (clear symbols).
    - **`LIVE SYNC`:** **Read All**, **Auto** switch + **`ms`** period, **Sync Target**, and **Align Plots**.
    - **`LAYOUT`:** **Arrange**, **Load**, **Save**, and **Delete All**.
-3. **Bar 3 — `MONITOR` | `WRITE / TUNE` | `BREAKPOINTS`:** Groups all 10 widget spawners by hardware impact—passive readers (`+ Read Var`, `+ Mem Plotter`, `+ Alive Light`), active RAM writers (`+ Slider`, `+ Enum`, `+ ROI`, `+ Mem Loader`), and CPU-halting hardware triggers (`+ Func`, `+ Line`, `+ Var`).
+3. **Bar 3 — `MONITOR` | `WRITE / TUNE` | `BREAKPOINTS` | `CAPTURE`:** Groups all 10 widget spawners by hardware impact—passive readers (`+ Read Var`, `+ Mem Plotter`, `+ Alive Light`), active RAM writers (`+ Slider`, `+ Enum`, `+ ROI`, `+ Mem Loader`), and CPU-halting hardware triggers (`+ Func`, `+ Line`, `+ Var`)—plus right-aligned **`⏸ Pause` ↔ `▶ Resume`** and **`📥 Export`** (`*.mat` / `*.csv` / `*.json`) controls.
 4. **Footer — Optional Diagnostic Logger (`Debug Log` | `Standard` / `Verbose TCL` | `Open Log`):** Right-aligned footer controls (`OFF` by default for zero polling overhead) to toggle timestamped session logging into `./logs/ocd_debug_*.log`, switch verbosity on the fly, and open the active `.log` file in your system editor.
 
 ### Automatic Last-Session Menu Persistence (`.gui_session.json`)
@@ -103,6 +103,22 @@ Toggling **`Auto`** next to **`Read All`** polls all workspace monitors inside a
 ### 3. Write Widget Pull (`Sync Target`) & Lockstep Tracing (`Align Plots`)
 - **`Sync Target`:** Reads live target RAM once and silently updates valid `VarSlider`, `EnumSelectorWidget`, and `RoiCropWidget` controls to match current firmware state without echoing writes back to RAM.
 - **`Align Plots`:** Locks multiple `Auto`-polling `Read Var` plots onto the longest-running master trace's X axis (`NaN` pre-padded) and samples them together in one halt cycle.
+
+### 4. Global Acquisition Freeze & MATLAB / CSV / JSON Export (`CAPTURE` Capsule)
+- **`⏸ Pause` ↔ `▶ Resume` (Non-Destructive Global Freeze):**
+  - Freezes all active polling loops in place—including **`Read All + Auto`**, **`Align Plots`** lockstep groups, and individual **`Auto`** timers on `Read Var`, `Mem Plotter`, and `Alive Light`—and drops any late in-flight auto-poll JTAG workers so screen buffers stay 100% static and the target CPU runs with **zero JTAG micro-halts**.
+  - Preserves your exact polling & trigger topology (`Auto` switches, `Align Plots` membership, and `ARMED` / `POST` / `CAPTURED` oscilloscope trigger windows). Clicking **`▶ Resume`** restores the active loops and resets per-plot wall-clock `Δt` baselines so the pause duration never skews `Δt≈...ms` or `Mark:` interpolation. *(Manual one-shot `Read Now` / `Dump & Plot` / `Read All` clicks remain available while paused without restarting periodic timers, and hitting a hardware breakpoint or clicking `Delete All` clears pause state automatically.)*
+- **`📥 Export` (`core/telemetry_export.py`):**
+  - Opens a Save-As dialog (`capture_YYYYMMDD_HHMMSS.mat`) supporting **MATLAB MAT-File (`*.mat`, default)**, **CSV Table (`*.csv`)**, and **Strict RFC-8259 JSON (`*.json`)**:
+    - **MATLAB `.mat` (`S = load('capture.mat')`):** Uses `scipy.io.savemat` (compressed) with a zero-dependency pure-Python Level-5 `.mat` fallback so `.mat` export works in MATLAB and GNU Octave even without `scipy`. Exports `S.meta`, `S.plots.<var>` (`expr`, `x`, relative seconds `t_s`, `y`, trigger `trig_x` & interpolated `t0_s`, and `mark_x` / `mark_t_s` / `mark_labels`), `S.mem_blocks.<buf>` (`addrs` as `uint64`, native typed `values`, `values_double`, and bit-exact unsigned `uint8`..`uint64` `raw_words` without 53-bit float rounding), and `S.scalars.<var>` (including decoded `bitfields`).
+    - **Example MATLAB Inspection:**
+      ```matlab
+      S = load('capture_20261221_143000.mat');
+      ch = S.plots.motor_rpm;
+      plot(ch.t_s - ch.t0_s, ch.y, 'LineWidth', 1.5); grid on;
+      xlabel('Time relative to Trigger T=0 (s)'); ylabel(ch.expr);
+      ```
+    - **CSV (`T = readtable('capture.csv')`) & JSON (`jsondecode(fileread('capture.json'))`):** Header-first multi-column CSV (padded across varying buffer lengths) for Excel/pandas/MATLAB `readtable`, and RFC-8259 JSON (`NaN` -> `null`, plus exact `0x...` hex & decimal strings for 64-bit integers).
 
 ---
 
