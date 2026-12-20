@@ -24,7 +24,7 @@ Debugging real-time firmware (motor control, PWM power stages, closed-loop PIDs,
 ## What You Can Do at a Glance
 
 - **Observe Live Firmware State (`MONITOR`):**
-  - **`+ Read Var`:** Live scalar, struct, array, or pointer (`ptr->field`) readout with independent hardware `Type` (`uint8`..`int64`) vs. instant zero-JTAG `Fmt` switching (`Dec`, `Hex`, `Bin`, `Oct`, IEEE-754 `Float` / 64-bit `double`), fixed-point $Q$-format scaling, dynamic 1–64 bitfields, and landscape/portrait strip-chart plots.
+  - **`+ Read Var`:** Live scalar, struct, array, or pointer (`ptr->field`) readout with independent hardware `Type` (`uint8`..`int64`) vs. instant zero-JTAG `Fmt` switching (`Dec`, `Hex`, `Bin`, `Oct`, IEEE-754 `Float` / 64-bit `double`), fixed-point $Q$-format scaling, dynamic 1–64 bitfields, landscape/portrait strip-chart plots, and **software-polled oscilloscope triggering** (`Free` / `Single` / `Normal`, edge/level/bitmask, `0–75%` pre-trigger buffer, `▼ T=0` marker, and multi-channel cross-triggering via **`Align Plots`**).
   - **`+ Mem Plotter` & `+ Alive Light`:** Micro-halt-sliced RAM array histograms/waveforms with hover inspection, plus instant boolean heartbeat lamps.
 - **Tune Parameters on the Fly (`WRITE / TUNE`):**
   - **`+ Slider` & `+ Enum`:** Debounced numeric sliders and 1-click mode switchers (`IDLE:0, CLOSED_LOOP:1`), synchronized anytime from live RAM via **`Sync Target`**.

@@ -121,7 +121,15 @@ Across all three monitor widgets (**`+ Read Var`**, **`+ Mem Plotter`**, and **`
    - Supports loaded RAM symbols (`uint8`..`int64`, `float`, `double`), static DWARF struct/array expressions, runtime pointer chains (`*ptr`, `ptr->field`), and raw `0x` hex addresses.
    - **Fixed-Point Scaling (`Frac`):** Converts raw integers ($Q$-format) in `Dec` mode into engineering units ($\text{Displayed Value} = \text{Raw Integer} / 2^{\text{Frac Bits}}$).
    - **Dynamic Bitfield Inspector (`Bitfields`, `1 .. Data Width`):** Configurable **`Num Bitfields`** scaling up to `8`, `16`, `32`, or `64` rows with non-destructive field backup, one-click **`Fill 0..N-1`**, and independent **`BF Fmt`** (`Dec+Hex`, `Dec`, `Hex`, `Bin`).
-   - **Live Time-Series Plot (`Plot`):** Configurable buffer depth, `Auto-Y` (or portrait `Auto-X`) scaling, and manual axis bounds.
+   - **Live Time-Series Plot & Software Oscilloscope Trigger (`Plot` / `core/read_trigger.py`):**
+     - Configurable buffer depth, `Auto-Y` (or portrait `Auto-X`) scaling, and manual axis bounds.
+     - **Oscilloscope Trigger Modes (`Trig: Free | Single | Normal`):**
+       - **`Free`:** Continuous scrolling strip-chart.
+       - **`Single`:** Streams into a rolling pre-trigger window (`Pre: 0% / 25% / 50% / 75%`), marks **`▼ T=0`** (gold dashed line) when the trigger condition fires, captures the remaining post-trigger samples, freezes the waveform, and stops `Auto` polling automatically.
+       - **`Normal`:** Holds the last completed triggered frame frozen on screen while staging the next pre/post capture in the background, swapping the display atomically each time a new event completes.
+       - **Slopes & Conditions:** `Rising ↗`, `Falling ↘`, `Either ⇅` (true edge crossings requiring a baseline sample), `Above (>)`, `Below (<)`, `Equal (==)` (with dotted cyan threshold line on chart), `Change (≠)`, `Bit Set (&)`, and `Bit Rise (&↗)`, plus 1-click **`Arm` / `Force` / `Re-Arm`**.
+       - **Multi-Channel Cross-Triggering (`Align Plots`):** Aligning 2+ `Read Var` plots and arming a trigger on one channel links all aligned `Free` channels (`⛓ Linked`) to capture and freeze the exact same `[Pre + T=0 + Post]` sample window together.
+       - **SW Trigger Limitations:** Evaluates host-polled JTAG samples (`~50–1000+ ms/sample`, shown live as `Δt≈...ms` in the trigger badge) with USB/OS scheduling jitter; pulses shorter than `~2×` the poll period can be missed (sub-Nyquist).
 2. **Memory Block Plotter (`+ Mem Plotter` / `widgets/widgets_telemetry.py`):**
    - Dumps contiguous arrays (`uint8`..`int64`, `float`, `double`) with automatic `128`-word micro-halt slicing when running, rendering **Bar (Histogram)** or **Line (Waveform)** plots with auto-filled DWARF `Type`/`Count`, independent **`Fmt`**, and mouse-hover value inspection (`[index | +0xOffset] = formatted_value`).
 3. **Alive Light Indicator (`+ Alive Light` / `widgets/widgets_telemetry.py`):**

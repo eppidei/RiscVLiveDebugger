@@ -20,6 +20,7 @@ RiscVLiveDebugger/
 │   ├── elf_expr_planner.py          # DWARF qualifier/type graph queries & C struct/array/pointer expression planner
 │   ├── symbol_safety.py             # Headless symbol validator, ISO-C volatile/const & ELF section cache advisor
 │   ├── bp_condition.py              # Zero-eval() conditional breakpoint C/Python compiler & JTAG evaluator
+│   ├── read_trigger.py              # Software oscilloscope trigger level parser & edge/level/bitmask evaluator
 │   ├── softconsole_launch.py        # SoftConsole (.launch) XML parser & multi-hart Reset / Soft-Restart engine
 │   └── waveform_analysis.py         # Pure-Python stats, signal health, step-response solver, radix-2 FFT & grading
 ├── gui/                             # CustomTkinter dashboard shell, toolbar/session mixins & autocomplete

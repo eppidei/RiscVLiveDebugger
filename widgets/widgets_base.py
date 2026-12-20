@@ -249,7 +249,7 @@ class BaseWidget(ctk.CTkFrame):
                 if hasattr(self, "show_bitfields") and self.show_bitfields.get():
                     min_h += 210
                 if hasattr(self, "show_plot") and self.show_plot.get():
-                    min_h += 260
+                    min_h += 324
             return min_w, min_h
 
         min_w, min_h = self.MIN_CONTENT_SIZES.get(cls_name, (550, 130))
@@ -257,7 +257,7 @@ class BaseWidget(ctk.CTkFrame):
             if hasattr(self, "show_bitfields") and self.show_bitfields.get():
                 min_h += 140
             if hasattr(self, "show_plot") and self.show_plot.get():
-                min_h += 230
+                min_h += 264
         return min_w, min_h
 
     def _check_orientation(self):

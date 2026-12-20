@@ -128,8 +128,11 @@ class PollingSyncMixin:
 
         self._cancel_sync_plot_timer()
 
+        trig_candidates = [w for w in candidates if w.trig_mode.get() in ("Single", "Normal")]
         synced_existing = [w for w in candidates if w._plot_synced and len(w.y_data) > 0]
-        if synced_existing:
+        if trig_candidates:
+            master = trig_candidates[0]
+        elif synced_existing:
             master = min(synced_existing, key=lambda w: w._poll_start_time)
         else:
             master = min(candidates, key=lambda w: w._poll_start_time)
@@ -163,10 +166,54 @@ class PollingSyncMixin:
                 newly_aligned += 1
 
         self._sync_plot_interval = interval
+        if master.trig_mode.get() in ("Single", "Normal"):
+            lvl_ok, _, _, _ = master._get_parsed_trig_level()
+            if lvl_ok:
+                master._arm_trigger_state(clear_display=(master.trig_mode.get() == "Single"))
+                master._update_trig_ui_state()
         self.log_msg(
             f"Aligned {len(candidates)} plots ({newly_aligned} newly joined) to master "
             f"'{master.var_name.get()}' at X={master_sample_idx} ({interval} ms, buffer={buf_sz})."
         )
+        self._run_synced_plot_tick()
+
+    def _get_synced_plot_widgets(self):
+        return [
+            w for w in self.scrollable_frame.winfo_children()
+            if isinstance(w, ReadMonitor) and w.winfo_exists() and w._plot_synced and w.show_plot.get()
+        ]
+
+    def sync_aligned_followers_on_arm(self, master_w, n_pre: int, master_mode: str, clear_display: bool):
+        start_x = master_w._sample_idx
+        for w in self._get_synced_plot_widgets():
+            if w is not master_w and w.trig_mode.get() == "Free":
+                w._follower_sync_arm(n_pre=n_pre, master_mode=master_mode, clear_display=clear_display, start_x=start_x)
+
+    def release_aligned_followers(self, master_w):
+        others_active = any(
+            w is not master_w and w.trig_mode.get() in ("Single", "Normal")
+            for w in self._get_synced_plot_widgets()
+        )
+        if not others_active:
+            for w in self._get_synced_plot_widgets():
+                if w is not master_w and getattr(w, "_follower_trig_active", False):
+                    w._follower_sync_release()
+
+    def restart_aligned_group_for_trigger(self, master_w):
+        peers = self._get_synced_plot_widgets()
+        if len(peers) < 2:
+            master_w._plot_synced = False
+            master_w.auto_poll.set(True)
+            master_w.toggle_poll()
+            return
+        self.abort_transfers = False
+        self._cancel_sync_plot_timer()
+        for w in peers:
+            w.cancel_poll_timer()
+            if not w.auto_poll.get():
+                w.auto_poll.set(True)
+            w._update_trig_ui_state()
+        self._sync_plot_interval = master_w.get_poll_interval_ms()
         self._run_synced_plot_tick()
 
     # --- REFRESH-TIME SAFETY GUARD & BATCH READ / AUTO-POLL ENGINE ---
@@ -1051,6 +1098,65 @@ class PollingSyncMixin:
                                 else:
                                     w.value_label.configure(text_color="#DCE4EE")
                                     w.process_read_result(resp_d, sync_gen=gen, from_sync_tick=True)
+
+                        # Coordinate multi-channel oscilloscope trigger state across aligned plots
+                        synced_now = self._get_synced_plot_widgets()
+                        fired_evt = None
+                        captured_evt = None
+                        any_master_armed = False
+                        for w in synced_now:
+                            ev = getattr(w, "_last_tick_event", None)
+                            if ev and ev[0] == "FIRED" and fired_evt is None:
+                                fired_evt = ev
+                            elif ev and ev[0] == "CAPTURED" and captured_evt is None:
+                                captured_evt = ev
+                            if w.trig_mode.get() in ("Single", "Normal") and w._trig_state == "ARMED":
+                                any_master_armed = True
+
+                        if fired_evt is not None:
+                            _, tx_val, post_tot = fired_evt
+                            for fw in synced_now:
+                                if fw.trig_mode.get() == "Free" and getattr(fw, "_follower_trig_active", False):
+                                    use_lv = (fw._follower_mode == "Single") or (not fw._has_captured_frame)
+                                    fty = fw.y_data if use_lv else fw._stage_y
+                                    ftx = fw.x_data if use_lv else fw._stage_x
+                                    keep_cap = fw._trig_n_pre + 1
+                                    while len(fty) > keep_cap:
+                                        ftx.popleft()
+                                        fty.popleft()
+                                    fw._follower_sync_fire(tx_val, post_tot)
+                        if captured_evt is not None:
+                            _, cap_mode = captured_evt
+                            for fw in synced_now:
+                                if fw.trig_mode.get() == "Free" and getattr(fw, "_follower_trig_active", False):
+                                    fw._follower_sync_complete()
+                            if cap_mode == "Single":
+                                self._cancel_sync_plot_timer()
+                                for w in synced_now:
+                                    if w.auto_poll.get():
+                                        w.auto_poll.set(False)
+                                    w._update_trig_ui_state()
+                                return
+                        elif any_master_armed:
+                            for fw in synced_now:
+                                if (
+                                    fw.trig_mode.get() == "Free"
+                                    and getattr(fw, "_follower_trig_active", False)
+                                    and fw._trig_state == "ARMED"
+                                ):
+                                    use_lv = (fw._follower_mode == "Single") or (not fw._has_captured_frame)
+                                    fty = fw.y_data if use_lv else fw._stage_y
+                                    ftx = fw.x_data if use_lv else fw._stage_x
+                                    if fw._trig_n_pre > 0:
+                                        while len(fty) > fw._trig_n_pre:
+                                            ftx.popleft()
+                                            fty.popleft()
+                                    else:
+                                        ftx.clear()
+                                        fty.clear()
+                                    if use_lv and fw.show_plot.get():
+                                        fw.update_plot_visuals()
+
                         if saw_unexpected_sync_halt and not self.has_armed_conditional_bp():
                             self.disable_all_auto_poll()
                             return
