@@ -1,23 +1,23 @@
 # RISC-V Live Memory Tuner, Telemetry & Hardware Breakpoint Dashboard
 
-**Real-time embedded tuning, live telemetry plotting, full-speed hardware breakpoints, and AI-ready MCP verification—without GDB lockups or heavy IDEs.**
+**Lightweight live parameter tuning, real-time telemetry plotting, hardware breakpoints, and AI-ready MCP verification directly over OpenOCD.**
 
-Built originally to eliminate Eclipse / SoftConsole GDB freezes on **Microchip PolarFire SoC (`E51` + `4× U54` `RV64`)** and **Mi-V (`RV32`) FPGA soft-cores**, this dashboard bypasses GDB completely and talks directly to **OpenOCD's lightweight TCL socket (`port 6666`)**—making it compatible with any RISC-V, ARM Cortex-M, or ESP32 target supported by OpenOCD.
+Designed to complement standard IDE and GDB workflows with a fast, low-overhead live instrument bench—developed and tested on **Microchip PolarFire SoC (`E51` + `4× U54` `RV64`)** and **Mi-V (`RV32`) FPGA soft-cores**, and communicating directly with **OpenOCD's lightweight TCL socket (`port 6666`)** so the same workflow can extend across RISC-V, ARM Cortex-M, and other OpenOCD-supported targets.
 
 ---
 
 ## Why This Tool Exists
 
-Debugging real-time firmware (motor control, PWM power stages, closed-loop PIDs, high-rate FPGA DMA pipelines) with traditional GDB/IDE toolchains breaks down fast:
+Bringing up real-time embedded systems (motor control, PWM power stages, closed-loop PIDs, FPGA DMA pipelines) often benefits from live visibility and interactive tuning alongside traditional source-level debugging:
 
-| Traditional GDB / Heavy IDE Pain | How RISC-V Live Debugger Solves It |
+| Real-Time Debugging Goal | How RISC-V Live Debugger Helps |
 | :--- | :--- |
-| **Long halts crash real-time hardware** (freezing PWMs, communication buses, and watchdogs). | **Micro-Halt Bursts & 4-Layer Refresh Guard:** Slices live reads/writes into bounded JTAG windows (`<= 450 ms` cap, `<= 65%` bus-load auto-throttle) with an **Attach-First** safety model that never resets a running board unexpectedly. |
-| **Continuous watch polling desynchronizes & locks up GDB.** | **Direct OpenOCD TCL (`port 6666`):** Stateless, mutex-serialized socket transactions that stay rock-solid across hours of live tuning and detach cleanly in one click. |
-| **No native live plots, fixed-point ($Q$-format), or bitfield decoders.** | **2D Modular Instrument Workspace:** Resizable strip-chart monitors, $Q$-format scalers, dynamic 1–32 bitfield decoders, array histograms, sliders, enum switchers, and 2D ROI mappers. |
-| **Multi-GB IDE required just to load a RAM test build or inspect a struct.** | **Zero-Package ELF32/ELF64 & DWARF v2–v5 Engine:** Pure-Python parser resolves `cfg.pid.kp`, `matrix[1][3]`, and `ptr->field`, drives live color-coded autocomplete, and downloads `ELF32` / `ELF64` RAM builds without GDB. |
-| **Single USB JTAG cable blocked when opening FPGA logic analyzers.** | **1-Click External JTAG Handoff (`Detach / Resume`):** Releases the USB JTAG handle for **Synopsys Identify** or **Microchip SmartDebug** while keeping the CPU frozen in hardware Debug Mode, then reconnects and verifies `PC`/`SP`/`RA`. |
-| **AI coding assistants are blind to live hardware behavior.** | **Headless MCP Server (`stdio`):** Gives Antigravity, VS Code Copilot, Claude, and Cursor 11 hardware-safe tools to read live RAM, grade step-response/FFT waveforms against specs, and tune allowlisted parameters with instant rollback. |
+| **Observe & tune running firmware with minimal CPU disruption.** | **Micro-Halt Bursts & 4-Layer Refresh Guard:** Slices live reads/writes into bounded JTAG windows (`<= 450 ms` cap, `<= 65%` bus-load auto-throttle) with an **Attach-First** safety model that never resets a running board unexpectedly. |
+| **Keep long-running telemetry & tuning sessions lightweight.** | **Direct OpenOCD TCL (`port 6666`):** Stateless, mutex-serialized socket transactions directly over OpenOCD, with 1-click global `Pause / Resume` and MATLAB `.mat` / `.csv` / `.json` export. |
+| **Visualize waveforms, fixed-point ($Q$-format) values, & register bitfields.** | **2D Modular Instrument Workspace:** Resizable multi-channel strip-chart monitors (`1–4` traces), $Q$-format scalers, dynamic `1–64` bitfield decoders, array histograms, sliders, enum switchers, and 2D ROI mappers. |
+| **Inspect structs or load quick RAM test builds standalone.** | **Pure-Python ELF32/ELF64 & DWARF v2–v5 Engine:** Resolves `cfg.pid.kp`, `matrix[1][3]`, and `ptr->field`, drives live role-aware autocomplete, imports SoftConsole `.launch` profiles, and downloads `ELF32` / `ELF64` RAM builds directly over OpenOCD. |
+| **Share a single USB JTAG cable with FPGA logic analyzers.** | **1-Click External JTAG Handoff (`Detach / Resume`):** Releases the USB JTAG handle for **Synopsys Identify** or **Microchip SmartDebug** while keeping the CPU frozen in hardware Debug Mode, then reconnects and verifies `PC`/`SP`/`RA`. |
+| **Connect AI coding assistants to live hardware verification.** | **Headless MCP Server (`stdio`):** Gives Antigravity, VS Code Copilot, Claude, and Cursor 11 hardware-safe tools (plus private local extensions) to read live RAM, grade step-response/FFT waveforms against specs, and tune allowlisted parameters with instant rollback. |
 
 ---
 
@@ -108,6 +108,12 @@ RiscVLiveDebugger/
 ├── mcp_server_config.json    # Multi-board MCP profile template & inline supervisor write_policy
 └── requirements.txt          # customtkinter, matplotlib (optional: mcp SDK)
 ```
+
+---
+
+## Branches & Validation Notes
+
+New features and ongoing improvements are developed on the `development` branch, while `main` tracks a more stable baseline reflecting the offline and hardware tests carried out so far (primarily on PolarFire SoC `RV64` and Mi-V `RV32` platforms). Although the OpenOCD TCL layer is target-agnostic by design, behavior has not been exhaustively validated across every target architecture, debug probe, or OpenOCD build.
 
 ---
 
