@@ -23,12 +23,44 @@ from gui.gui_picker_popup import close_picker_popup, open_scrollable_picker_popu
 class ReadMonitorTriggerMixin:
     """Encapsulates oscilloscope trigger modes, external Src, Free-plot Mark overlays, and Align Plots sync."""
 
+    @staticmethod
+    def _is_internal_ch_token(raw_src: str) -> bool:
+        s = (raw_src or "").strip().upper()
+        return s in ("", "SELF", "CH1", "CH2", "CH3", "CH4")
+
+    def _resolve_internal_trig_channel_idx(self):
+        """
+        Returns 0..N-1 when trig_src selects Self or an internal channel ('CH1'..'CH4'),
+        -1 if an out-of-range/invalid 'CHk' token is specified, or None if trig_src is an external symbol.
+        """
+        raw = self.trig_src.get().strip()
+        if not raw or raw.lower() == "self":
+            return 0
+        up = raw.upper()
+        if up in ("CH1", "CH2", "CH3", "CH4"):
+            idx = int(up[2:]) - 1
+            if 0 <= idx < len(getattr(self, "channels", [None])):
+                return idx
+            return -1
+        return None
+
     def has_external_trig_src(self) -> bool:
         raw = self.trig_src.get().strip()
-        return bool(raw and raw.lower() != "self")
+        if not raw or self._is_internal_ch_token(raw):
+            return False
+        return True
 
     def is_trig_src_valid(self) -> bool:
-        if not self.has_external_trig_src():
+        int_idx = self._resolve_internal_trig_channel_idx()
+        if int_idx is not None:
+            if int_idx < 0:
+                return False
+            if hasattr(self, "channels") and int_idx < len(self.channels):
+                self._sync_active_vars_to_channel()
+                # CH1 ('Self') is validated by widget validity; explicit CH2..CH4 requires that channel to be valid
+                if int_idx == 0 and not self.trig_src.get().strip():
+                    return True
+                return bool(self.channels[int_idx].get("is_valid"))
             return True
         return bool(self.src_sym_ctrl is not None and self.src_sym_ctrl.is_valid and self.src_sym_ctrl.last_plan)
 
@@ -118,42 +150,61 @@ class ReadMonitorTriggerMixin:
         )
 
     def _open_src_tile_picker(self):
-        """Scrollable picker to use Self or any other workspace tile's variable as External Trigger Src."""
-        own_nm = self.var_name.get().strip() or "own variable"
+        """Scrollable picker to use internal CH1..CH4 or any other workspace tile's variable as Trigger Src."""
+        self._sync_active_vars_to_channel()
         cur_src = self.trig_src.get().strip()
-        items = [
-            {
-                "label": f"● Self ({own_nm}) — Trigger on own plotted signal",
-                "value": "",
-                "fg": "#69F0AE",
-                "selected": not self.has_external_trig_src(),
-            }
-        ]
+        cur_int_idx = self._resolve_internal_trig_channel_idx()
+        items = []
+
+        for c_i, ch in enumerate(self.channels):
+            c_nm = (ch.get("var_name") or "").strip() or "unassigned"
+            c_val = "" if c_i == 0 else f"CH{c_i + 1}"
+            c_lbl = (
+                f"● Self / CH1 ({c_nm}) — Trigger on Channel 1"
+                if c_i == 0
+                else f"● Internal CH{c_i + 1} ({c_nm}) — Same-tile channel (0 extra JTAG reads)"
+            )
+            items.append(
+                {
+                    "label": c_lbl,
+                    "value": c_val,
+                    "fg": self.get_channel_color(c_i),
+                    "selected": cur_int_idx == c_i,
+                }
+            )
+
         seen_vars = set()
         idx_tile = 0
         for w in self.app.scrollable_frame.winfo_children():
             if w is self or not w.winfo_exists():
                 continue
             idx_tile += 1
-            v_cand = ""
             cls_n = w.__class__.__name__
-            if hasattr(w, "var_name"):
-                v_cand = w.var_name.get().strip()
-            elif hasattr(w, "var_target"):
-                v_cand = w.var_target.get().strip()
-            if not v_cand or v_cand in seen_vars:
-                continue
-            seen_vars.add(v_cand)
             short_cls = "Read" if cls_n == "ReadMonitor" else cls_n.replace("Widget", "")
-            t_tag = f" ({w.var_type.get()})" if hasattr(w, "var_type") else ""
-            items.append(
-                {
-                    "label": f"[{short_cls} #{idx_tile}] {v_cand}{t_tag}",
-                    "value": v_cand,
-                    "fg": "#80DEEA" if cls_n == "ReadMonitor" else "#E0E6ED",
-                    "selected": cur_src == v_cand,
-                }
-            )
+            cand_list = []
+            if hasattr(w, "get_active_var_names"):
+                cand_list = w.get_active_var_names()
+            elif hasattr(w, "var_name"):
+                v_s = w.var_name.get().strip()
+                if v_s:
+                    cand_list = [v_s]
+            elif hasattr(w, "var_target"):
+                v_s = w.var_target.get().strip()
+                if v_s:
+                    cand_list = [v_s]
+            for v_cand in cand_list:
+                if not v_cand or v_cand in seen_vars:
+                    continue
+                seen_vars.add(v_cand)
+                t_tag = f" ({w.var_type.get()})" if (hasattr(w, "var_type") and len(cand_list) == 1) else ""
+                items.append(
+                    {
+                        "label": f"[{short_cls} #{idx_tile}] {v_cand}{t_tag}",
+                        "value": v_cand,
+                        "fg": "#80DEEA" if cls_n == "ReadMonitor" else "#E0E6ED",
+                        "selected": cur_src == v_cand,
+                    }
+                )
 
         def _picked(it):
             self.trig_src.set(it["value"])
@@ -260,11 +311,17 @@ class ReadMonitorTriggerMixin:
                 return source_widget is self._mark_source_widget
             self._mark_source_widget = None
         # Lazy reconnect by saved spec ('var:<name>' or 'bp:<key>') after layout JSON load
-        if self._mark_source_spec.startswith("var:") and hasattr(source_widget, "var_name"):
+        if self._mark_source_spec.startswith("var:"):
             want = self._mark_source_spec[4:]
-            if want and source_widget.var_name.get().strip() == want:
-                self._mark_source_widget = source_widget
-                return True
+            if want:
+                src_names = (
+                    source_widget.get_active_var_names()
+                    if hasattr(source_widget, "get_active_var_names")
+                    else ([source_widget.var_name.get().strip()] if hasattr(source_widget, "var_name") else [])
+                )
+                if want in src_names:
+                    self._mark_source_widget = source_widget
+                    return True
         elif self._mark_source_spec.startswith("bp:") and hasattr(source_widget, "get_current_target_key"):
             want = self._mark_source_spec[3:]
             if want and source_widget.get_current_target_key() == want:
@@ -394,21 +451,27 @@ class ReadMonitorTriggerMixin:
         self._trig_post_total = 0
         self._trig_force_next = False
         self._stage_x = deque(maxlen=buf_sz)
-        self._stage_y = deque(maxlen=buf_sz)
         self._stage_ts = deque(maxlen=buf_sz)
+        for ch in self.channels:
+            ch["stage_y"] = deque(maxlen=buf_sz)
+        self._stage_y = self.channels[0]["stage_y"]
         self._stage_trig_x = None
         if clear_display:
             self.x_data = deque(maxlen=buf_sz)
-            self.y_data = deque(maxlen=buf_sz)
             self._x_timestamps = deque(maxlen=buf_sz)
+            for ch in self.channels:
+                ch["y_data"] = deque(maxlen=buf_sz)
+            self.y_data = self.channels[0]["y_data"]
             self._trig_x = None
             self._has_captured_frame = False
         elif not self._has_captured_frame:
-            while len(self.y_data) > self._trig_n_pre:
+            while len(self.x_data) > self._trig_n_pre:
                 self.x_data.popleft()
-                self.y_data.popleft()
                 if self._x_timestamps:
                     self._x_timestamps.popleft()
+            for ch in self.channels:
+                while len(ch["y_data"]) > self._trig_n_pre:
+                    ch["y_data"].popleft()
             self._trig_x = None
 
         # If this tile is part of an 'Align Plots' group, arm aligned 'Free' follower plots in lockstep!
@@ -423,7 +486,8 @@ class ReadMonitorTriggerMixin:
             self._trig_state = "IDLE"
             self._trig_x = None
             self._stage_x.clear()
-            self._stage_y.clear()
+            for ch in self.channels:
+                ch["stage_y"].clear()
             self._stage_ts.clear()
             self._has_captured_frame = False
             if self._plot_synced and hasattr(self.app, "release_aligned_followers"):
@@ -538,9 +602,26 @@ class ReadMonitorTriggerMixin:
         self.mark_bar.pack_forget()
         self.src_bar.pack(fill="x")
         src_valid = self.is_trig_src_valid()
-        if not self.has_external_trig_src():
-            self.ent_trig_src.configure(border_color="#3E4C59")
-            self.lbl_trig_src_hint.configure(text="Self (own plotted signal)", text_color="#78909C")
+        int_ch_idx = self._resolve_internal_trig_channel_idx()
+        if int_ch_idx is not None:
+            if int_ch_idx >= 0 and src_valid:
+                ch_nm = (self.channels[int_ch_idx].get("var_name") or "").strip() or f"CH{int_ch_idx + 1}"
+                if int_ch_idx == 0 and not self.trig_src.get().strip():
+                    self.ent_trig_src.configure(border_color="#3E4C59")
+                    lbl_s = f"Self / CH1 ({ch_nm})" if self.is_multichannel() else "Self (own plotted signal)"
+                    self.lbl_trig_src_hint.configure(text=lbl_s, text_color="#78909C")
+                else:
+                    self.ent_trig_src.configure(border_color="#2E7D32")
+                    self.lbl_trig_src_hint.configure(
+                        text=f"✔ Internal CH{int_ch_idx + 1} [{ch_nm}] (same-halt)",
+                        text_color=self.get_channel_color(int_ch_idx),
+                    )
+            else:
+                self.ent_trig_src.configure(border_color="#FF5252")
+                self.lbl_trig_src_hint.configure(
+                    text=f"✖ Channel '{self.trig_src.get().strip()}' not active/valid",
+                    text_color="#FF5252",
+                )
         elif src_valid:
             p_src = self.src_sym_ctrl.last_plan
             _, vt_src = _infer_var_read_spec(self.trig_src.get().strip(), p_src, None)
@@ -614,8 +695,10 @@ class ReadMonitorTriggerMixin:
         self._has_captured_frame = True
         if not use_live:
             self.x_data = deque(self._stage_x, maxlen=buf_sz)
-            self.y_data = deque(self._stage_y, maxlen=buf_sz)
             self._x_timestamps = deque(self._stage_ts, maxlen=buf_sz)
+            for ch in self.channels:
+                ch["y_data"] = deque(ch["stage_y"], maxlen=buf_sz)
+            self.y_data = self.channels[0]["y_data"]
             self._trig_x = self._stage_trig_x
 
         mode = self.trig_mode.get()
@@ -626,15 +709,19 @@ class ReadMonitorTriggerMixin:
             if self.auto_poll.get() and not self._plot_synced:
                 self.auto_poll.set(False)
                 self.cancel_poll_timer()
+            lead_nm = (self.channels[0].get("var_name") or "").strip() or self.var_name.get().strip()
+            ch_tag = f" ({len(self.channels)} ch)" if self.is_multichannel() else ""
             self.app.log_msg(
-                f"[Trigger] Single capture complete on '{self.var_name.get().strip()}' "
-                f"({len(self.y_data)} samples, T=0 @ X={self._trig_x}, {self._format_dt_tag()})."
+                f"[Trigger] Single capture complete on '{lead_nm}'{ch_tag} "
+                f"({len(self.x_data)} samples, T=0 @ X={self._trig_x}, {self._format_dt_tag()})."
             )
         else:
             # Normal mode: keep captured trace frozen on display and immediately stage next trigger!
             self._stage_x = deque(maxlen=buf_sz)
-            self._stage_y = deque(maxlen=buf_sz)
             self._stage_ts = deque(maxlen=buf_sz)
+            for ch in self.channels:
+                ch["stage_y"] = deque(maxlen=buf_sz)
+            self._stage_y = self.channels[0]["stage_y"]
             self._stage_trig_x = None
             self._trig_prev_val = None
             self._trig_prev_raw = None
@@ -653,14 +740,18 @@ class ReadMonitorTriggerMixin:
         self._trig_n_pre = n_pre
         self._trig_state = "ARMED"
         self._stage_x = deque(maxlen=buf_sz)
-        self._stage_y = deque(maxlen=buf_sz)
         self._stage_ts = deque(maxlen=buf_sz)
+        for ch in self.channels:
+            ch["stage_y"] = deque(maxlen=buf_sz)
+        self._stage_y = self.channels[0]["stage_y"]
         self._stage_trig_x = None
         self._sample_idx = start_x
         if clear_display:
             self.x_data = deque(maxlen=buf_sz)
-            self.y_data = deque(maxlen=buf_sz)
             self._x_timestamps = deque(maxlen=buf_sz)
+            for ch in self.channels:
+                ch["y_data"] = deque(maxlen=buf_sz)
+            self.y_data = self.channels[0]["y_data"]
             self._trig_x = None
             self._has_captured_frame = False
         self._update_trig_ui_state()
@@ -672,7 +763,8 @@ class ReadMonitorTriggerMixin:
         self._trig_state = "IDLE"
         self._trig_x = None
         self._stage_x.clear()
-        self._stage_y.clear()
+        for ch in self.channels:
+            ch["stage_y"].clear()
         self._stage_ts.clear()
         self._has_captured_frame = False
         self._update_trig_ui_state()
@@ -705,15 +797,19 @@ class ReadMonitorTriggerMixin:
         self._has_captured_frame = True
         if not use_live:
             self.x_data = deque(self._stage_x, maxlen=buf_sz)
-            self.y_data = deque(self._stage_y, maxlen=buf_sz)
             self._x_timestamps = deque(self._stage_ts, maxlen=buf_sz)
+            for ch in self.channels:
+                ch["y_data"] = deque(ch["stage_y"], maxlen=buf_sz)
+            self.y_data = self.channels[0]["y_data"]
             self._trig_x = self._stage_trig_x
         if self._follower_mode == "Single":
             self._trig_state = "CAPTURED"
         else:
             self._stage_x = deque(maxlen=buf_sz)
-            self._stage_y = deque(maxlen=buf_sz)
             self._stage_ts = deque(maxlen=buf_sz)
+            for ch in self.channels:
+                ch["stage_y"] = deque(maxlen=buf_sz)
+            self._stage_y = self.channels[0]["stage_y"]
             self._stage_trig_x = None
             self._trig_state = "ARMED"
         self._update_trig_ui_state()
@@ -721,6 +817,13 @@ class ReadMonitorTriggerMixin:
             self.update_plot_visuals()
 
     def _ingest_plot_sample(self, numeric_val: float, raw_val: int = None, ext_trig_sample=None):
+        """Backward-compatible single-channel ingestion wrapper delegating to multi-channel lockstep ingest."""
+        n_ch = len(self.channels)
+        vals = [float(numeric_val)] + [float("nan")] * max(0, n_ch - 1)
+        raws = [raw_val] + [None] * max(0, n_ch - 1)
+        self._ingest_multi_plot_samples(vals, raws, ext_trig_sample=ext_trig_sample)
+
+    def _ingest_multi_plot_samples(self, channel_vals: list, channel_raws: list, ext_trig_sample=None):
         now_ts = self._monotonic_now()
         if self._last_sample_ts is not None:
             dt = (now_ts - self._last_sample_ts) * 1000.0
@@ -730,17 +833,52 @@ class ReadMonitorTriggerMixin:
         self._last_tick_event = None
 
         buf_sz = self.get_buffer_capacity()
+        if self.x_data.maxlen != buf_sz:
+            self.x_data = deque(self.x_data, maxlen=buf_sz)
         if self._x_timestamps.maxlen != buf_sz:
             self._x_timestamps = deque(self._x_timestamps, maxlen=buf_sz)
+        for ch in self.channels:
+            if ch["y_data"].maxlen != buf_sz:
+                ch["y_data"] = deque(ch["y_data"], maxlen=buf_sz)
+        self.y_data = self.channels[0]["y_data"]
         mode = self.trig_mode.get()
+
+        def _append_all(use_live_bufs: bool, sx: int):
+            tx = self.x_data if use_live_bufs else self._stage_x
+            tts = self._x_timestamps if use_live_bufs else self._stage_ts
+            tx.append(sx)
+            tts.append(now_ts)
+            key_y = "y_data" if use_live_bufs else "stage_y"
+            for c_i, ch in enumerate(self.channels):
+                v = float(channel_vals[c_i]) if c_i < len(channel_vals) else float("nan")
+                ch[key_y].append(v)
+
+        def _trim_all_to(use_live_bufs: bool, max_keep: int):
+            tx = self.x_data if use_live_bufs else self._stage_x
+            tts = self._x_timestamps if use_live_bufs else self._stage_ts
+            key_y = "y_data" if use_live_bufs else "stage_y"
+            while len(tx) > max_keep:
+                tx.popleft()
+                if tts:
+                    tts.popleft()
+            for ch in self.channels:
+                while len(ch[key_y]) > max_keep:
+                    ch[key_y].popleft()
+
+        def _clear_all(use_live_bufs: bool):
+            tx = self.x_data if use_live_bufs else self._stage_x
+            tts = self._x_timestamps if use_live_bufs else self._stage_ts
+            key_y = "y_data" if use_live_bufs else "stage_y"
+            tx.clear()
+            tts.clear()
+            for ch in self.channels:
+                ch[key_y].clear()
 
         # 1. Standard Free-Running Strip Chart (with optional external overlay markers!)
         if mode == "Free" and not self._follower_trig_active:
             self._trig_x = None
             cur_x = self._sample_idx
-            self.x_data.append(cur_x)
-            self.y_data.append(numeric_val)
-            self._x_timestamps.append(now_ts)
+            _append_all(True, cur_x)
             self._sample_idx += 1
             self._refine_and_prune_overlay_marks(cur_x, now_ts)
             if self._overlay_marks:
@@ -754,37 +892,20 @@ class ReadMonitorTriggerMixin:
             if self._trig_state == "CAPTURED":
                 return
             use_live = (self._follower_mode == "Single") or (not self._has_captured_frame)
-            tx, ty, tts = (
-                (self.x_data, self.y_data, self._x_timestamps)
-                if use_live
-                else (self._stage_x, self._stage_y, self._stage_ts)
-            )
             sample_x = self._sample_idx
             self._sample_idx += 1
             if self._trig_state == "ARMED":
                 if self._trig_n_pre > 0:
-                    tx.append(sample_x)
-                    ty.append(numeric_val)
-                    tts.append(now_ts)
+                    _append_all(use_live, sample_x)
                     # Leave +1 slot temporarily so if master fires on this exact tick, T=0 sample is kept!
-                    while len(ty) > (self._trig_n_pre + 1):
-                        tx.popleft()
-                        ty.popleft()
-                        if tts:
-                            tts.popleft()
+                    _trim_all_to(use_live, self._trig_n_pre + 1)
                 else:
-                    tx.clear()
-                    ty.clear()
-                    tts.clear()
-                    tx.append(sample_x)
-                    ty.append(numeric_val)
-                    tts.append(now_ts)
+                    _clear_all(use_live)
+                    _append_all(use_live, sample_x)
                 if use_live and self.show_plot.get():
                     self.update_plot_visuals()
             elif self._trig_state == "POST":
-                tx.append(sample_x)
-                ty.append(numeric_val)
-                tts.append(now_ts)
+                _append_all(use_live, sample_x)
                 self._trig_post_rem = max(0, self._trig_post_rem - 1)
                 if use_live and self.show_plot.get():
                     self.update_plot_visuals()
@@ -804,11 +925,6 @@ class ReadMonitorTriggerMixin:
         n_pre = parse_pre_trigger_count(self.trig_pre_pct.get(), buf_sz)
         self._trig_n_pre = n_pre
         use_live = (mode == "Single") or (not self._has_captured_frame)
-        tx, ty, tts = (
-            (self.x_data, self.y_data, self._x_timestamps)
-            if use_live
-            else (self._stage_x, self._stage_y, self._stage_ts)
-        )
         sample_x = self._sample_idx
         self._sample_idx += 1
 
@@ -820,7 +936,11 @@ class ReadMonitorTriggerMixin:
                 else:
                     eval_val, eval_raw = float("nan"), None
             else:
-                eval_val, eval_raw = numeric_val, raw_val
+                int_idx = self._resolve_internal_trig_channel_idx()
+                if int_idx is None or not (0 <= int_idx < len(self.channels)):
+                    int_idx = 0
+                eval_val = float(channel_vals[int_idx]) if int_idx < len(channel_vals) else float("nan")
+                eval_raw = channel_raws[int_idx] if int_idx < len(channel_raws) else None
 
             fired = bool(self._trig_force_next) or evaluate_sample_trigger(
                 cond=cond,
@@ -837,18 +957,10 @@ class ReadMonitorTriggerMixin:
 
             if not fired:
                 if n_pre > 0:
-                    tx.append(sample_x)
-                    ty.append(numeric_val)
-                    tts.append(now_ts)
-                    while len(ty) > n_pre:
-                        tx.popleft()
-                        ty.popleft()
-                        if tts:
-                            tts.popleft()
+                    _append_all(use_live, sample_x)
+                    _trim_all_to(use_live, n_pre)
                 else:
-                    tx.clear()
-                    ty.clear()
-                    tts.clear()
+                    _clear_all(use_live)
                 self._update_trig_ui_state()
                 if use_live and self.show_plot.get():
                     self.update_plot_visuals()
@@ -856,14 +968,8 @@ class ReadMonitorTriggerMixin:
 
             # Trigger FIRED at sample_x!
             self._trig_force_next = False
-            while len(ty) > n_pre:
-                tx.popleft()
-                ty.popleft()
-                if tts:
-                    tts.popleft()
-            tx.append(sample_x)
-            ty.append(numeric_val)
-            tts.append(now_ts)
+            _trim_all_to(use_live, n_pre)
+            _append_all(use_live, sample_x)
 
             post_total = max(0, buf_sz - n_pre - 1)
             self._trig_post_total = post_total
@@ -876,7 +982,9 @@ class ReadMonitorTriggerMixin:
 
             # Broadcast trigger event to any Free-running plots subscribed via 'Mark:'
             if hasattr(self.app, "notify_trigger_event"):
-                own_nm = self.var_name.get().strip() or "ReadVar"
+                int_idx = self._resolve_internal_trig_channel_idx()
+                lead_i = int_idx if (int_idx is not None and 0 <= int_idx < len(self.channels)) else 0
+                own_nm = (self.channels[lead_i].get("var_name") or "").strip() or self.var_name.get().strip() or "ReadVar"
                 src_nm = self.trig_src.get().strip() if self.has_external_trig_src() else ""
                 ev_lbl = f"{own_nm}[{src_nm}]" if src_nm else own_nm
                 self.app.notify_trigger_event(self, ev_lbl, timestamp=now_ts)
@@ -891,9 +999,7 @@ class ReadMonitorTriggerMixin:
             return
 
         if self._trig_state == "POST":
-            tx.append(sample_x)
-            ty.append(numeric_val)
-            tts.append(now_ts)
+            _append_all(use_live, sample_x)
             self._trig_post_rem = max(0, self._trig_post_rem - 1)
             if self._trig_post_rem == 0:
                 self._complete_trigger_capture(use_live)

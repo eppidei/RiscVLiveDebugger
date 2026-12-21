@@ -37,7 +37,8 @@ RiscVLiveDebugger/
 │   └── gui_picker_popup.py          # Reusable dark-mode scrollable popup list picker (tk.Toplevel + CTkScrollbar)
 ├── widgets/                         # Modular 2D workspace tiles & focused UI/engine mixins
 │   ├── widgets_base.py              # BaseWidget (2D grid snap, drag/resize, scrollbars) & word/Q-format codecs
-│   ├── widgets_read_monitor.py      # ReadMonitor shell, JTAG read loop, Matplotlib plot & Landscape/Portrait reflow
+│   ├── widgets_read_monitor.py      # ReadMonitor shell, single-halt multi-ch read loop, Shared/Norm plot & reflow
+│   ├── read_monitor_channels.py     # ReadMonitorChannelsMixin: 1..4 channel pills, DWARF state & colored readout column
 │   ├── read_monitor_bitfields.py    # ReadMonitorBitfieldsMixin: dynamic 1..64 bitfield inspector & formatters
 │   ├── read_monitor_trigger.py      # ReadMonitorTriggerMixin: Free/Single/Normal trigger, Src:, Mark: & Align Plots
 │   ├── widgets_writers.py           # Active RAM writers: VarSlider, EnumSelectorWidget & MemFileLoader

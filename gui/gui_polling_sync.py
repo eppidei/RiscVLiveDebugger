@@ -13,7 +13,7 @@ from core.elf_dwarf import execute_address_plan
 from core.ocd_backend import OpenOCDSession, get_effective_target_hart, parse_ocd_scalar_word
 from core.ocd_logger import debug_logger
 from core.telemetry_export import export_telemetry_snapshot, interpolate_time_at_x
-from widgets.widgets_base import format_monitor_word
+from widgets.widgets_base import format_monitor_word, type_bit_width
 from widgets.widgets_read_monitor import ReadMonitor
 from widgets.widgets_telemetry import AliveLightWidget, MemBlockPlotter
 
@@ -122,16 +122,16 @@ class PollingSyncMixin:
 
         candidates = []
         for w in raw_candidates:
-            name = w.var_name.get()
-            plan, err_msg = w.resolve_address_plan(name)
-            if plan:
+            specs = w.get_channel_read_specs()
+            if any(plan is not None for _, _, _, plan, _ in specs):
                 candidates.append(w)
             else:
+                first_err = next((em for _, _, _, _, em in specs if em), None)
                 w.show_special_status("ERR", "#FF5252")
                 w.auto_poll.set(False)
                 w._plot_synced = False
                 w.cancel_poll_timer()
-                self.log_msg(f"Align Plots Skip: {err_msg or f'{name!r} is invalid.'}")
+                self.log_msg(f"Align Plots Skip: {first_err or f'{w.var_name.get()!r} is invalid.'}")
 
         if len(candidates) < 2:
             self.log_msg("Align Plots: Enable both 'Plot' and 'Auto' on at least two valid Read Var widgets first.")
@@ -160,17 +160,21 @@ class PollingSyncMixin:
 
             if w is master or (w._plot_synced and list(w.x_data) == master_x):
                 w._plot_synced = True
-                if w.y_data.maxlen != buf_sz:
+                if w.x_data.maxlen != buf_sz or w.y_data.maxlen != buf_sz:
                     w.plot_buffer_size.set(str(buf_sz))
                     w.x_data = deque(w.x_data, maxlen=buf_sz)
-                    w.y_data = deque(w.y_data, maxlen=buf_sz)
+                    for ch in w.channels:
+                        ch["y_data"] = deque(ch["y_data"], maxlen=buf_sz)
+                    w.y_data = w.channels[0]["y_data"]
                 w.poll_interval.set(str(interval))
                 w.update_plot_visuals()
             else:
                 w.plot_buffer_size.set(str(buf_sz))
                 w.poll_interval.set(str(interval))
                 w.x_data = deque(master_x, maxlen=buf_sz)
-                w.y_data = deque([float("nan")] * len(master_x), maxlen=buf_sz)
+                for ch in w.channels:
+                    ch["y_data"] = deque([float("nan")] * len(master_x), maxlen=buf_sz)
+                w.y_data = w.channels[0]["y_data"]
                 w._x_timestamps = deque(master._x_timestamps, maxlen=buf_sz)
                 w._sample_idx = master_sample_idx
                 w._plot_synced = True
@@ -243,10 +247,13 @@ class PollingSyncMixin:
                 continue
             if isinstance(w, ReadMonitor):
                 r_idx += 1
-                nm = w.var_name.get().strip() or f"ReadVar#{r_idx}"
+                names = w.get_active_var_names()
+                nm = names[0] if names else (w.var_name.get().strip() or f"ReadVar#{r_idx}")
+                disp_nm = "+".join(names) if len(names) > 1 else nm
                 tm = w.trig_mode.get()
                 if tm != "Free":
-                    src_s = f" (Src: {w.trig_src.get().strip()})" if w.has_external_trig_src() else ""
+                    raw_s = w.trig_src.get().strip()
+                    src_s = f" (Src: {raw_s})" if (raw_s and raw_s.lower() != "self") else ""
                     lvl_s = "" if w.trig_cond.get() == "Change (≠)" else f" {w.trig_level.get()}"
                     desc = f"{tm}: {w.trig_cond.get()}{lvl_s}{src_s}"
                     fg = "#69F0AE" if w._trig_state in ("ARMED", "POST") else "#80DEEA"
@@ -257,7 +264,7 @@ class PollingSyncMixin:
                     bullet = "○"
                 catalog.append(
                     {
-                        "label": f"{bullet} [Read #{r_idx}] {nm}  —  {desc}",
+                        "label": f"{bullet} [Read #{r_idx}] {disp_nm}  —  {desc}",
                         "spec": f"var:{nm}",
                         "widget": w,
                         "fg": fg,
@@ -286,7 +293,7 @@ class PollingSyncMixin:
             if not w.winfo_exists() or w is exclude_widget:
                 continue
             if spec.startswith("var:") and isinstance(w, ReadMonitor):
-                if w.var_name.get().strip() == spec[4:]:
+                if spec[4:] in w.get_active_var_names():
                     return w
             elif spec.startswith("bp:") and hasattr(w, "get_current_target_key"):
                 if w.get_current_target_key() == spec[3:]:
@@ -630,36 +637,46 @@ class PollingSyncMixin:
 
         for w in read_widgets:
             if isinstance(w, ReadMonitor):
-                raw_name = w.var_name.get()
-                eb = w._get_elem_bytes()
-                plan, err_msg = w.resolve_address_plan(raw_name, elem_bytes=eb)
-                if not plan:
-                    w.show_special_status("ERR", "#FF5252")
-                    w.auto_poll.set(False)
-                    w._plot_synced = False
-                    w.cancel_poll_timer()
-                    if not quiet_ok:
-                        self.log_msg(err_msg or f"Read All Skip: '{raw_name}' is invalid.")
-                    continue
-                cmd = "mdb" if eb == 1 else ("mdh" if eb == 2 else "mdw")
-                sc_cnt = 2 if eb == 8 else 1
-                access_align = min(eb, 4)
-                if plan["is_static"]:
-                    if access_align > 1 and (int(plan["static_addr"], 16) % access_align) != 0:
-                        w.show_special_status("ALIGN", "#FFB74D")
+                ch_specs = w.get_channel_read_specs()
+                ch_job_map = {}  # {ch_idx: ("scalar", key) | ("dyn_ptr", key) | ("align_err", None)}
+                first_err = None
+                for ch_idx, raw_name, eb, plan, err_msg in ch_specs:
+                    if not plan:
+                        if err_msg and first_err is None:
+                            first_err = err_msg
                         continue
-                    key = ("scalar", plan["static_addr"], cmd, sc_cnt)
-                    widget_jobs.append((w, "read", key, w._sync_gen))
-                    if key not in seen:
-                        seen.add(key)
+                    cmd = "mdb" if eb == 1 else ("mdh" if eb == 2 else "mdw")
+                    sc_cnt = 2 if eb == 8 else 1
+                    access_align = min(eb, 4)
+                    if plan["is_static"]:
+                        if access_align > 1 and (int(plan["static_addr"], 16) % access_align) != 0:
+                            w.show_special_status("ALIGN", "#FFB74D", ch_idx=ch_idx)
+                            ch_job_map[ch_idx] = ("align_err", None)
+                            continue
+                        key = ("scalar", plan["static_addr"], cmd, sc_cnt)
+                        ch_job_map[ch_idx] = ("scalar", key)
+                        if key not in seen:
+                            seen.add(key)
+                            unique_keys.append(key)
+                            total_words += sc_cnt
+                    else:
+                        key = ("dyn_ptr", (id(w), ch_idx), cmd, eb)
+                        dyn_plans[key] = plan
+                        ch_job_map[ch_idx] = ("dyn_ptr", key)
                         unique_keys.append(key)
-                        total_words += sc_cnt
-                else:
-                    key = ("dyn_ptr", id(w), cmd, eb)
-                    dyn_plans[key] = plan
-                    widget_jobs.append((w, "read_ptr", key, w._sync_gen))
-                    unique_keys.append(key)
-                    total_words += 1 + sc_cnt
+                        total_words += 1 + sc_cnt
+
+                valid_ch_jobs = {ci: kv for ci, kv in ch_job_map.items() if kv[0] != "align_err"}
+                if not valid_ch_jobs:
+                    if not ch_job_map:
+                        w.show_special_status("ERR", "#FF5252")
+                        w.auto_poll.set(False)
+                        w._plot_synced = False
+                        w.cancel_poll_timer()
+                        if not quiet_ok:
+                            self.log_msg(first_err or f"Read All Skip: '{w.var_name.get()}' is invalid.")
+                    continue
+                widget_jobs.append((w, "read_multi", ch_job_map, w._sync_gen))
 
                 ext_spec = w.get_external_trig_read_spec()
                 if ext_spec is not None:
@@ -969,40 +986,46 @@ class PollingSyncMixin:
                         self._read_all_fail_streak = 0
                         updated = 0
                         for w, kind, key, gen in widget_jobs:
-                            if not w.winfo_exists() or key not in outputs:
+                            if not w.winfo_exists():
                                 continue
-                            resp = outputs[key]
-                            ext_sample = None
-                            if w in ext_trig_jobs:
-                                ekind, ekey, ebits, evtype = ext_trig_jobs[w]
-                                eresp = outputs.get(ekey)
-                                if ekind == "scalar" and eresp:
-                                    ext_sample = w.decode_external_trig_response(eresp, ebits, evtype)
-                                elif ekind == "dyn_ptr" and eresp and not eresp[0]:
-                                    ext_sample = w.decode_external_trig_response(eresp[1], ebits, evtype)
-                            if kind == "read":
-                                w.value_label.configure(text_color="#DCE4EE")
-                                w.process_read_result(
-                                    resp,
+                            if kind == "read_multi":
+                                ext_sample = None
+                                if w in ext_trig_jobs:
+                                    ekind, ekey, ebits, evtype = ext_trig_jobs[w]
+                                    eresp = outputs.get(ekey)
+                                    if ekind == "scalar" and eresp:
+                                        ext_sample = w.decode_external_trig_response(eresp, ebits, evtype)
+                                    elif ekind == "dyn_ptr" and eresp and not eresp[0]:
+                                        ext_sample = w.decode_external_trig_response(eresp[1], ebits, evtype)
+                                ch_deliver = {}
+                                for ch_idx, (ckind, ckey) in key.items():
+                                    if ckind == "align_err":
+                                        ch_deliver[ch_idx] = ("SPECIAL", "ALIGN")
+                                    elif ckind == "scalar" and ckey in outputs:
+                                        ch_deliver[ch_idx] = ("OK", outputs[ckey])
+                                    elif ckind == "dyn_ptr" and ckey in outputs:
+                                        p_err, ptr_resp = outputs[ckey]
+                                        if p_err in ("NULL", "UNALIGNED"):
+                                            ch_deliver[ch_idx] = ("SPECIAL", "ALIGN" if p_err == "UNALIGNED" else "NULL")
+                                        else:
+                                            ch_deliver[ch_idx] = ("OK", ptr_resp)
+                                if not ch_deliver:
+                                    continue
+                                if not w.is_multichannel():
+                                    w.value_label.configure(text_color="#DCE4EE")
+                                w.process_multi_read_results(
+                                    ch_deliver,
                                     sync_gen=gen,
                                     skip_plot_append=bool(w._plot_synced and not halted_only),
                                     ext_trig_sample=ext_sample,
                                 )
-                            elif kind == "read_ptr":
-                                p_err, ptr_resp = resp
-                                if p_err == "NULL":
-                                    w.show_special_status("NULL", "#FFB74D")
-                                elif p_err == "UNALIGNED":
-                                    w.show_special_status("ALIGN", "#FFB74D")
-                                else:
-                                    w.value_label.configure(text_color="#DCE4EE")
-                                    w.process_read_result(
-                                        ptr_resp,
-                                        sync_gen=gen,
-                                        skip_plot_append=bool(w._plot_synced and not halted_only),
-                                        ext_trig_sample=ext_sample,
-                                    )
-                            elif kind == "alive":
+                                updated += 1
+                                continue
+
+                            if key not in outputs:
+                                continue
+                            resp = outputs[key]
+                            if kind == "alive":
                                 w.process_read(resp)
                             elif kind == "plotter":
                                 w._last_resolved_addr = key[1]
@@ -1090,7 +1113,7 @@ class PollingSyncMixin:
             self._sync_plot_timer = self.after(interval, self._run_synced_plot_tick)
             return
 
-        static_jobs = []
+        synced_widget_plans = []  # [(w, ch_map, gen)] where ch_map = {ch_idx: ("static", key) | ("dyn", dyn_idx) | ("align", None)}
         dynamic_jobs = []
         ext_sync_jobs = {}
         unique_reads = []
@@ -1098,28 +1121,39 @@ class PollingSyncMixin:
         cmd_map = {1: ("mdb", 1), 2: ("mdh", 1), 4: ("mdw", 1), 8: ("mdw", 2)}
 
         for w in synced_widgets:
-            eb = w._get_elem_bytes()
-            plan, _ = w.resolve_address_plan(w.var_name.get(), elem_bytes=eb)
-            if not plan:
-                w.show_special_status("ERR", "#FF5252")
+            ch_specs = w.get_channel_read_specs()
+            ch_map = {}
+            has_valid_ch = False
+            for ch_idx, _raw_nm, eb, plan, _err in ch_specs:
+                if not plan:
+                    continue
+                mem_cmd, sc_cnt = cmd_map.get(eb, ("mdw", 1))
+                if plan["is_static"]:
+                    access_align = min(eb, 4)
+                    if access_align > 1 and (int(plan["static_addr"], 16) % access_align) != 0:
+                        w.show_special_status("ALIGN", "#FFB74D", ch_idx=ch_idx)
+                        ch_map[ch_idx] = ("align", None)
+                        continue
+                    key = (plan["static_addr"], mem_cmd, sc_cnt)
+                    if key not in seen:
+                        seen.add(key)
+                        unique_reads.append(key)
+                    ch_map[ch_idx] = ("static", key)
+                    has_valid_ch = True
+                else:
+                    dyn_idx = len(dynamic_jobs)
+                    dynamic_jobs.append((w, plan, mem_cmd, eb, w._sync_gen))
+                    ch_map[ch_idx] = ("dyn", dyn_idx)
+                    has_valid_ch = True
+
+            if not has_valid_ch:
+                if not ch_map:
+                    w.show_special_status("ERR", "#FF5252")
                 w.auto_poll.set(False)
                 w._plot_synced = False
                 continue
-            mem_cmd, sc_cnt = cmd_map.get(eb, ("mdw", 1))
-            if plan["is_static"]:
-                access_align = min(eb, 4)
-                if access_align > 1 and (int(plan["static_addr"], 16) % access_align) != 0:
-                    w.show_special_status("ALIGN", "#FFB74D")
-                    w.auto_poll.set(False)
-                    w._plot_synced = False
-                    continue
-                key = (plan["static_addr"], mem_cmd, sc_cnt)
-                if key not in seen:
-                    seen.add(key)
-                    unique_reads.append(key)
-                static_jobs.append((w, key, w._sync_gen))
-            else:
-                dynamic_jobs.append((w, plan, mem_cmd, eb, w._sync_gen))
+
+            synced_widget_plans.append((w, ch_map, w._sync_gen))
 
             ext_spec = w.get_external_trig_read_spec()
             if ext_spec is not None:
@@ -1139,7 +1173,7 @@ class PollingSyncMixin:
                     dynamic_jobs.append((None, e_plan, e_cmd, e_eb, 0))
                     ext_sync_jobs[w] = ("dyn", ("dyn", dyn_idx), e_bits, e_vtype)
 
-        if not static_jobs and not dynamic_jobs:
+        if not synced_widget_plans:
             return
 
         self._sync_plot_busy = True
@@ -1272,30 +1306,29 @@ class PollingSyncMixin:
                                 return widget.decode_external_trig_response(eresp[1], ebits, evtype)
                             return None
 
-                        for w, key, gen in static_jobs:
-                            if w.winfo_exists() and w._plot_synced:
+                        for w, ch_map, gen in synced_widget_plans:
+                            if not (w.winfo_exists() and w._plot_synced):
+                                continue
+                            ch_deliver = {}
+                            for ch_idx, (ckind, c_ref) in ch_map.items():
+                                if ckind == "align":
+                                    ch_deliver[ch_idx] = ("SPECIAL", "ALIGN")
+                                elif ckind == "static":
+                                    ch_deliver[ch_idx] = ("OK", outputs.get(c_ref, ""))
+                                elif ckind == "dyn":
+                                    p_err, resp_d = outputs.get(("dyn", c_ref), ("ERR", ""))
+                                    if p_err in ("NULL", "UNALIGNED"):
+                                        ch_deliver[ch_idx] = ("SPECIAL", "ALIGN" if p_err == "UNALIGNED" else "NULL")
+                                    else:
+                                        ch_deliver[ch_idx] = ("OK", resp_d)
+                            if not w.is_multichannel():
                                 w.value_label.configure(text_color="#DCE4EE")
-                                w.process_read_result(
-                                    outputs.get(key, ""),
-                                    sync_gen=gen,
-                                    from_sync_tick=True,
-                                    ext_trig_sample=_resolve_ext_sync(w),
-                                )
-                        for idx_d, (w, _, _, _, gen) in enumerate(dynamic_jobs):
-                            if w is not None and w.winfo_exists() and w._plot_synced:
-                                p_err, resp_d = outputs.get(("dyn", idx_d), ("ERR", ""))
-                                if p_err == "NULL":
-                                    w.show_special_status("NULL", "#FFB74D", from_sync_tick=True)
-                                elif p_err == "UNALIGNED":
-                                    w.show_special_status("ALIGN", "#FFB74D", from_sync_tick=True)
-                                else:
-                                    w.value_label.configure(text_color="#DCE4EE")
-                                    w.process_read_result(
-                                        resp_d,
-                                        sync_gen=gen,
-                                        from_sync_tick=True,
-                                        ext_trig_sample=_resolve_ext_sync(w),
-                                    )
+                            w.process_multi_read_results(
+                                ch_deliver,
+                                sync_gen=gen,
+                                from_sync_tick=True,
+                                ext_trig_sample=_resolve_ext_sync(w),
+                            )
 
                         # Coordinate multi-channel oscilloscope trigger state across aligned plots
                         synced_now = self._get_synced_plot_widgets()
@@ -1316,15 +1349,17 @@ class PollingSyncMixin:
                             for fw in synced_now:
                                 if fw.trig_mode.get() == "Free" and getattr(fw, "_follower_trig_active", False):
                                     use_lv = (fw._follower_mode == "Single") or (not fw._has_captured_frame)
-                                    fty = fw.y_data if use_lv else fw._stage_y
                                     ftx = fw.x_data if use_lv else fw._stage_x
                                     ftts = fw._x_timestamps if use_lv else fw._stage_ts
+                                    key_y = "y_data" if use_lv else "stage_y"
                                     keep_cap = fw._trig_n_pre + 1
-                                    while len(fty) > keep_cap:
+                                    while len(ftx) > keep_cap:
                                         ftx.popleft()
-                                        fty.popleft()
                                         if ftts:
                                             ftts.popleft()
+                                    for ch in fw.channels:
+                                        while len(ch[key_y]) > keep_cap:
+                                            ch[key_y].popleft()
                                     fw._follower_sync_fire(tx_val, post_tot)
                         if captured_evt is not None:
                             _, cap_mode = captured_evt
@@ -1346,19 +1381,22 @@ class PollingSyncMixin:
                                     and fw._trig_state == "ARMED"
                                 ):
                                     use_lv = (fw._follower_mode == "Single") or (not fw._has_captured_frame)
-                                    fty = fw.y_data if use_lv else fw._stage_y
                                     ftx = fw.x_data if use_lv else fw._stage_x
                                     ftts = fw._x_timestamps if use_lv else fw._stage_ts
+                                    key_y = "y_data" if use_lv else "stage_y"
                                     if fw._trig_n_pre > 0:
-                                        while len(fty) > fw._trig_n_pre:
+                                        while len(ftx) > fw._trig_n_pre:
                                             ftx.popleft()
-                                            fty.popleft()
                                             if ftts:
                                                 ftts.popleft()
+                                        for ch in fw.channels:
+                                            while len(ch[key_y]) > fw._trig_n_pre:
+                                                ch[key_y].popleft()
                                     else:
                                         ftx.clear()
-                                        fty.clear()
                                         ftts.clear()
+                                        for ch in fw.channels:
+                                            ch[key_y].clear()
                                     if use_lv and fw.show_plot.get():
                                         fw.update_plot_visuals()
 
@@ -1376,10 +1414,7 @@ class PollingSyncMixin:
                                     max(old_ms + 50, int(math.ceil((cycle_ms / 0.45) / 50.0) * 50)),
                                 )
                                 self._sync_plot_interval = new_ms
-                                for w, _, _ in static_jobs:
-                                    if w.winfo_exists() and w._plot_synced:
-                                        w.poll_interval.set(str(new_ms))
-                                for w, _, _, _, _ in dynamic_jobs:
+                                for w, _, _ in synced_widget_plans:
                                     if w.winfo_exists() and w._plot_synced:
                                         w.poll_interval.set(str(new_ms))
                                 self.log_msg(
@@ -1654,141 +1689,162 @@ class PollingSyncMixin:
                 continue
 
             if isinstance(w, ReadMonitor):
-                expr = w.var_name.get().strip() or "ReadVar"
-                vtype = w.var_type.get()
-                dfmt = w.display_fmt.get()
-                bits = w._get_data_bits()
-                fbits = w._get_frac_bits()
+                w._sync_active_vars_to_channel()
                 poll_ms = w.get_poll_interval_ms()
-                raw_val = w._last_raw_val
+                xs = list(w.x_data)
+                dt_ms = float(w._avg_dt_ms if w._avg_dt_ms is not None else poll_ms)
+                ts_raw = list(w._x_timestamps)
+                if xs and len(ts_raw) == len(xs):
+                    t_origin = float(ts_raw[0])
+                    t_s_shared = [round(float(t) - t_origin, 6) for t in ts_raw]
+                elif xs:
+                    x0 = float(xs[0])
+                    dt_s = dt_ms / 1000.0
+                    t_s_shared = [round((float(x) - x0) * dt_s, 6) for x in xs]
+                else:
+                    t_s_shared = []
 
-                # Decode latest scalar engineering value
-                has_val = raw_val is not None
-                num_val = None
-                raw_hex = ""
-                if has_val:
-                    hex_w = max(2, bits // 4)
-                    masked = int(raw_val) & ((1 << bits) - 1)
-                    raw_hex = f"0x{masked:0{hex_w}X}"
-                    if dfmt == "Float" and bits in (16, 32, 64):
-                        if bits == 64:
-                            fv = struct.unpack("<d", struct.pack("<Q", masked))[0]
-                        elif bits == 32:
-                            fv = struct.unpack("<f", struct.pack("<I", masked))[0]
-                        else:
-                            fv = struct.unpack("<e", struct.pack("<H", masked))[0]
-                        num_val = float(fv)
-                    else:
-                        is_signed = vtype.startswith("int")
-                        sval = masked - (1 << bits) if (is_signed and (masked & (1 << (bits - 1)))) else masked
-                        num_val = (sval / float(1 << fbits)) if fbits > 0 else float(sval)
+                trig_x = w._trig_x
+                t0_s = interpolate_time_at_x(xs, t_s_shared, trig_x) if (trig_x is not None and xs) else None
+                if t0_s is not None and not math.isfinite(t0_s):
+                    t0_s = None
 
-                # Extract configured bitfields
-                bf_list = []
-                for bf in w.bitfield_rows:
-                    bf_name = bf["name"].get().strip()
-                    bf_rng = bf["range"].get().strip()
-                    if not bf_name and not bf_rng:
+                marks_out = []
+                for mk in w._overlay_marks:
+                    xp = mk.get("x_pos")
+                    if xp is None:
                         continue
-                    bf_raw = None
-                    bf_fmt_s = ""
-                    if has_val and bf_rng:
-                        m = re.match(r"^(\d+)(?:[:-](\d+))?$", bf_rng)
-                        if m:
-                            hi = int(m.group(1))
-                            lo = int(m.group(2)) if m.group(2) else hi
-                            if lo > hi:
-                                hi, lo = lo, hi
-                            if hi < bits:
-                                width = hi - lo + 1
-                                bf_raw = ((int(raw_val) & ((1 << bits) - 1)) >> lo) & ((1 << width) - 1)
-                                bf_fmt_s = w._format_bitfield_slice(bf_raw, width)
-                    bf_list.append(
+                    mt = interpolate_time_at_x(xs, t_s_shared, xp)
+                    marks_out.append(
                         {
-                            "name": bf_name or f"bits_{bf_rng}",
-                            "range": bf_rng,
-                            "raw": bf_raw,
-                            "raw_hex": f"0x{bf_raw:X}" if bf_raw is not None else "",
-                            "formatted": bf_fmt_s,
+                            "x_pos": float(xp),
+                            "t_s": round(mt, 6) if math.isfinite(mt) else None,
+                            "label": str(mk.get("label", "TRIG")),
                         }
                     )
 
-                scalars.append(
-                    {
-                        "widget_type": "ReadMonitor",
-                        "expr": expr,
-                        "var_type": vtype,
-                        "display_fmt": dfmt,
-                        "frac_bits": fbits,
-                        "has_value": has_val,
-                        "value": num_val,
-                        "raw_word": int(raw_val) & ((1 << bits) - 1) if has_val else 0,
-                        "raw_word_dec": str(int(raw_val) & ((1 << bits) - 1)) if has_val else "",
-                        "raw_hex": raw_hex,
-                        "formatted": w.value_label.cget("text") if has_val else "",
-                        "bitfields": bf_list,
-                    }
-                )
+                for ch_idx, ch in enumerate(w.channels):
+                    raw_expr = (ch.get("var_name") or "").strip()
+                    if not raw_expr and len(w.channels) > 1 and ch.get("last_raw_val") is None and not ch["y_data"]:
+                        continue
+                    expr = raw_expr or (f"ReadVar_CH{ch_idx + 1}" if len(w.channels) > 1 else "ReadVar")
+                    vtype = ch.get("var_type", "uint32")
+                    dfmt = ch.get("display_fmt", "Dec")
+                    bits = type_bit_width(vtype)
+                    fbits = w._get_channel_frac_bits(ch_idx)
+                    raw_val = ch.get("last_raw_val")
 
-                # Export plot trace if Plot is visible or sample buffer is non-empty
-                xs = list(w.x_data)
-                ys = [float(v) for v in w.y_data]
-                if len(xs) != len(ys):
-                    xs = list(range(len(ys)))
-                if w.show_plot.get() or len(ys) > 0:
-                    dt_ms = float(w._avg_dt_ms if w._avg_dt_ms is not None else poll_ms)
-                    ts_raw = list(w._x_timestamps)
-                    if xs and len(ts_raw) == len(xs):
-                        t_origin = float(ts_raw[0])
-                        t_s = [round(float(t) - t_origin, 6) for t in ts_raw]
-                    elif xs:
-                        x0 = float(xs[0])
-                        dt_s = dt_ms / 1000.0
-                        t_s = [round((float(x) - x0) * dt_s, 6) for x in xs]
-                    else:
-                        t_s = []
+                    has_val = raw_val is not None
+                    num_val = None
+                    raw_hex = ""
+                    formatted_s = ""
+                    if has_val:
+                        hex_w = max(2, bits // 4)
+                        masked = int(raw_val) & ((1 << bits) - 1)
+                        raw_hex = f"0x{masked:0{hex_w}X}"
+                        if dfmt == "Float" and bits in (16, 32, 64):
+                            if bits == 64:
+                                fv = struct.unpack("<d", struct.pack("<Q", masked))[0]
+                            elif bits == 32:
+                                fv = struct.unpack("<f", struct.pack("<I", masked))[0]
+                            else:
+                                fv = struct.unpack("<e", struct.pack("<H", masked))[0]
+                            num_val = float(fv)
+                        else:
+                            is_signed = vtype.startswith("int")
+                            sval = masked - (1 << bits) if (is_signed and (masked & (1 << (bits - 1)))) else masked
+                            num_val = (sval / float(1 << fbits)) if fbits > 0 else float(sval)
+                        formatted_s = format_monitor_word(
+                            masked,
+                            bits=bits,
+                            is_signed=vtype.startswith("int"),
+                            fmt=dfmt,
+                            frac_bits=fbits,
+                            group_bin=True,
+                        )
 
-                    trig_x = w._trig_x
-                    t0_s = interpolate_time_at_x(xs, t_s, trig_x) if trig_x is not None else None
-                    if t0_s is not None and not math.isfinite(t0_s):
-                        t0_s = None
-
-                    marks_out = []
-                    for mk in w._overlay_marks:
-                        xp = mk.get("x_pos")
-                        if xp is None:
+                    # Extract configured bitfields for this channel
+                    bf_list = []
+                    for bf_pair in (ch.get("bitfields") or []):
+                        bf_name = (bf_pair[0] or "").strip()
+                        bf_rng = (bf_pair[1] or "").strip()
+                        if not bf_name and not bf_rng:
                             continue
-                        mt = interpolate_time_at_x(xs, t_s, xp)
-                        marks_out.append(
+                        bf_raw = None
+                        bf_fmt_s = ""
+                        if has_val and bf_rng:
+                            m = re.match(r"^(\d+)(?:[:-](\d+))?$", bf_rng)
+                            if m:
+                                hi = int(m.group(1))
+                                lo = int(m.group(2)) if m.group(2) else hi
+                                if lo > hi:
+                                    hi, lo = lo, hi
+                                if hi < bits:
+                                    width = hi - lo + 1
+                                    bf_raw = ((int(raw_val) & ((1 << bits) - 1)) >> lo) & ((1 << width) - 1)
+                                    bf_fmt_s = w._format_bitfield_slice(bf_raw, width)
+                        bf_list.append(
                             {
-                                "x_pos": float(xp),
-                                "t_s": round(mt, 6) if math.isfinite(mt) else None,
-                                "label": str(mk.get("label", "TRIG")),
+                                "name": bf_name or f"bits_{bf_rng}",
+                                "range": bf_rng,
+                                "raw": bf_raw,
+                                "raw_hex": f"0x{bf_raw:X}" if bf_raw is not None else "",
+                                "formatted": bf_fmt_s,
                             }
                         )
 
-                    plots.append(
+                    scalars.append(
                         {
+                            "widget_type": "ReadMonitor",
+                            "channel": ch_idx + 1,
+                            "color": w.get_channel_color(ch_idx),
                             "expr": expr,
                             "var_type": vtype,
                             "display_fmt": dfmt,
                             "frac_bits": fbits,
-                            "poll_ms": poll_ms,
-                            "aligned": bool(w._plot_synced),
-                            "x": xs,
-                            "t_s": t_s,
-                            "y": ys,
-                            "dt_est_ms": round(dt_ms, 3),
-                            "trig_mode": w.trig_mode.get(),
-                            "trig_state": w._trig_state,
-                            "trig_cond": w.trig_cond.get(),
-                            "trig_level": w.trig_level.get(),
-                            "trig_src": w.trig_src.get().strip() or "Self",
-                            "trig_x": trig_x,
-                            "t0_s": round(t0_s, 6) if t0_s is not None else None,
-                            "overlay_marks": marks_out,
+                            "has_value": has_val,
+                            "value": num_val,
+                            "raw_word": int(raw_val) & ((1 << bits) - 1) if has_val else 0,
+                            "raw_word_dec": str(int(raw_val) & ((1 << bits) - 1)) if has_val else "",
+                            "raw_hex": raw_hex,
+                            "formatted": formatted_s,
+                            "bitfields": bf_list,
                         }
                     )
+
+                    ys = [float(v) for v in ch["y_data"]]
+                    ch_xs = xs if len(xs) == len(ys) else list(range(len(ys)))
+                    ch_ts = (
+                        t_s_shared
+                        if len(t_s_shared) == len(ys)
+                        else [round(i * (dt_ms / 1000.0), 6) for i in range(len(ys))]
+                    )
+                    if w.show_plot.get() or len(ys) > 0:
+                        plots.append(
+                            {
+                                "channel": ch_idx + 1,
+                                "color": w.get_channel_color(ch_idx),
+                                "y_axis_mode": w.y_axis_mode.get(),
+                                "expr": expr,
+                                "var_type": vtype,
+                                "display_fmt": dfmt,
+                                "frac_bits": fbits,
+                                "poll_ms": poll_ms,
+                                "aligned": bool(w._plot_synced),
+                                "x": ch_xs,
+                                "t_s": ch_ts,
+                                "y": ys,
+                                "dt_est_ms": round(dt_ms, 3),
+                                "trig_mode": w.trig_mode.get(),
+                                "trig_state": w._trig_state,
+                                "trig_cond": w.trig_cond.get(),
+                                "trig_level": w.trig_level.get(),
+                                "trig_src": w.trig_src.get().strip() or "Self",
+                                "trig_x": trig_x,
+                                "t0_s": round(t0_s, 6) if t0_s is not None else None,
+                                "overlay_marks": marks_out,
+                            }
+                        )
 
             elif isinstance(w, MemBlockPlotter):
                 expr = w.base_addr.get().strip() or "MemBlock"
