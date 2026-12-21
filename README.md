@@ -32,8 +32,8 @@ Debugging real-time firmware (motor control, PWM power stages, closed-loop PIDs,
   - **`+ ROI` & `+ Mem Loader`:** Interactive 2D region-of-interest drag box with linear formula mapping to 4 RAM registers (plus $4 \times 4$ inverse sync), and batch `.hex`/`.dat`/`.txt` LUT/BRAM uploader.
 - **Catch Faults at Full Clock Speed (`BREAKPOINTS`):**
   - **`+ Func`, `+ Line`, `+ Var`:** Native RISC-V hardware execution triggers (`bp ... hw`) and data watchpoints (`wp ... r|w|a`) with optional **Conditional Breakpoints (`If:`)** (evaluating C/Python comparisons over DWARF `struct.field`/`arr[i]`/`ptr->field`, RISC-V registers `$a0..$a7`, raw `*0xADDR`, and `$hits` with atomic false-hit auto-resume), a live **`STOPPED ▶` / `NEXT ⏭`** execution predictor, C-statement **`Step Over` / `Step Into`**, and a lightweight **Selective `☑` Watchlist** (`+ Tiles`, `+ struct.field / arr[i]`, 1-click **`☑ All Globals`** / **`⚡ Read All`** with RAM-section-bounded block coalescing, and `Δ` gold change highlighting).
-- **Catch Optimization & Cache Bugs Before They Bite:**
-  - Floating **Symbol Autocomplete** color-codes every variable using DWARF qualifiers and ELF sections—**Green** (`volatile` / uncached-safe), **Amber** (missing `volatile` or cached DMA risk), **Cyan** (raw `0x` hex register), **Gray** (`.map`-only)—and locks invalid inputs in red (`#FF5252`) before any JTAG access occurs.
+- **Role-Aware Compiler & Cache Advisor:**
+  - Floating **Symbol Autocomplete** adapts its DWARF/section advisories to each widget's hardware role—treating normal C globals/structs as **Green** as-is inside halted breakpoint watchlists, while gently highlighting **Amber** only where `-O2` loop register-hoisting (live JTAG tuners / LSU watchpoints) or CPU D-Cache shadowing (FPGA/DMA buffers) could matter—and locks invalid inputs in red (`#FF5252`) before any JTAG access occurs.
 - **Import SoftConsole `.launch` Configs & Persist Sessions Automatically:**
   - Click **`⚙ .launch`** to directly import Microchip SoftConsole `.launch` XML files (auto-filling `.cfg`, `set DEVICE MPFS`, `.elf`, `thread apply all set $pc=_start`, and entry breakpoints like `e51` / `main`), choose between **All-Harts RAM Soft-Restart (`_start`)** vs. **Hardware Reset (`init` / `halt` / `run`)** with built-in GDB-vs-OpenOCD reset safety warnings, and save OpenOCD settings & 2D widget layouts automatically across sessions.
 
@@ -57,12 +57,16 @@ python RiscVDebugger.py
 
 *(Want to import a SoftConsole `.launch` XML directly or download a compiled `.elf` to target RAM without GDB? Click **`⚙ .launch`** or switch Target Mode from `Attach (Running)` to `Load .elf & Run` / `Load .elf (Launch Config)`—see [OpenOCD & ELF Loading](docs/openocd-and-elf-loading.md).)*
 
-### 3. Essential Firmware Tip (`volatile` & Uncached DMA Buffers)
-Mark live-monitored/tuned C globals `volatile` so `-O2` doesn't trap them in CPU registers, and place FPGA/DMA-shared buffers in uncached RAM marked `(NOLOAD)` in your linker script:
+### 3. Debug Existing Firmware As-Is — Add `volatile` / Uncached RAM Only for Contention
+You do **not** need to modify your C code for **standard debugging**: halted breakpoint watchlists, C stepping, and `+ Read Var` monitoring of normal globals, `static` state, `struct.field`, `arr[i]`, and `ptr->field` updated across functions or ISRs work **out-of-the-box** on standard `.elf` (`-g`) builds.
+
+Use `volatile` or uncached RAM **only** where asynchronous contention exists (see [C Firmware & Linker Guidelines](docs/firmware-guidelines.md)):
+- **Live JTAG Tuning inside tight `-O2` loops (`+ Slider` / `+ Enum` / `+ ROI`):** Mark the tuned variable `volatile` so GCC re-reads RAM instead of keeping it hoisted in a CPU register (`s0`).
+- **FPGA Fabric / DMA Shared Buffers (`+ Mem Plotter` / `+ Mem Loader`):** Place buffers written directly by FPGA AXI masters or DMA in uncached RAM marked `(NOLOAD)` in your `.ld` script (`volatile` alone does not bypass CPU L1 D-Cache):
 
 ```c
-volatile uint32_t motor_target_rpm = 1000;                                         /* CPU-tuned variable (Green) */
-__attribute__((section(".uncached_lsram"))) volatile uint32_t dma_hist[64];        /* FPGA/DMA buffer -> (NOLOAD) in .ld */
+volatile uint32_t motor_target_rpm = 1000;                                  /* Live-tuned inside tight -O2 loop */
+__attribute__((section(".uncached_lsram"))) uint32_t dma_hist[64];          /* FPGA/DMA buffer -> (NOLOAD) in .ld */
 ```
 
 ### 4. Headless MCP Server for AI Assistants (Zero Extra Dependencies)
@@ -83,7 +87,7 @@ Explore the focused guides in [`docs/`](docs/) whenever you need deeper hardware
 | :--- | :--- |
 | **[GUI Dashboard & Widget Reference](docs/gui-and-widgets.md)** | 3-bar toolbar, 2D tile controls, `.elf`/`.map`/`.lst` C expression syntax, 4-color autocomplete advisor, 4-layer Refresh Guard, and all 10 widgets in detail. |
 | **[OpenOCD, Multi-Hart & ELF32/64 Loading](docs/openocd-and-elf-loading.md)** | Passive attach vs. RAM `.elf` loading, optional `ELF64 (.bin)` `objcopy` loader, PolarFire SoC multi-hart setup, `Detach / Resume` JTAG handoff, and when GDB is still needed. |
-| **[C Firmware & Linker Best Practices](docs/firmware-guidelines.md)** | `volatile` compiler barriers, global/`static` linkage, uncached LSRAM + mandatory `(NOLOAD)` linker script rules, and `noinline` / `BP_TAG` breakpoint helpers. |
+| **[C Firmware & Linker Best Practices](docs/firmware-guidelines.md)** | Standard as-is `.elf` debugging vs. live tuning / DMA contention, when `volatile` is (and isn't) needed, uncached LSRAM + `(NOLOAD)`, and `noinline` / `BP_TAG` helpers. |
 | **[Headless MCP Server & AI Verification](docs/mcp-ai-server.md)** | All 11 core MCP tools, private user `@api.tool` extensions (`mcp_extensions/`), hardware write-policy safety gates, `mcp_server_config.json` profiles, and IDE client configs. |
 | **[Architecture, Troubleshooting & Roadmap](docs/troubleshooting-and-roadmap.md)** | Package architecture (`core/`, `gui/`, `widgets/`, `mcp_stack/`), PolarFire/OpenOCD edge cases & failure modes, and future SBA / 64-bit roadmap. |
 

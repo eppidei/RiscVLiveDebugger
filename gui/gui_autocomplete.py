@@ -20,6 +20,8 @@ from core.symbol_safety import (
     _get_allowed_var_tables,
     _iter_struct_members,
     classify_symbol_safety,
+    get_safety_legend_items,
+    get_safety_legend_text,
     infer_widget_access_role,
     resolve_ast_type_and_quals,
     validate_symbol_input,
@@ -180,19 +182,20 @@ class SymbolAutocomplete:
         else:
             self.entry.configure(border_color="#2E7D32", border_width=2)
 
-        # 2. Rich tooltip with good-to-know volatile/cache explanation + color legend
+        # 2. Rich tooltip with role-aware volatile/cache explanation + color legend
         if self._tip_obj is not None:
+            leg_txt = get_safety_legend_text(self.access_role)
             if ok:
                 adv_line = f"\n● {safety['advisory']}" if safety and safety.get("advisory") else ""
                 self._tip_obj.text = (
                     f"✔ {reason}{adv_line}\n"
-                    f"{SAFETY_LEGEND_TEXT}\n"
+                    f"{leg_txt}\n"
                     "(Click or press ↓ to browse color-coded symbols)"
                 )
             else:
                 self._tip_obj.text = (
                     f"✖ LOCKED — {reason}\n"
-                    f"{SAFETY_LEGEND_TEXT}\n"
+                    f"{leg_txt}\n"
                     "Select a loaded symbol from autocomplete (press ↓) or enter a 0x hex address."
                 )
 
@@ -686,10 +689,10 @@ class SymbolAutocomplete:
         lb.pack(side="left", fill="both", expand=True, padx=(4, 0), pady=2)
         sb.pack(side="right", fill="y", padx=2, pady=2)
 
-        # Embedded 4-Color Advisory Legend Footer
+        # Embedded Role-Aware Advisory Legend Footer
         leg_bar = tk.Frame(outer, bg="#0E1318", bd=0, highlightthickness=0)
         leg_bar.pack(fill="x")
-        for lbl_txt, swatch_col in SAFETY_LEGEND_ITEMS:
+        for lbl_txt, swatch_col in get_safety_legend_items(self.access_role):
             tk.Label(
                 leg_bar,
                 text=lbl_txt,

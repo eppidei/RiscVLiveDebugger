@@ -75,12 +75,13 @@ Every target/variable entry across all 10 widgets attaches a **`SymbolAutocomple
 - **Raw `0x...` Hex Pass-Through & Red-Border Control Lock:**
   - **Raw `0x...` Hex Allowed:** Direct memory addresses (e.g., `0x60000010`) are always accepted for memory-mapped FPGA fabric or peripheral registers absent from `.symtab`.
   - **Strict Invalid-Input Lock (`#FF5252` Red):** Unknown names, typos, unprefixed decimal numbers, `.text` function names typed into RAM variable slots, or bare struct/array names in scalar widgets **turn both the entry border and outer widget tile border bright red (`#FF5252`)** and lock that widget's JTAG controls until resolved. *(On `RoiCropWidget`, unchecking an unused row's `On` checkbox cleanly bypasses that row without locking the tile.)*
-- **Non-Blocking 4-Color `volatile` & Cache-Safety Legend:**
+- **Role-Aware 4-Color `volatile` & Cache-Safety Advisor:**
+  Rather than treating `volatile` as a blanket requirement everywhere, `SymbolAutocomplete` tailors its non-blocking color legend and hover explanation to each widget's actual hardware access role:
 
-| Color | Legend Tier | Good-to-Know Meaning |
+| Color | Legend Tier | Role-Aware Meaning Across Widgets |
 | :--- | :--- | :--- |
-| **Green (`#69F0AE`)** | **Guideline-Safe** | Declared `volatile` in C (safe for CPU JTAG tuning/monitoring), or placed in uncached/MMIO/FPGA fabric memory (`.uncached`, `nocache`, `.dma`, `0x4000_0000..0x7FFF_FFFF`, `0xA000_0000+`) for block dump/loader tools. |
-| **Amber (`#FFD740`)** | **Check `volatile` / Cache** | Non-`volatile` variable in DWARF (GCC `-O1`/`-O2` may cache in a register), `const`/`.rodata` target in a write widget, or standard cached RAM/DDR (`0x8000_0000+`, `.data`/`.bss`) in a block buffer tool where DMA/FPGA sharing would require uncached RAM. |
+| **Green (`#69F0AE`)** | **Role-Safe** | • **Halted Breakpoint Watchlist (`+ var / struct.field`):** *All* DWARF-resolved RAM globals, `static` variables, and struct/array fields (CPU is halted—valid as-is without `volatile`).<br>• **Live Tuners / Monitors / `+ Var` Watchpoints:** Declared `volatile` in C (every access emits `lw`/`sw`).<br>• **Block Buffers (`Mem Plotter` / `Mem Loader`):** Placed in uncached/MMIO/FPGA memory (`.uncached`, `nocache`, `.dma`, `0x4000_0000..0x7FFF_FFFF`, `0xA000_0000+`). |
+| **Amber (`#FFD740`)** | **Context Advisory** *(Never blocks)* | • **Live Tuners (`Slider` / `Enum` / `ROI`):** Non-`volatile` (a tight `-O2` loop may hoist into a register and ignore JTAG writes) or `const`/`.rodata`.<br>• **Live Monitors (`Read Var` / `Alive Light`):** Standard non-`volatile` C variable (works as-is across functions/ISRs; add `volatile` only if mutated inside a never-returning `-O2` loop).<br>• **`+ Var` Hardware Watchpoint:** Non-`volatile` (RISC-V watchpoints snoop CPU LSU `lw`/`sw` instructions—`-O2` inner-loop register caching won't trip until spilled to RAM; external DMA writes bypass CPU LSU).<br>• **Block Buffers:** Standard cached RAM/DDR (fine for CPU-only arrays; use uncached RAM + `(NOLOAD)` if shared with FPGA/DMA). |
 | **Cyan (`#4DD0E1`)** | **Raw `0x` Hex** | Manual `0x...` hex address override (unverified against C symbol table). |
 | **Gray (`#CFD8DC`)** | **`.map` (No DWARF) / Code** | Address resolved from a `.map` file or stripped `.elf` without DWARF `-g` qualifier info, or hardware execution breakpoint target (`Func` / `Line`). |
 

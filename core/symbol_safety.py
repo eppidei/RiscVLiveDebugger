@@ -34,15 +34,55 @@ BORDER_UNVERIFIED = "#546E7A"
 
 SAFETY_LEGEND_ITEMS = (
     ("● Green: volatile / uncached", COLOR_SAFE),
-    ("● Amber: check volatile / cache", COLOR_ADVISORY),
+    ("● Amber: tuning/DMA advisory", COLOR_ADVISORY),
     ("● Cyan: 0x hex", COLOR_RAW_HEX),
     ("● Gray: .map (no DWARF)", COLOR_UNVERIFIED),
 )
 
 SAFETY_LEGEND_TEXT = (
-    "Legend: Green = volatile / uncached-safe  •  Amber = check volatile / DMA cache  "
+    "Legend: Green = volatile / uncached-safe  •  Amber = check -O2 loop tuning / DMA cache  "
     "•  Cyan = raw 0x hex  •  Gray = .map (no DWARF)"
 )
+
+_HALTED_WATCH_LEGEND_ITEMS = (
+    ("● Green: DWARF RAM (halted-safe)", COLOR_SAFE),
+    ("● Cyan: 0x hex", COLOR_RAW_HEX),
+    ("● Gray: .map (no DWARF)", COLOR_UNVERIFIED),
+)
+
+_HALTED_WATCH_LEGEND_TEXT = (
+    "Halted Watchlist Legend: Green = DWARF RAM symbol (valid as-is while CPU halted)  "
+    "•  Cyan = raw 0x hex  •  Gray = .map (no DWARF)"
+)
+
+_WATCHPOINT_LEGEND_ITEMS = (
+    ("● Green: volatile (every lw/sw trips)", COLOR_SAFE),
+    ("● Amber: non-vol (-O2 reg cache?)", COLOR_ADVISORY),
+    ("● Cyan: 0x hex", COLOR_RAW_HEX),
+    ("● Gray: .map (no DWARF)", COLOR_UNVERIFIED),
+)
+
+_WATCHPOINT_LEGEND_TEXT = (
+    "Watchpoint Legend: Green = volatile (every C access emits lw/sw)  "
+    "•  Amber = non-volatile (-O2 inner-loop register caching may skip LSU hits)  "
+    "•  Cyan = raw 0x hex  •  Gray = .map"
+)
+
+
+def get_safety_legend_items(access_role: str = "read") -> tuple:
+    if access_role == "halted_watch":
+        return _HALTED_WATCH_LEGEND_ITEMS
+    if access_role == "watchpoint":
+        return _WATCHPOINT_LEGEND_ITEMS
+    return SAFETY_LEGEND_ITEMS
+
+
+def get_safety_legend_text(access_role: str = "read") -> str:
+    if access_role == "halted_watch":
+        return _HALTED_WATCH_LEGEND_TEXT
+    if access_role == "watchpoint":
+        return _WATCHPOINT_LEGEND_TEXT
+    return SAFETY_LEGEND_TEXT
 
 _UNCACHED_SEC_KEYWORDS = (
     "uncach", "noncach", "nocache", "dma", "shared",
@@ -62,6 +102,8 @@ def infer_widget_access_role(owner_widget, explicit_role: str = None) -> str:
         return "block_write"
     if cls == "MemBlockPlotter":
         return "block_read"
+    if cls == "BreakOnVarWidget":
+        return "watchpoint"
     return "read"
 
 
@@ -381,7 +423,7 @@ def classify_symbol_safety(
             "is_volatile": False,
         }
 
-    # Block DMA / Buffer widgets (MemBlockPlotter, MemFileLoader) prioritize uncached placement
+    # Block DMA / Buffer widgets (MemBlockPlotter, MemFileLoader) prioritize uncached placement for DMA/FPGA contention
     if access_role in ("block_read", "block_write"):
         if region_kind == "uncached":
             tag = "volatile • uncached" if is_volatile else "uncached"
@@ -390,27 +432,83 @@ def classify_symbol_safety(
                 "color": COLOR_SAFE,
                 "border_color": BORDER_SAFE,
                 "short_tag": tag,
-                "advisory": f"Guideline-safe: Buffer{sec_lbl} is in uncached/hardware-coherent memory.",
+                "advisory": f"Hardware-contention safe: Buffer{sec_lbl} is in uncached/DMA-coherent memory.",
                 "section": sec_name,
                 "region_kind": region_kind,
                 "is_volatile": is_volatile,
             }
-        tag = "cached DDR?" if region_kind == "cached_ddr" else "CPU RAM • cache?"
+        tag = "cached DDR (CPU ok)" if region_kind == "cached_ddr" else "CPU RAM (DMA->uncached)"
         return {
             "tier": "advisory",
             "color": COLOR_ADVISORY,
             "border_color": BORDER_ADVISORY,
             "short_tag": tag,
             "advisory": (
-                f"Good to know: Buffer{sec_lbl} is in standard/cached RAM — fine for CPU-only arrays, "
-                "but place in uncached RAM if written/read directly by FPGA fabric or DMA."
+                f"Standard CPU RAM{sec_lbl}: Works as-is for CPU-only arrays. "
+                "Place in uncached RAM + (NOLOAD) only when shared directly with FPGA fabric AXI masters or DMA "
+                "(volatile alone does not bypass CPU D-Cache)."
             ),
             "section": sec_name,
             "region_kind": region_kind,
             "is_volatile": is_volatile,
         }
 
-    # Scalar Write & Read/Watch widgets prioritize C 'volatile' (+ note uncached status)
+    # Halted Breakpoint Snapshot Watchlist: CPU is stopped — normal C variables in RAM are valid as-is!
+    if access_role == "halted_watch":
+        if is_rodata or (is_const and not is_volatile):
+            tag = "DWARF const"
+        elif is_volatile:
+            tag = "DWARF RAM • volatile"
+        else:
+            tag = "DWARF RAM"
+        return {
+            "tier": "safe",
+            "color": COLOR_SAFE,
+            "border_color": BORDER_SAFE,
+            "short_tag": tag,
+            "advisory": (
+                f"Halted inspection{sec_lbl}: CPU is stopped at breakpoint/step — standard C globals, statics, "
+                "and struct/array fields are read directly from RAM as-is (no 'volatile' modifier required)."
+            ),
+            "section": sec_name,
+            "region_kind": region_kind,
+            "is_volatile": is_volatile,
+        }
+
+    # Hardware Data Watchpoint (+ Var): RISC-V triggers snoop CPU LSU load/store bus addresses
+    if access_role == "watchpoint":
+        if is_volatile:
+            return {
+                "tier": "safe",
+                "color": COLOR_SAFE,
+                "border_color": BORDER_SAFE,
+                "short_tag": "volatile (LSU hw-wp)",
+                "advisory": (
+                    f"Declared 'volatile'{sec_lbl}: Every C read/write emits a CPU load/store (lw/sw) instruction, "
+                    "reliably tripping the RISC-V LSU hardware watchpoint. "
+                    "(Note: external DMA/FPGA writes bypass the CPU LSU and do not trip CPU watchpoints.)"
+                ),
+                "section": sec_name,
+                "region_kind": region_kind,
+                "is_volatile": True,
+            }
+        return {
+            "tier": "advisory",
+            "color": COLOR_ADVISORY,
+            "border_color": BORDER_ADVISORY,
+            "short_tag": "standard C (opt?)",
+            "advisory": (
+                f"Hardware Watchpoint Note{sec_lbl}: RISC-V watchpoints snoop CPU load/store (lw/sw) instructions. "
+                "Trips normally whenever RAM is accessed, but under -O1/-O2 inner-loop updates kept purely in a CPU "
+                "register won't fire until spilled to RAM (use 'volatile' or -Og/-O0 if inner-loop hits are skipped; "
+                "external DMA writes bypass CPU LSU)."
+            ),
+            "section": sec_name,
+            "region_kind": region_kind,
+            "is_volatile": False,
+        }
+
+    # Active Live Tuners (write) & Passive Live Monitors (read)
     if is_volatile:
         if region_kind == "uncached":
             return {
@@ -418,7 +516,7 @@ def classify_symbol_safety(
                 "color": COLOR_SAFE,
                 "border_color": BORDER_SAFE,
                 "short_tag": "volatile • uncached",
-                "advisory": f"Guideline-safe: Declared 'volatile'{sec_lbl} in uncached memory (CPU & DMA/FPGA safe).",
+                "advisory": f"Live-tuning & DMA safe: Declared 'volatile'{sec_lbl} in uncached memory.",
                 "section": sec_name,
                 "region_kind": region_kind,
                 "is_volatile": True,
@@ -429,23 +527,41 @@ def classify_symbol_safety(
             "border_color": BORDER_SAFE,
             "short_tag": "volatile",
             "advisory": (
-                f"Guideline-safe for CPU JTAG tuning/monitoring: Declared 'volatile'{sec_lbl}. "
-                "(Note: resides in standard/cached RAM — use uncached RAM only if shared directly with DMA/FPGA)."
+                f"Declared 'volatile'{sec_lbl}: Forces CPU load/store on every C access (ideal for live -O2 loop tuning). "
+                "Note: resides in standard/cached RAM — use uncached RAM only if shared directly with DMA/FPGA."
             ),
             "section": sec_name,
             "region_kind": region_kind,
             "is_volatile": True,
         }
 
-    tag = "non-volatile • uncached" if region_kind == "uncached" else "non-volatile"
+    if access_role == "write":
+        tag = "non-volatile • uncached" if region_kind == "uncached" else "non-volatile"
+        return {
+            "tier": "advisory",
+            "color": COLOR_ADVISORY,
+            "border_color": BORDER_ADVISORY,
+            "short_tag": tag,
+            "advisory": (
+                f"Live Tuning Note{sec_lbl}: Not declared 'volatile' in C. Works if firmware re-reads RAM across "
+                "functions/ISRs, but if read inside a single tight -O1/-O2 loop GCC may hoist it into a CPU register "
+                "and ignore live JTAG writes."
+            ),
+            "section": sec_name,
+            "region_kind": region_kind,
+            "is_volatile": False,
+        }
+
+    tag = "standard C • uncached" if region_kind == "uncached" else "standard C"
     return {
         "tier": "advisory",
         "color": COLOR_ADVISORY,
         "border_color": BORDER_ADVISORY,
         "short_tag": tag,
         "advisory": (
-            f"Good to know: Not declared 'volatile' in C{sec_lbl} — compiler optimizations (-O1/-O2) "
-            "may cache this value in a CPU register instead of re-reading or noticing JTAG RAM updates."
+            f"Standard C variable{sec_lbl}: Works as-is when updated across normal functions or ISRs "
+            "(ABI commits state to RAM). Add 'volatile' only if mutated exclusively inside a never-returning "
+            "-O1/-O2 loop without RAM stores, and use uncached RAM if written directly by FPGA/DMA."
         ),
         "section": sec_name,
         "region_kind": region_kind,
