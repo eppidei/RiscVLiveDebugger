@@ -205,6 +205,7 @@ class ReadMonitorChannelsMixin:
                 mode="var_any",
                 allow_raw_hex=True,
                 allow_aggregate_base=False,
+                elem_bytes=self._get_channel_elem_bytes(idx),
             )
             ch["is_valid"] = bool(ok)
             ch["validation_reason"] = reason or ""

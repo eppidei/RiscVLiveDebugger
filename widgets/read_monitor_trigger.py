@@ -44,6 +44,97 @@ class ReadMonitorTriggerMixin:
             return -1
         return None
 
+    def _validate_custom_trig_src(self, raw_text: str):
+        """
+        Custom validator hook for src_sym_ctrl so internal channel tokens ('Self', 'CH1'..'CH4')
+        validate natively with clean green borders, accurate hover tooltips, and <Return> commit.
+        """
+        s = (raw_text or "").strip()
+        if not s:
+            return None
+        up = s.upper()
+        if up == "SELF":
+            ch0_nm = (self.channels[0].get("var_name") or "").strip() or "CH1"
+            return (
+                True,
+                f"Internal Trigger Channel CH1 ({ch0_nm})",
+                {
+                    "expr": "Self",
+                    "is_internal_ch": True,
+                    "ch_idx": 0,
+                    "safety": {
+                        "tier": "safe",
+                        "color": self.get_channel_color(0),
+                        "border_color": "#2E7D32",
+                        "short_tag": "internal CH1",
+                        "advisory": "Triggers on Channel 1 inside the same JTAG halt (zero extra reads).",
+                    },
+                },
+            )
+        if up in ("CH1", "CH2", "CH3", "CH4"):
+            self._sync_active_vars_to_channel()
+            idx = int(up[2:]) - 1
+            n_ch = len(getattr(self, "channels", []))
+            if not (0 <= idx < n_ch):
+                return (
+                    False,
+                    f"Channel {up} does not exist on this tile (currently {n_ch} channel(s)).",
+                    None,
+                )
+            ch = self.channels[idx]
+            ch_nm = (ch.get("var_name") or "").strip()
+            if not ch.get("is_valid"):
+                return (
+                    False,
+                    f"Internal {up} ({ch_nm or 'unassigned'}) does not have a valid variable assigned yet.",
+                    None,
+                )
+            return (
+                True,
+                f"Internal Trigger {up}: {ch_nm} ({ch.get('var_type', 'uint32')})",
+                {
+                    "expr": up,
+                    "is_internal_ch": True,
+                    "ch_idx": idx,
+                    "safety": {
+                        "tier": "safe",
+                        "color": self.get_channel_color(idx),
+                        "border_color": "#2E7D32",
+                        "short_tag": f"internal {up}",
+                        "advisory": f"Triggers on this widget's {up} ('{ch_nm}') in the same JTAG halt (zero extra reads).",
+                    },
+                },
+            )
+        return None
+
+    def _get_custom_trig_src_candidates(self, raw_query: str) -> list:
+        """Prepends active internal channels (CH1..CH4) to the Src: autocomplete popup."""
+        if not self.is_multichannel():
+            return []
+        self._sync_active_vars_to_channel()
+        ql = (raw_query or "").strip().lower()
+        out = []
+        for c_i, ch in enumerate(self.channels):
+            if not ch.get("is_valid"):
+                continue
+            tok = f"CH{c_i + 1}"
+            nm = (ch.get("var_name") or "").strip()
+            vt = ch.get("var_type", "uint32")
+            if ql and not (tok.lower().startswith(ql) or ql in nm.lower() or "self".startswith(ql)):
+                continue
+            ins = "" if c_i == 0 else tok
+            disp_tok = "CH1 (Self)" if c_i == 0 else tok
+            out.append(
+                {
+                    "insert": ins if ins else "CH1",
+                    "display": f"{disp_tok:<26} [internal {nm} ({vt}) • 0 extra reads]",
+                    "color": self.get_channel_color(c_i),
+                    "keep_open": False,
+                    "select_index_zero": False,
+                }
+            )
+        return out
+
     def has_external_trig_src(self) -> bool:
         raw = self.trig_src.get().strip()
         if not raw or self._is_internal_ch_token(raw):
@@ -95,8 +186,11 @@ class ReadMonitorTriggerMixin:
                 self.update_plot_visuals()
 
     def _on_trig_src_committed(self, expr: str, _info, _trigger: str):
-        if expr.strip().lower() == "self":
+        s_up = expr.strip().upper()
+        if s_up in ("SELF", "CH1") and not self.is_multichannel():
             self.trig_src.set("")
+        elif s_up in ("CH1", "CH2", "CH3", "CH4") and expr.strip() != s_up:
+            self.trig_src.set(s_up)
         if self.trig_mode.get() in ("Single", "Normal") and self._trig_state in ("ARMED", "CAPTURED"):
             if self.is_trig_src_valid():
                 self._arm_trigger_state(

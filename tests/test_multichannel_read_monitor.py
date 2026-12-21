@@ -261,7 +261,26 @@ class TestMultiChannelReadMonitor(unittest.TestCase):
                 w._on_y_axis_mode_changed()
                 w.plot_buffer_size.set("12")  # get_buffer_capacity() floor is 10; 25% of 12 -> n_pre=3, T=0=1, post=8
                 w.trig_mode.set("Single")
-                w.trig_src.set("CH3")
+                # Out-of-range CH4 on a 3-channel tile must validate False natively in src_sym_ctrl
+                w.trig_src.set("CH4")
+                w.src_sym_ctrl.revalidate()
+                self.assertFalse(w.src_sym_ctrl.is_valid)
+                self.assertIn("CH4", w.src_sym_ctrl.validation_reason)
+
+                # Prefix 'ch' in Src: must suggest CH1, CH2, and CH3 in autocomplete candidates!
+                w.trig_src.set("ch")
+                _hdr_c, src_cands = w.src_sym_ctrl._build_candidates()
+                cand_inserts = [c["insert"] for c in src_cands]
+                self.assertIn("CH2", cand_inserts)
+                self.assertIn("CH3", cand_inserts)
+
+                # Valid internal CH3 must validate True in src_sym_ctrl with accurate tooltip!
+                w.trig_src.set("ch3")
+                w._on_trig_src_committed("ch3", None, "return")
+                self.assertEqual(w.trig_src.get(), "CH3")
+                self.assertTrue(w.src_sym_ctrl.is_valid)
+                self.assertIn("✔ Internal Trigger CH3: enable_flag", w.src_sym_ctrl._tip_obj.text)
+
                 w.trig_cond.set("Rising ↗")
                 w.trig_level.set("0.5")
                 w.trig_pre_pct.set("25%")
@@ -331,7 +350,31 @@ class TestMultiChannelReadMonitor(unittest.TestCase):
                 self.assertEqual(w_legacy.var_name.get(), "status_reg")
                 w_legacy.destroy()
 
-                # 7. Export multi-channel ReadMonitor to MATLAB .mat and verify all 3 coherent channel structs
+                # 7. Verify per-channel BF Fmt isolation on inactive channels during Export + .map array stride
+                w.select_channel(0)
+                w.bf_display_fmt.set("Hex")
+                w.select_channel(1)
+                w.bf_display_fmt.set("Bin")
+                snap_now = app.collect_workspace_export_snapshot()
+                # Even while CH2 ('Bin') is active, CH1 ('Hex') must format rpm_lsb (3:0 of 3200=0xC80) as '0x0'!
+                self.assertEqual(snap_now["scalars"][0]["bitfields"][0]["formatted"], "0x0")
+                self.assertEqual(snap_now["scalars"][1]["bitfields"][0]["formatted"], "0b0")
+
+                # Verify .map-only array stride on an inactive uint16 channel after on_symbol_files_updated()
+                app.var_symbols["lut_u16"] = "0x0A002000"
+                app.symbol_table["lut_u16"] = "0x0A002000"
+                w_arr = ReadMonitor(app.scrollable_frame, app)
+                w_arr.var_name.set("lut_u16[3]")
+                w_arr.var_type.set("uint16")
+                w_arr.sym_ctrl.revalidate()
+                w_arr.add_channel()  # Now CH1 ('lut_u16[3]', uint16) is inactive (active_ch_idx == 1)
+                w_arr.var_name.set("motor_rpm")
+                w_arr.sym_ctrl.revalidate()
+                w_arr.on_symbol_files_updated()
+                self.assertEqual(w_arr.channels[0]["plan"]["static_addr"], "0x0A002006")
+                w_arr.destroy()
+
+                # 8. Export multi-channel ReadMonitor to MATLAB .mat and verify all 3 coherent channel structs
                 with tempfile.TemporaryDirectory() as tmpdir:
                     mat_p = os.path.join(tmpdir, "multich.mat")
                     info = app.export_workspace_data(filepath=mat_p)
@@ -348,6 +391,31 @@ class TestMultiChannelReadMonitor(unittest.TestCase):
                         float(loaded["plots"].enable_flag.t0_s),
                     )
 
+                # 9. Real Mapped Window Geometry Check (off-screen 1280x880 to verify zero toolbar/tile clipping)
+                app.geometry("1280x880+3200+3200")
+                app.deiconify()
+                app.update_idletasks()
+                app.update()
+
+                cap_box = app.btn_pause_acq.master  # CAPTURE capsule on palette_bar
+                palette_bar = cap_box.master
+                left_capsules = [c for c in palette_bar.winfo_children() if c is not cap_box]
+                max_left_edge = max(c.winfo_x() + c.winfo_width() for c in left_capsules)
+                self.assertGreater(cap_box.winfo_width(), 140)
+                self.assertLess(
+                    max_left_edge,
+                    cap_box.winfo_x(),
+                    f"Bar 3 overlap: left capsules end at {max_left_edge}px >= CAPTURE x={cap_box.winfo_x()}px",
+                )
+
+                self.assertGreater(w.ch_bar_frame.winfo_height(), 20)
+                self.assertGreater(w.multi_readout_frame.winfo_height(), 75)
+                self.assertGreater(w.plot_ctrl_frame.winfo_height(), 22)
+                self.assertLess(
+                    w.ch_bar_frame.winfo_y() + w.ch_bar_frame.winfo_height(),
+                    w.config_frame.winfo_y() + 4,
+                )
+                app.withdraw()
                 app.update_idletasks()
 
             def _driver():

@@ -1782,7 +1782,9 @@ class PollingSyncMixin:
                                 if hi < bits:
                                     width = hi - lo + 1
                                     bf_raw = ((int(raw_val) & ((1 << bits) - 1)) >> lo) & ((1 << width) - 1)
-                                    bf_fmt_s = w._format_bitfield_slice(bf_raw, width)
+                                    bf_fmt_s = w._format_bitfield_slice(
+                                        bf_raw, width, bf_fmt=ch.get("bf_display_fmt")
+                                    )
                         bf_list.append(
                             {
                                 "name": bf_name or f"bits_{bf_rng}",

@@ -580,6 +580,7 @@ class ReadMonitor(ReadMonitorChannelsMixin, ReadMonitorBitfieldsMixin, ReadMonit
                 mode="var_any",
                 allow_raw_hex=True,
                 allow_aggregate_base=False,
+                elem_bytes_getter=self._get_elem_bytes,
                 on_validation_changed=self._on_var_validation_changed,
                 on_commit=self._on_symbol_committed,
             )
@@ -593,6 +594,8 @@ class ReadMonitor(ReadMonitorChannelsMixin, ReadMonitorBitfieldsMixin, ReadMonit
             allow_raw_hex=True,
             allow_aggregate_base=False,
             allow_empty_when=lambda: True,
+            custom_validator=self._validate_custom_trig_src,
+            custom_candidates_getter=self._get_custom_trig_src_candidates,
             on_validation_changed=self._on_trig_src_validation_changed,
             on_commit=self._on_trig_src_committed,
         )
