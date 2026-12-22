@@ -183,7 +183,7 @@ class ReadMonitorChannelsMixin:
         ch["display_fmt"] = self.display_fmt.get()
         ch["bf_display_fmt"] = self.bf_display_fmt.get()
         ch["frac_bits"] = self.frac_bits.get()
-        if hasattr(self, "bitfield_rows"):
+        if getattr(self, "_bf_ui_built", False):
             ch["num_bitfields"] = len(self.bitfield_rows)
             ch["bitfields"] = [(bf["name"].get(), bf["range"].get()) for bf in self.bitfield_rows]
             ch["bf_backup"] = dict(self._bf_backup)
@@ -273,12 +273,11 @@ class ReadMonitorChannelsMixin:
             self.frac_bits.set(str(ch.get("frac_bits", "0")))
             self._last_raw_val = ch.get("last_raw_val")
 
-            # Restore this channel's bitfield definitions
+            # Restore this channel's bitfield definitions (into live UI rows if built, else model-only)
             self._bf_backup = dict(ch.get("bf_backup") or {})
             max_bits = type_bit_width(self.var_type.get())
             n_bf = max(1, min(max_bits, int(ch.get("num_bitfields") or 4)))
             self.num_bitfields.set(str(n_bf))
-            self._set_bitfield_row_count(n_bf, resize_tile=False)
             saved_bfs = ch.get("bitfields") or []
             for b_i, pair in enumerate(saved_bfs):
                 if isinstance(pair, dict):
@@ -286,9 +285,17 @@ class ReadMonitorChannelsMixin:
                 else:
                     nm_s, rg_s = pair[0], pair[1]
                 self._bf_backup[b_i] = (nm_s, rg_s)
-                if b_i < len(self.bitfield_rows):
-                    self.bitfield_rows[b_i]["name"].set(nm_s)
-                    self.bitfield_rows[b_i]["range"].set(rg_s)
+            if getattr(self, "_bf_ui_built", False):
+                self._set_bitfield_row_count(n_bf, resize_tile=False)
+                for b_i, pair in enumerate(saved_bfs):
+                    nm_s, rg_s = (
+                        (pair.get("name", ""), pair.get("range", ""))
+                        if isinstance(pair, dict)
+                        else (pair[0], pair[1])
+                    )
+                    if b_i < len(self.bitfield_rows):
+                        self.bitfield_rows[b_i]["name"].set(nm_s)
+                        self.bitfield_rows[b_i]["range"].set(rg_s)
 
             self.var_name.set(ch.get("var_name", ""))
         finally:
@@ -300,7 +307,7 @@ class ReadMonitorChannelsMixin:
         self._update_active_channel_header_accent()
         self._refresh_channel_pills()
         self._refresh_multi_readout_rows()
-        if self.show_bitfields.get():
+        if self.show_bitfields.get() and getattr(self, "_bf_ui_built", False):
             if self._last_raw_val is not None and ch.get("is_valid"):
                 self._update_bitfield_labels(self._last_raw_val)
             else:
@@ -359,16 +366,19 @@ class ReadMonitorChannelsMixin:
     # --- MULTI-CHANNEL CHROME, PILLS & STACKED NUMERICAL COLUMN ---
     def _update_active_channel_header_accent(self):
         is_vert = getattr(self, "_is_vertical", False)
+        bf_built = getattr(self, "_bf_ui_built", False)
         if self.is_multichannel():
             col = self.get_channel_color(self.active_ch_idx)
             tag = f"● CH{self.active_ch_idx + 1}:" if is_vert else f"● CH{self.active_ch_idx + 1} Name:"
             self.lbl_title.configure(text=tag, text_color=col, font=("Consolas", 12, "bold"))
-            bf_hdr = f"Fields [CH{self.active_ch_idx + 1}]:" if is_vert else f"Num Bitfields [CH{self.active_ch_idx + 1}]:"
-            self.lbl_num_bf.configure(text=bf_hdr, text_color=col)
+            if bf_built:
+                bf_hdr = f"Fields [CH{self.active_ch_idx + 1}]:" if is_vert else f"Num Bitfields [CH{self.active_ch_idx + 1}]:"
+                self.lbl_num_bf.configure(text=bf_hdr, text_color=col)
         else:
             self.lbl_title.configure(text="Read | Name:", text_color="#DCE4EE", font=("Consolas", 12))
-            bf_hdr = "Fields:" if is_vert else "Num Bitfields:"
-            self.lbl_num_bf.configure(text=bf_hdr, text_color="#80DEEA")
+            if bf_built:
+                bf_hdr = "Fields:" if is_vert else "Num Bitfields:"
+                self.lbl_num_bf.configure(text=bf_hdr, text_color="#80DEEA")
 
     def _rebuild_multi_readout_rows(self):
         for row_d in self._multi_row_widgets:

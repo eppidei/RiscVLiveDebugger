@@ -127,7 +127,7 @@ class WorkspaceMixin:
                     except Exception:
                         pass
                     setattr(w, t_attr, None)
-            if hasattr(w, "fig"):
+            if getattr(w, "fig", None) is not None:
                 try:
                     w.fig.clear()
                 except Exception:
@@ -238,7 +238,7 @@ class WorkspaceMixin:
                 self.detached_context["armed_bps"] = []
 
             for widget in list(self.scrollable_frame.winfo_children()):
-                if hasattr(widget, "fig"):
+                if getattr(widget, "fig", None) is not None:
                     try:
                         widget.fig.clear()
                     except Exception:

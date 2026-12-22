@@ -17,6 +17,7 @@ from core.read_trigger import (
     parse_pre_trigger_count,
     parse_trigger_level,
 )
+from core.symbol_safety import validate_symbol_input
 from gui.gui_picker_popup import close_picker_popup, open_scrollable_picker_popup
 
 
@@ -141,6 +142,23 @@ class ReadMonitorTriggerMixin:
             return False
         return True
 
+    def _resolve_external_trig_plan(self):
+        if self.src_sym_ctrl is not None:
+            if self.src_sym_ctrl.is_valid and self.src_sym_ctrl.last_plan:
+                return self.src_sym_ctrl.last_plan
+            return None
+        raw = self.trig_src.get().strip()
+        if not raw:
+            return None
+        ok, _rsn, plan = validate_symbol_input(
+            raw,
+            self.app,
+            mode="var_any",
+            allow_raw_hex=True,
+            allow_aggregate_base=False,
+        )
+        return plan if ok else None
+
     def is_trig_src_valid(self) -> bool:
         int_idx = self._resolve_internal_trig_channel_idx()
         if int_idx is not None:
@@ -153,7 +171,7 @@ class ReadMonitorTriggerMixin:
                     return True
                 return bool(self.channels[int_idx].get("is_valid"))
             return True
-        return bool(self.src_sym_ctrl is not None and self.src_sym_ctrl.is_valid and self.src_sym_ctrl.last_plan)
+        return self._resolve_external_trig_plan() is not None
 
     def get_external_trig_read_spec(self):
         """
@@ -162,10 +180,10 @@ class ReadMonitorTriggerMixin:
         """
         if self.trig_mode.get() not in ("Single", "Normal") or not self.has_external_trig_src():
             return None
-        if not self.is_trig_src_valid():
+        plan = self._resolve_external_trig_plan()
+        if not plan:
             return None
         raw = self.trig_src.get().strip()
-        plan = self.src_sym_ctrl.last_plan
         bits, vtype = _infer_var_read_spec(raw, plan, None)
         return plan, bits, vtype
 

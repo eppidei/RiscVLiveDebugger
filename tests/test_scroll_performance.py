@@ -170,6 +170,106 @@ class TestWorkspaceScrollPerformance(unittest.TestCase):
                 self.assertEqual(sf._wheel_accum_y, 0.0)
                 self.assertAlmostEqual(p_canvas.yview()[0], 0.0, places=5)
 
+                # 8. Step 2 Optimization: Lazy Plot & Bitfields panes cut default ReadMonitor Tk widget count by ~68%
+                def _count_tk_descendants(widget):
+                    return 1 + sum(_count_tk_descendants(c) for c in widget.winfo_children())
+
+                app.var_symbols = {"motor_rpm": "0x0A001054", "bus_mv": "0x0A001058", "step_cmd": "0x0A00105C"}
+                app.symbol_table = dict(app.var_symbols)
+
+                rm_lean = ReadMonitor(sf, app)
+                rm_lean.on_symbol_files_updated()
+                app.update_idletasks()
+                lean_count = _count_tk_descendants(rm_lean)
+                self.assertFalse(rm_lean._bf_ui_built)
+                self.assertFalse(rm_lean._plot_ui_built)
+                self.assertIsNone(rm_lean.bf_frame)
+                self.assertIsNone(rm_lean.plot_frame)
+                self.assertIsNone(rm_lean.fig)
+                self.assertLess(lean_count, 110, f"Expected lean numeric ReadMonitor (<110 Tk widgets), got {lean_count}")
+
+                # Samples ingested while Plot is closed appear immediately when Plot is toggled ON later
+                rm_lean.var_name.set("motor_rpm")
+                rm_lean.sym_ctrl.revalidate()
+                for sample_v in (12, 24, 36, 48):
+                    rm_lean.process_read_result(f"0x0a001054: {sample_v:08x}")
+                self.assertFalse(rm_lean._plot_ui_built)
+                self.assertEqual(list(rm_lean.y_data), [12.0, 24.0, 36.0, 48.0])
+
+                # Enable Plot FIRST, then Bitfields SECOND -> verify Bitfields still packs ABOVE Plot!
+                rm_lean.show_plot.set(True)
+                rm_lean.toggle_plot()
+                self.assertTrue(rm_lean._plot_ui_built)
+                self.assertIsNotNone(rm_lean.fig)
+                self.assertEqual(list(rm_lean.ch_lines[0].get_ydata()), [12.0, 24.0, 36.0, 48.0])
+
+                rm_lean.show_bitfields.set(True)
+                rm_lean.toggle_bitfields()
+                self.assertTrue(rm_lean._bf_ui_built)
+                app.update()
+                self.assertLess(rm_lean.bf_frame.winfo_y(), rm_lean.plot_frame.winfo_y())
+
+                # Verify legend artist reuse across consecutive multi-channel plot ticks
+                rm_lean.add_channel()
+                rm_lean.var_name.set("bus_mv")
+                rm_lean.sym_ctrl.revalidate()
+                rm_lean.process_multi_read_results({0: ("OK", "0x0a001054: 00000040"), 1: ("OK", "0x0a001058: 00000ce4")})
+                leg_first = rm_lean._plot_legend
+                self.assertIsNotNone(leg_first)
+                rm_lean.process_multi_read_results({0: ("OK", "0x0a001054: 00000050"), 1: ("OK", "0x0a001058: 00000ce8")})
+                self.assertIs(rm_lean._plot_legend, leg_first)
+
+                # Verify lossless JSON round-trip of saved bitfields & external trig_src when panes stay collapsed
+                collapsed_state = {
+                    "widget_type": "read",
+                    "show_bitfields": False,
+                    "show_plot": False,
+                    "trig_mode": "Single",
+                    "trig_src": "step_cmd",
+                    "active_ch_idx": 0,
+                    "channels": [
+                        {
+                            "var_name": "motor_rpm",
+                            "var_type": "uint32",
+                            "display_fmt": "Dec",
+                            "bf_display_fmt": "Hex",
+                            "frac_bits": "0",
+                            "num_bitfields": 2,
+                            "bitfields": [{"name": "en", "range": "0"}, {"name": "dir", "range": "3:1"}],
+                        },
+                        {
+                            "var_name": "bus_mv",
+                            "var_type": "uint16",
+                            "display_fmt": "Dec",
+                            "bf_display_fmt": "Bin",
+                            "frac_bits": "0",
+                            "num_bitfields": 1,
+                            "bitfields": [{"name": "ovp", "range": "15"}],
+                        },
+                    ],
+                }
+                rm_restored = ReadMonitor(sf, app)
+                rm_restored.on_symbol_files_updated()
+                rm_restored.set_state(collapsed_state)
+                self.assertFalse(rm_restored._bf_ui_built)
+                self.assertFalse(rm_restored._plot_ui_built)
+                self.assertTrue(rm_restored.is_trig_src_valid())
+                saved_back = rm_restored.get_state()
+                self.assertEqual(
+                    saved_back["channels"][0]["bitfields"],
+                    [{"name": "en", "range": "0"}, {"name": "dir", "range": "3:1"}],
+                )
+                self.assertEqual(
+                    saved_back["channels"][1]["bitfields"],
+                    [{"name": "ovp", "range": "15"}],
+                )
+                # Opening Bitfields later hydrates saved fields into live UI rows
+                rm_restored.show_bitfields.set(True)
+                rm_restored.toggle_bitfields()
+                self.assertEqual(len(rm_restored.bitfield_rows), 2)
+                self.assertEqual(rm_restored.bitfield_rows[0]["name"].get(), "en")
+                self.assertEqual(rm_restored.bitfield_rows[1]["range"].get(), "3:1")
+
             def _driver():
                 try:
                     _exercise()
