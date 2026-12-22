@@ -27,6 +27,8 @@ class SmoothScrollableFrame(ctk.CTkScrollableFrame):
 
     FRAME_INTERVAL_MS = 16
     FRAME_BUDGET_SEC = 0.016
+    SCROLL_SETTLE_MS = 140
+    SCROLL_SETTLE_SEC = 0.140
 
     def __init__(self, master, **kwargs):
         self._wheel_accum_x = 0.0
@@ -39,6 +41,10 @@ class SmoothScrollableFrame(ctk.CTkScrollableFrame):
         self._sb_flush_timer = None
         self._last_sb_flush_ts = 0.0
         self._last_popup_hide_ts = 0.0
+
+        self._scroll_active_until = 0.0
+        self._post_scroll_flush_timer = None
+        self._viewport_dirty_flush_timer = None
 
         self._last_inner_size = (0, 0)
         self._last_applied_sr = None
@@ -131,6 +137,8 @@ class SmoothScrollableFrame(ctk.CTkScrollableFrame):
             sb._start_value = s
             sb._end_value = e
             _fast_sb_draw(no_color_updates=True)
+            if not self.is_actively_scrolling() and self._viewport_dirty_flush_timer is None:
+                self._viewport_dirty_flush_timer = self.after_idle(self._on_viewport_dirty_flush_tick)
 
         def _coalesced_sb_command(action, *args):
             if action == "moveto" and args:
@@ -146,6 +154,7 @@ class SmoothScrollableFrame(ctk.CTkScrollableFrame):
                         )
                         self._sb_flush_timer = self.after(rem_ms, self._flush_sb_command)
             else:
+                self._mark_scroll_activity()
                 raw_canvas_view(action, *args)
 
         sb._draw = _fast_sb_draw
@@ -174,6 +183,7 @@ class SmoothScrollableFrame(ctk.CTkScrollableFrame):
             return
 
         self._last_sb_flush_ts = time.perf_counter()
+        self._mark_scroll_activity()
         self._hide_open_tile_popups()
         self._raw_canvas_view("moveto", target)
 
@@ -269,6 +279,7 @@ class SmoothScrollableFrame(ctk.CTkScrollableFrame):
         self._wheel_accum_y -= step_y
         self._last_wheel_flush_ts = time.perf_counter()
         self._wheel_flush_count += 1
+        self._mark_scroll_activity()
         self._hide_open_tile_popups()
 
         if step_x != 0 and self._parent_canvas.xview() != (0.0, 1.0):
@@ -277,13 +288,67 @@ class SmoothScrollableFrame(ctk.CTkScrollableFrame):
             self._parent_canvas.yview("scroll", step_y, "units")
 
     # ------------------------------------------------------------------
-    # 4. Pending Timer Cleanup
+    # 4. Active-Scroll Window & Deferred Off-Screen Plot Draw Flushing
+    # ------------------------------------------------------------------
+    def is_actively_scrolling(self) -> bool:
+        return time.perf_counter() < self._scroll_active_until
+
+    def _mark_scroll_activity(self):
+        self._scroll_active_until = time.perf_counter() + self.SCROLL_SETTLE_SEC
+        self.schedule_post_scroll_plot_flush()
+
+    def schedule_post_scroll_plot_flush(self):
+        if not self.winfo_exists():
+            return
+        if self._post_scroll_flush_timer is not None:
+            try:
+                self.after_cancel(self._post_scroll_flush_timer)
+            except Exception:
+                pass
+        self._post_scroll_flush_timer = self.after(
+            self.SCROLL_SETTLE_MS + 10, self._on_scroll_settled
+        )
+
+    def _on_scroll_settled(self):
+        self._post_scroll_flush_timer = None
+        self._scroll_active_until = 0.0
+        self.flush_visible_dirty_plots()
+
+    def _on_viewport_dirty_flush_tick(self):
+        self._viewport_dirty_flush_timer = None
+        if not self.is_actively_scrolling():
+            self.flush_visible_dirty_plots()
+
+    def flush_visible_dirty_plots(self) -> int:
+        """Flushes deferred Matplotlib canvas draws for any dirty tiles now inside the viewport."""
+        if not self.winfo_exists():
+            return 0
+        flushed = 0
+        for child in self.winfo_children():
+            if getattr(child, "_plot_draw_dirty", False):
+                flush_fn = getattr(child, "flush_deferred_plot_draw", None)
+                if callable(flush_fn):
+                    try:
+                        if flush_fn():
+                            flushed += 1
+                    except Exception:
+                        pass
+        return flushed
+
+    # ------------------------------------------------------------------
+    # 5. Pending Timer Cleanup
     # ------------------------------------------------------------------
     def cancel_pending_scroll(self):
         self._wheel_accum_x = 0.0
         self._wheel_accum_y = 0.0
         self._pending_sb_moveto = None
-        for attr in ("_wheel_flush_timer", "_sb_flush_timer"):
+        self._scroll_active_until = 0.0
+        for attr in (
+            "_wheel_flush_timer",
+            "_sb_flush_timer",
+            "_post_scroll_flush_timer",
+            "_viewport_dirty_flush_timer",
+        ):
             tid = getattr(self, attr, None)
             if tid is not None:
                 try:

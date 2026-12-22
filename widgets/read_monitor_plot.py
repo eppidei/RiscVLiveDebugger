@@ -292,6 +292,7 @@ class ReadMonitorPlotMixin:
         self.line = self.ch_lines[0]
         self._plot_legend = None
         self._last_legend_sig = None
+        self._cached_axis_fmt_spec = None
         (self.trig_lvl_line,) = self.ax.plot(
             [], [], color="#26C6DA", linestyle=":", linewidth=1.1, alpha=0.75, visible=False
         )
@@ -638,16 +639,21 @@ class ReadMonitorPlotMixin:
                 ln.set_ydata([])
                 ln.set_visible(False)
 
+        want_fmt_spec = (bool(is_vert), bool(is_norm), single_fmt_spec)
         if is_vert:
             self.ax.set_ylim(idx_min, idx_max)
             self.ax.set_xlim(*val_bounds)
-            self.ax.xaxis.set_major_formatter(FuncFormatter(_val_tick_fmt))
-            self.ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{int(round(v))}"))
+            if want_fmt_spec != self._cached_axis_fmt_spec:
+                self.ax.xaxis.set_major_formatter(FuncFormatter(_val_tick_fmt))
+                self.ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{int(round(v))}"))
+                self._cached_axis_fmt_spec = want_fmt_spec
         else:
             self.ax.set_xlim(idx_min, idx_max)
             self.ax.set_ylim(*val_bounds)
-            self.ax.yaxis.set_major_formatter(FuncFormatter(_val_tick_fmt))
-            self.ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{int(round(v))}"))
+            if want_fmt_spec != self._cached_axis_fmt_spec:
+                self.ax.yaxis.set_major_formatter(FuncFormatter(_val_tick_fmt))
+                self.ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{int(round(v))}"))
+                self._cached_axis_fmt_spec = want_fmt_spec
 
         # Reuse legend artists in place whenever channel count is unchanged
         if n_ch > 1 or is_norm:
@@ -774,4 +780,4 @@ class ReadMonitorPlotMixin:
             for txt_artist in self.overlay_mark_texts:
                 txt_artist.set_visible(False)
 
-        self.canvas.draw_idle()
+        self._request_canvas_draw(self.canvas)

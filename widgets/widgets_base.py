@@ -183,6 +183,9 @@ class BaseWidget(ctk.CTkFrame):
         self._resize_start_h = self._tile_h
 
         self._symbol_controllers = []
+        self._plot_draw_dirty = False
+        self._deferred_mpl_canvas = None
+        self._deferred_draw_skips = 0
 
         self._build_scroll_viewport()
 
@@ -239,6 +242,72 @@ class BaseWidget(ctk.CTkFrame):
         if isinstance(parent, tk.Canvas):
             return parent
         return None
+
+    def is_tile_in_workspace_viewport(self, margin_px: int = 80) -> bool:
+        """
+        True when this tile's 2D bounds intersect the visible workspace viewport
+        (or when the workspace canvas is unmapped/withdrawn, such as in headless tests).
+        """
+        if not self.winfo_exists():
+            return False
+        p_canvas = self._get_workspace_canvas()
+        if p_canvas is None or not p_canvas.winfo_exists() or not p_canvas.winfo_ismapped():
+            return True
+        vp_h = float(p_canvas.winfo_height())
+        if vp_h <= 50.0:
+            return True
+        total_h = float(getattr(self.master, "_tile_spacer_h", 0) or 0)
+        if total_h <= vp_h:
+            return True
+
+        top_frac, bot_frac = p_canvas.yview()
+        vis_top = top_frac * total_h
+        vis_bot = max(vis_top + vp_h, bot_frac * total_h)
+        pad = float(self._scale_px(margin_px))
+        tile_top = float(self._scale_px(self._tile_y))
+        tile_bot = float(self._scale_px(self._tile_y + self._tile_h))
+        return (tile_bot >= (vis_top - pad)) and (tile_top <= (vis_bot + pad))
+
+    def is_workspace_actively_scrolling(self) -> bool:
+        fn = getattr(self.master, "is_actively_scrolling", None)
+        return bool(callable(fn) and fn())
+
+    def _request_canvas_draw(self, mpl_canvas):
+        """
+        Renders Matplotlib `mpl_canvas` immediately when visible and idle, or defers
+        heavy Agg pixel rasterization while scrolled off-screen or mid-scroll.
+        """
+        if mpl_canvas is None:
+            return
+        in_view = self.is_tile_in_workspace_viewport()
+        scrolling = self.is_workspace_actively_scrolling()
+        if (not in_view) or scrolling:
+            self._plot_draw_dirty = True
+            self._deferred_mpl_canvas = mpl_canvas
+            self._deferred_draw_skips += 1
+            if in_view and scrolling:
+                sched_fn = getattr(self.master, "schedule_post_scroll_plot_flush", None)
+                if callable(sched_fn):
+                    sched_fn()
+            return
+
+        self._plot_draw_dirty = False
+        self._deferred_mpl_canvas = mpl_canvas
+        mpl_canvas.draw_idle()
+
+    def flush_deferred_plot_draw(self, force: bool = False) -> bool:
+        """Flushes a deferred Matplotlib rasterization once this tile is visible and scrolling settled."""
+        if not getattr(self, "_plot_draw_dirty", False) or not self.winfo_exists():
+            return False
+        mpl_canvas = getattr(self, "_deferred_mpl_canvas", None) or getattr(self, "canvas", None)
+        if mpl_canvas is None:
+            self._plot_draw_dirty = False
+            return False
+        if not force and (not self.is_tile_in_workspace_viewport() or self.is_workspace_actively_scrolling()):
+            return False
+        self._plot_draw_dirty = False
+        mpl_canvas.draw_idle()
+        return True
 
     def _get_min_content_size(self):
         """Returns the natural logical content (min_w, min_h) below which tile scrollbars appear."""
@@ -522,6 +591,7 @@ class BaseWidget(ctk.CTkFrame):
 
         if new_vis_top is not None:
             p_canvas.yview_moveto(new_vis_top / total_h)
+        self.flush_deferred_plot_draw()
 
     def pack(self, *args, **kwargs):
         """Places this BaseWidget tile in the first free 2D gap and reveals it on interactive add."""
@@ -706,6 +776,7 @@ class BaseWidget(ctk.CTkFrame):
         self._stop_auto_scroll()
         if self.winfo_exists():
             self._update_canvas_height(allow_shrink=True)
+            self.flush_deferred_plot_draw()
 
     # --- RESIZE & WORKSPACE BOUNDS ---
     def _on_resize_start(self, event):

@@ -270,6 +270,100 @@ class TestWorkspaceScrollPerformance(unittest.TestCase):
                 self.assertEqual(rm_restored.bitfield_rows[0]["name"].get(), "en")
                 self.assertEqual(rm_restored.bitfield_rows[1]["range"].get(), "3:1")
 
+                # 9. Step 3 Optimization: Off-screen & active-scroll Matplotlib rasterization deferral
+                #    + MemBlockPlotter in-place bar/line artist reuse
+                from widgets.widgets_telemetry import MemBlockPlotter
+
+                mp = MemBlockPlotter(sf, app)
+                mp.base_addr.set("0x60000000")
+                mp.var_type.set("int16")
+                mp._sync_word_size_from_type()
+                mp.sym_ctrl.revalidate()
+
+                for _ in range(4):
+                    time.sleep(0.012)
+                    app.update()
+                app.arrange_layout()
+                app.update()
+
+                # Scroll to very top so tiles[0] is visible and bottom tiles (rm_lean, mp) are far off-screen
+                p_canvas.yview_moveto(0.0)
+                sf._scroll_active_until = 0.0
+                app.update()
+
+                top_rm = tiles[0]
+                top_rm.var_name.set("motor_rpm")
+                top_rm.sym_ctrl.revalidate()
+                self.assertTrue(top_rm.is_tile_in_workspace_viewport())
+                self.assertFalse(rm_lean.is_tile_in_workspace_viewport())
+                self.assertFalse(mp.is_tile_in_workspace_viewport())
+
+                with patch.object(top_rm.canvas, "draw_idle", wraps=top_rm.canvas.draw_idle) as spy_top_draw, \
+                     patch.object(rm_lean.canvas, "draw_idle", wraps=rm_lean.canvas.draw_idle) as spy_off_rm_draw, \
+                     patch.object(mp.canvas, "draw_idle", wraps=mp.canvas.draw_idle) as spy_off_mp_draw:
+
+                    # A. Visible idle plot draws immediately; off-screen plots defer Agg rasterization (0 draws)
+                    #    while keeping in-memory line/bar artists 100% live!
+                    for s_i in range(4):
+                        top_rm.process_read_result(f"0x0a001054: {(100 + s_i):08x}")
+                        rm_lean.process_multi_read_results(
+                            {0: ("OK", f"0x0a001054: {(200 + s_i):08x}"), 1: ("OK", "0x0a001058: 00000ce4")}
+                        )
+                    mp.process_dump("0x60000000: 0010 fff0 0020 ffe0")
+                    first_rect_obj = mp._bar_rects[0]
+                    mp.process_dump("0x60000000: 0030 ffd0 0040 ffc0")
+                    # Bar Rectangle patches reused in place (no ax.clear() patch churn)
+                    self.assertIs(mp._bar_rects[0], first_rect_obj)
+                    self.assertAlmostEqual(mp._bar_rects[0].get_height(), 0x0030, places=3)
+                    self.assertAlmostEqual(mp._bar_rects[1].get_height(), -0x0030, places=3)
+
+                    self.assertEqual(spy_top_draw.call_count, 4)
+                    self.assertFalse(top_rm._plot_draw_dirty)
+                    self.assertEqual(spy_off_rm_draw.call_count, 0)
+                    self.assertEqual(spy_off_mp_draw.call_count, 0)
+                    self.assertTrue(rm_lean._plot_draw_dirty)
+                    self.assertTrue(mp._plot_draw_dirty)
+                    self.assertEqual(rm_lean.ch_lines[0].get_ydata()[-1], 203.0)
+
+                    # B. Active scroll defers even a VISIBLE plot's Agg draw until scrolling settles
+                    spy_top_draw.reset_mock()
+                    sf._mouse_wheel_all(_FakeWheelEvent(p_canvas, delta=-60))
+                    self.assertTrue(sf.is_actively_scrolling())
+                    for s_i in range(3):
+                        top_rm.process_read_result(f"0x0a001054: {(300 + s_i):08x}")
+                    self.assertEqual(spy_top_draw.call_count, 0)
+                    self.assertTrue(top_rm._plot_draw_dirty)
+
+                    # Wait for post-scroll settle window (~150 ms) -> flushes 1 coalesced draw!
+                    time.sleep(0.18)
+                    app.update()
+                    self.assertEqual(spy_top_draw.call_count, 1)
+                    self.assertFalse(top_rm._plot_draw_dirty)
+
+                    # C. Scrolling bottom off-screen plots into view flushes exactly 1 draw each!
+                    p_canvas.yview_moveto(1.0)
+                    time.sleep(0.04)
+                    app.update()
+                    self.assertTrue(mp.is_tile_in_workspace_viewport())
+                    self.assertEqual(spy_off_mp_draw.call_count, 1)
+                    self.assertFalse(mp._plot_draw_dirty)
+
+                    rm_lean.scroll_into_view()
+                    time.sleep(0.04)
+                    app.update()
+                    self.assertEqual(spy_off_rm_draw.call_count, 1)
+                    self.assertFalse(rm_lean._plot_draw_dirty)
+
+                # Verify MemBlockPlotter Bar <-> Line toggle & word-count resize reuse cleanly
+                mp.plot_type.set("Line")
+                mp.force_redraw()
+                self.assertTrue(mp._line_artist.get_visible())
+                self.assertFalse(mp._bar_rects[0].get_visible())
+                mp.plot_type.set("Bar")
+                mp.process_dump("0x60000000: 0005 000a")
+                self.assertEqual(len(mp._bar_rects), 2)
+                self.assertFalse(mp._line_artist.get_visible())
+
             def _driver():
                 try:
                     _exercise()

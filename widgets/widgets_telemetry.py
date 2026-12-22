@@ -117,6 +117,12 @@ class MemBlockPlotter(BaseWidget):
         self.fig.subplots_adjust(left=0.13, right=0.98, top=0.90, bottom=0.15)
         self.ax = self.fig.add_subplot(111)
         self.setup_axes()
+        (self._line_artist,) = self.ax.plot(
+            [], [], color="#E040FB", linewidth=1.5, marker="o", markersize=3, visible=False
+        )
+        self._bar_container = None
+        self._bar_rects = []
+        self._cached_y_fmt_spec = None
 
         self.last_raw_words = []
         self.last_values = []
@@ -432,18 +438,38 @@ class MemBlockPlotter(BaseWidget):
             self.app.log_msg(f"Plotted {len(raw_words)} words from {self.base_addr.get()}.")
 
     def draw_graph(self, values):
-        self.ax.clear()
-        self.setup_axes()
-
         # Convert to float64 for Matplotlib/NumPy so uint64 values >= 2^63 never raise OverflowError in C int64 arrays
         plot_vals = [float(v) for v in values]
+        n_vals = len(plot_vals)
 
         if self.plot_type.get() == "Bar":
-            self.ax.bar(range(len(plot_vals)), plot_vals, color="#E040FB", width=0.8)
+            if self._line_artist.get_visible():
+                self._line_artist.set_visible(False)
+            if len(self._bar_rects) != n_vals:
+                for rect in self._bar_rects:
+                    try:
+                        rect.remove()
+                    except Exception:
+                        pass
+                if self._bar_container is not None and self._bar_container in self.ax.containers:
+                    self.ax.containers.remove(self._bar_container)
+                self._bar_container = self.ax.bar(range(n_vals), plot_vals, color="#E040FB", width=0.8)
+                self._bar_rects = list(self._bar_container.patches)
+            else:
+                for rect, val in zip(self._bar_rects, plot_vals):
+                    rect.set_y(0.0)
+                    rect.set_height(val)
+                    if not rect.get_visible():
+                        rect.set_visible(True)
         else:
-            self.ax.plot(range(len(plot_vals)), plot_vals, color="#E040FB", linewidth=1.5, marker="o", markersize=3)
+            for rect in self._bar_rects:
+                if rect.get_visible():
+                    rect.set_visible(False)
+            self._line_artist.set_data(range(n_vals), plot_vals)
+            if not self._line_artist.get_visible():
+                self._line_artist.set_visible(True)
 
-        self.ax.set_xlim(-0.5, max(1, len(plot_vals) - 0.5))
+        self.ax.set_xlim(-0.5, max(1, n_vals - 0.5))
 
         if plot_vals:
             min_v, max_v = min(plot_vals), max(plot_vals)
@@ -453,29 +479,32 @@ class MemBlockPlotter(BaseWidget):
         fmt = self.display_fmt.get()
         bits = self._get_bits()
         is_signed = self.var_type.get().startswith("int")
+        want_y_fmt = (fmt, bits, is_signed)
 
-        if fmt in ("Hex", "Bin", "Oct"):
-            tick_fmt = "Hex" if (fmt == "Bin" and bits >= 32) else fmt
-            lo_b = -(1 << (bits - 1)) if is_signed else 0
-            hi_b = (1 << (bits - 1)) - 1 if is_signed else (1 << bits) - 1
+        if want_y_fmt != self._cached_y_fmt_spec:
+            self._cached_y_fmt_spec = want_y_fmt
+            if fmt in ("Hex", "Bin", "Oct"):
+                tick_fmt = "Hex" if (fmt == "Bin" and bits >= 32) else fmt
+                lo_b = -(1 << (bits - 1)) if is_signed else 0
+                hi_b = (1 << (bits - 1)) - 1 if is_signed else (1 << bits) - 1
 
-            def _plotter_tick(v, _p):
-                if not math.isfinite(v):
-                    return ""
-                iv = int(round(v))
-                if iv < lo_b or iv > hi_b:
-                    return ""
-                return format_monitor_word(
-                    iv,
-                    bits=bits,
-                    is_signed=False,
-                    fmt=tick_fmt,
-                    group_bin=(bits <= 16),
-                )
+                def _plotter_tick(v, _p):
+                    if not math.isfinite(v):
+                        return ""
+                    iv = int(round(v))
+                    if iv < lo_b or iv > hi_b:
+                        return ""
+                    return format_monitor_word(
+                        iv,
+                        bits=bits,
+                        is_signed=False,
+                        fmt=tick_fmt,
+                        group_bin=(bits <= 16),
+                    )
 
-            self.ax.yaxis.set_major_formatter(FuncFormatter(_plotter_tick))
-        else:
-            self.ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v:g}"))
+                self.ax.yaxis.set_major_formatter(FuncFormatter(_plotter_tick))
+            else:
+                self.ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v:g}"))
 
         if self.last_raw_words:
             f0 = format_monitor_word(
@@ -486,7 +515,7 @@ class MemBlockPlotter(BaseWidget):
                 text_color="#CE93D8",
             )
 
-        self.canvas.draw_idle()
+        self._request_canvas_draw(self.canvas)
 
     def get_state(self):
         self._sync_word_size_from_type()
