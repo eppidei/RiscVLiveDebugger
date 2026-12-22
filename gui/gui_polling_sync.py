@@ -93,6 +93,8 @@ class PollingSyncMixin:
         """Flushes queued JTAG threads, stops all auto-polling, and disarms breakpoint timers."""
         self.abort_transfers = True
         self.target_halted_at_bp = False
+        if hasattr(self, "scrollable_frame") and hasattr(self.scrollable_frame, "cancel_pending_scroll"):
+            self.scrollable_frame.cancel_pending_scroll()
         self.disable_all_auto_poll()
         for widget in self.scrollable_frame.winfo_children():
             if getattr(widget, "is_armed", False) or getattr(widget, "is_halted_here", False):

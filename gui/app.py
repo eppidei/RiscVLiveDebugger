@@ -44,6 +44,7 @@ from widgets.widgets_telemetry import AliveLightWidget, MemBlockPlotter
 from widgets.widgets_writers import EnumSelectorWidget, MemFileLoader, VarSlider
 
 from gui.gui_polling_sync import PollingSyncMixin
+from gui.gui_scroll_perf import SmoothScrollableFrame
 from gui.gui_session_hart import SessionHartMixin
 from gui.gui_symbols_loader import SymbolsLoaderMixin
 from gui.gui_workspace import WorkspaceMixin
@@ -1130,7 +1131,7 @@ class ModernOpenOCD_GUI(
         # =====================================================================
         # 2D WIDGET WORKSPACE, LOG CONSOLE & FOOTER
         # =====================================================================
-        self.scrollable_frame = ctk.CTkScrollableFrame(self, corner_radius=10)
+        self.scrollable_frame = SmoothScrollableFrame(self, corner_radius=10)
         self.scrollable_frame.pack(side="top", fill="both", expand=True, padx=20, pady=4)
 
         self.log_text = ctk.CTkTextbox(self, height=100, state="disabled", font=("Consolas", 12))

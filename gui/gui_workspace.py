@@ -59,6 +59,8 @@ class WorkspaceMixin:
             w._lift_handles()
             placed.append(w)
 
+        if hasattr(self.scrollable_frame, "cancel_pending_scroll"):
+            self.scrollable_frame.cancel_pending_scroll()
         placed[-1]._update_canvas_height(allow_shrink=True)
         p_canvas = placed[-1]._get_workspace_canvas()
         if p_canvas is not None and p_canvas.winfo_exists():
@@ -139,6 +141,8 @@ class WorkspaceMixin:
             self.scrollable_frame._tile_spacer = None
             self.scrollable_frame._tile_spacer_h = 0
 
+        if hasattr(self.scrollable_frame, "cancel_pending_scroll"):
+            self.scrollable_frame.cancel_pending_scroll()
         p_canvas = getattr(self.scrollable_frame, "_parent_canvas", None)
         if p_canvas is not None and p_canvas.winfo_exists():
             vp_h = max(100, p_canvas.winfo_height())
