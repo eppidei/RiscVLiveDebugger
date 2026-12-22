@@ -176,14 +176,14 @@ class ReadMonitorBitfieldsMixin:
         if self._last_raw_val is not None and self.show_bitfields.get():
             self._update_bitfield_labels(self._last_raw_val)
 
-    def _format_bitfield_slice(self, bf_val: int, width: int) -> str:
-        bf_fmt = self.bf_display_fmt.get()
-        if bf_fmt == "Dec":
+    def _format_bitfield_slice(self, bf_val: int, width: int, bf_fmt: str = None) -> str:
+        eff_fmt = bf_fmt if bf_fmt in ("Dec", "Hex", "Bin", "Dec+Hex") else self.bf_display_fmt.get()
+        if eff_fmt == "Dec":
             return str(bf_val)
-        if bf_fmt == "Hex":
+        if eff_fmt == "Hex":
             nibbles = max(1, (width + 3) // 4)
             return f"0x{bf_val:0{nibbles}X}"
-        if bf_fmt == "Bin":
+        if eff_fmt == "Bin":
             return format_monitor_word(bf_val, bits=width, is_signed=False, fmt="Bin", group_bin=True)
         # Default "Dec+Hex"
         return f"{bf_val}" if width == 1 else f"{bf_val} (0x{bf_val:X})"

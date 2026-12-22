@@ -20,6 +20,8 @@ from core.symbol_safety import (
     _get_allowed_var_tables,
     _iter_struct_members,
     classify_symbol_safety,
+    get_safety_legend_items,
+    get_safety_legend_text,
     infer_widget_access_role,
     resolve_ast_type_and_quals,
     validate_symbol_input,
@@ -54,6 +56,8 @@ class SymbolAutocomplete:
         allow_empty_when=None,
         elem_bytes_getter=None,
         access_role: str = None,
+        custom_validator=None,
+        custom_candidates_getter=None,
         on_validation_changed=None,
         on_commit=None,
     ):
@@ -68,6 +72,8 @@ class SymbolAutocomplete:
         self.allow_empty_when = allow_empty_when
         self.elem_bytes_getter = elem_bytes_getter
         self.access_role = infer_widget_access_role(owner_widget, access_role)
+        self.custom_validator = custom_validator
+        self.custom_candidates_getter = custom_candidates_getter
         self.on_validation_changed = on_validation_changed
         self.on_commit = on_commit
 
@@ -154,16 +160,26 @@ class SymbolAutocomplete:
         if self._cleaned_up or not self.entry.winfo_exists():
             return False
 
-        ok, reason, info = validate_symbol_input(
-            self.textvariable.get(),
-            self.app,
-            mode=self.mode,
-            allow_raw_hex=self.allow_raw_hex,
-            allow_aggregate_base=self.allow_aggregate_base,
-            allow_empty=self._is_empty_allowed(),
-            elem_bytes=self._get_elem_bytes(),
-            access_role=self.access_role,
-        )
+        custom_res = None
+        if callable(self.custom_validator):
+            try:
+                custom_res = self.custom_validator(self.textvariable.get())
+            except Exception:
+                custom_res = None
+
+        if custom_res is not None:
+            ok, reason, info = custom_res
+        else:
+            ok, reason, info = validate_symbol_input(
+                self.textvariable.get(),
+                self.app,
+                mode=self.mode,
+                allow_raw_hex=self.allow_raw_hex,
+                allow_aggregate_base=self.allow_aggregate_base,
+                allow_empty=self._is_empty_allowed(),
+                elem_bytes=self._get_elem_bytes(),
+                access_role=self.access_role,
+            )
         self.is_valid = ok
         self.validation_reason = reason
         self.last_plan = info
@@ -180,19 +196,20 @@ class SymbolAutocomplete:
         else:
             self.entry.configure(border_color="#2E7D32", border_width=2)
 
-        # 2. Rich tooltip with good-to-know volatile/cache explanation + color legend
+        # 2. Rich tooltip with role-aware volatile/cache explanation + color legend
         if self._tip_obj is not None:
+            leg_txt = get_safety_legend_text(self.access_role)
             if ok:
                 adv_line = f"\n● {safety['advisory']}" if safety and safety.get("advisory") else ""
                 self._tip_obj.text = (
                     f"✔ {reason}{adv_line}\n"
-                    f"{SAFETY_LEGEND_TEXT}\n"
+                    f"{leg_txt}\n"
                     "(Click or press ↓ to browse color-coded symbols)"
                 )
             else:
                 self._tip_obj.text = (
                     f"✖ LOCKED — {reason}\n"
-                    f"{SAFETY_LEGEND_TEXT}\n"
+                    f"{leg_txt}\n"
                     "Select a loaded symbol from autocomplete (press ↓) or enter a 0x hex address."
                 )
 
@@ -289,8 +306,17 @@ class SymbolAutocomplete:
             if idx_res[1]:
                 return idx_res
 
-        # C: Top-Level RAM Variable Completion
+        # C: Top-Level RAM Variable Completion (+ optional custom tokens such as internal CH1..CH4)
+        extra_cands = []
+        if callable(self.custom_candidates_getter):
+            try:
+                extra_cands = list(self.custom_candidates_getter(raw) or [])
+            except Exception:
+                extra_cands = []
+
         if not allowed_vars:
+            if extra_cands:
+                return "Internal Channels (no .elf/.map symbols loaded) — ↑↓ • Tab/Enter", extra_cands
             return "No .elf/.map symbols loaded (raw 0x hex allowed)", []
 
         ql = raw.lower()
@@ -334,7 +360,7 @@ class SymbolAutocomplete:
 
         if not pre_matched and show_all_fallback and not ql.startswith("0x"):
             fallback_syms.sort(key=lambda x: x[0])
-            cands = []
+            cands = list(extra_cands)
             for _, sym_k, addr_k in fallback_syms:
                 cands.extend(_expand_sym(sym_k, addr_k))
                 if len(cands) >= self.MAX_POPUP_ITEMS:
@@ -342,8 +368,8 @@ class SymbolAutocomplete:
             return f"RAM Variables ({len(allowed_vars)} loaded) — ↑↓ • Tab/Enter", cands[: self.MAX_POPUP_ITEMS]
 
         pre_matched.sort(key=lambda x: (x[0], len(x[1]), x[1]))
-        total_matches = len(pre_matched)
-        cands = []
+        total_matches = len(pre_matched) + len(extra_cands)
+        cands = list(extra_cands)
         for _, _, sym_k, addr_k in pre_matched:
             cands.extend(_expand_sym(sym_k, addr_k))
             if len(cands) >= self.MAX_POPUP_ITEMS:
@@ -686,10 +712,10 @@ class SymbolAutocomplete:
         lb.pack(side="left", fill="both", expand=True, padx=(4, 0), pady=2)
         sb.pack(side="right", fill="y", padx=2, pady=2)
 
-        # Embedded 4-Color Advisory Legend Footer
+        # Embedded Role-Aware Advisory Legend Footer
         leg_bar = tk.Frame(outer, bg="#0E1318", bd=0, highlightthickness=0)
         leg_bar.pack(fill="x")
-        for lbl_txt, swatch_col in SAFETY_LEGEND_ITEMS:
+        for lbl_txt, swatch_col in get_safety_legend_items(self.access_role):
             tk.Label(
                 leg_bar,
                 text=lbl_txt,

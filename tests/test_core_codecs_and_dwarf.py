@@ -33,6 +33,13 @@ from core.ocd_backend import (
     parse_ocd_scalar_word,
 )
 from core.softconsole_launch import parse_softconsole_launch_file
+from core.symbol_safety import (
+    COLOR_ADVISORY,
+    COLOR_SAFE,
+    get_safety_legend_items,
+    infer_widget_access_role,
+    validate_symbol_input,
+)
 from core.waveform_analysis import analyze_waveform_series, unwrap_ring_buffer
 from mcp_stack.mcp_support import encode_value_to_raw
 from widgets.widgets_base import decode_ocd_word, format_monitor_word
@@ -224,6 +231,91 @@ class TestCoreCodecsAndDwarf(unittest.TestCase):
         )
         self.assertAlmostEqual(report["spectral"]["dominant_freq_hz"], 50.0, delta=4.5)
         self.assertTrue(report["spec_verdict"]["passed"], report["spec_verdict"])
+
+    def test_role_aware_symbol_safety_advisories(self):
+        class _DummyOwner:
+            def __init__(self, cls_name: str):
+                self.__class__ = type(cls_name, (), {})
+
+        self.assertEqual(infer_widget_access_role(_DummyOwner("BreakOnVarWidget")), "watchpoint")
+        self.assertEqual(infer_widget_access_role(_DummyOwner("VarSlider")), "write")
+        self.assertEqual(infer_widget_access_role(_DummyOwner("MemBlockPlotter")), "block_read")
+        self.assertEqual(infer_widget_access_role(_DummyOwner("MemFileLoader")), "block_write")
+        self.assertEqual(infer_widget_access_role(_DummyOwner("ReadMonitor")), "read")
+        self.assertEqual(infer_widget_access_role(None, "halted_watch"), "halted_watch")
+
+        # Halted watchlist legend should not include an Amber volatile warning swatch
+        halted_swatches = [col for _txt, col in get_safety_legend_items("halted_watch")]
+        self.assertIn(COLOR_SAFE, halted_swatches)
+        self.assertNotIn(COLOR_ADVISORY, halted_swatches)
+        self.assertIn(COLOR_ADVISORY, [col for _txt, col in get_safety_legend_items("watchpoint")])
+
+        class _FakeApp:
+            func_symbols = {}
+            var_symbols = {
+                "normal_rpm": "0x80001000",
+                "vol_target": "0x80001004",
+                "dma_hist": "0x60000000",
+            }
+            symbol_table = dict(var_symbols)
+            lst_table = {}
+            elf_info = {
+                "addr_size": 8,
+                "types": {
+                    1: {"kind": "base", "name": "uint32_t", "byte_size": 4, "signed": False, "is_float": False},
+                    2: {"kind": "qualifier", "qual": "volatile", "target": 1},
+                    3: {"kind": "array", "byte_size": 64, "target": 1, "dims": [16]},
+                },
+                "var_types": {
+                    "normal_rpm": 1,
+                    "vol_target": 2,
+                    "dma_hist": 3,
+                },
+                "var_sections": {
+                    "normal_rpm": ".bss",
+                    "vol_target": ".data",
+                    "dma_hist": ".uncached_lsram",
+                },
+                "data_sections": [
+                    {"name": ".data", "addr": 0x80001000, "size": 0x100, "flags": 0x3},
+                    {"name": ".uncached_lsram", "addr": 0x60000000, "size": 0x1000, "flags": 0x3},
+                ],
+            }
+
+        fapp = _FakeApp()
+
+        # 1. Halted breakpoint watchlist: non-volatile DWARF RAM variable is Green/safe as-is!
+        ok_hw, _r, info_hw = validate_symbol_input("normal_rpm", fapp, access_role="halted_watch")
+        self.assertTrue(ok_hw)
+        self.assertEqual(info_hw["safety"]["tier"], "safe")
+        self.assertEqual(info_hw["safety"]["color"], COLOR_SAFE)
+        self.assertIn("no 'volatile'", info_hw["safety"]["advisory"])
+
+        # 2. BreakOnVarWidget hardware watchpoint: distinguishes volatile LSU guarantee vs -O2 register caching
+        ok_wp_nv, _, info_wp_nv = validate_symbol_input("normal_rpm", fapp, access_role="watchpoint")
+        self.assertTrue(ok_wp_nv)
+        self.assertEqual(info_wp_nv["safety"]["tier"], "advisory")
+        self.assertIn("lw/sw", info_wp_nv["safety"]["advisory"])
+
+        ok_wp_v, _, info_wp_v = validate_symbol_input("vol_target", fapp, access_role="watchpoint")
+        self.assertTrue(ok_wp_v)
+        self.assertEqual(info_wp_v["safety"]["tier"], "safe")
+        self.assertEqual(info_wp_v["safety"]["short_tag"], "volatile (LSU hw-wp)")
+
+        # 3. Passive ReadMonitor vs Active VarSlider tuner advisories on non-volatile variable
+        _, _, info_rd = validate_symbol_input("normal_rpm", fapp, access_role="read")
+        self.assertIn("Works as-is when updated across normal functions or ISRs", info_rd["safety"]["advisory"])
+
+        _, _, info_wr = validate_symbol_input("normal_rpm", fapp, access_role="write")
+        self.assertIn("ignore live JTAG writes", info_wr["safety"]["advisory"])
+
+        # 4. Block DMA buffer in uncached LSRAM is Green/safe even without volatile
+        ok_blk, _, info_blk = validate_symbol_input(
+            "dma_hist", fapp, allow_aggregate_base=True, access_role="block_read"
+        )
+        self.assertTrue(ok_blk)
+        self.assertEqual(info_blk["safety"]["tier"], "safe")
+        self.assertEqual(info_blk["safety"]["short_tag"], "uncached")
 
 
 if __name__ == "__main__":

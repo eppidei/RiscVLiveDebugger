@@ -713,28 +713,33 @@ class BreakpointWatchlistMixin:
         for w in self.app.scrollable_frame.winfo_children():
             if w is self or isinstance(w, BreakpointWatchlistMixin) or not w.winfo_exists():
                 continue
-            cand = None
-            if hasattr(w, "var_name"):
-                cand = w.var_name.get().strip()
-            if not cand:
-                continue
-            if cand in self.var_rows:
-                if cand not in self.watched_vars:
+            cands = []
+            if hasattr(w, "get_active_var_names"):
+                cands = w.get_active_var_names()
+            elif hasattr(w, "var_name"):
+                v_s = w.var_name.get().strip()
+                if v_s:
+                    cands = [v_s]
+            for cand in cands:
+                if not cand:
+                    continue
+                if cand in self.var_rows:
+                    if cand not in self.watched_vars:
+                        self.watched_vars.add(cand)
+                        added.append(cand)
+                    continue
+                ok, _reason, info = validate_symbol_input(
+                    cand,
+                    self.app,
+                    mode="var_static",
+                    allow_raw_hex=True,
+                    allow_aggregate_base=False,
+                )
+                if ok and info and info.get("static_addr"):
+                    if cand not in self._custom_watch_exprs:
+                        self._custom_watch_exprs.append(cand)
                     self.watched_vars.add(cand)
                     added.append(cand)
-                continue
-            ok, _reason, info = validate_symbol_input(
-                cand,
-                self.app,
-                mode="var_static",
-                allow_raw_hex=True,
-                allow_aggregate_base=False,
-            )
-            if ok and info and info.get("static_addr"):
-                if cand not in self._custom_watch_exprs:
-                    self._custom_watch_exprs.append(cand)
-                self.watched_vars.add(cand)
-                added.append(cand)
 
         if added:
             self.populate_var_rows()

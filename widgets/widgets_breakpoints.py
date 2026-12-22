@@ -167,6 +167,8 @@ class BaseBreakpointWidget(BreakpointWatchlistMixin, BreakpointEngineMixin, Base
             "Optional Conditional Breakpoint (software-evaluated over JTAG on trigger hit):\n"
             "• Operators: == != < <= > >= && || ! & | ^ << >> + - * / % (and/or/not)\n"
             "• Variables: DWARF/.map globals, struct.field, arr[idx], ptr->field, *ptr, &sym\n"
+            "  (Evaluated while CPU is halted — standard non-volatile RAM globals work as-is at Func entries & Var hits;\n"
+            "   on a mid-loop -O2 Line BP where a value lives in a register, you can also check $a0..$s11 directly)\n"
             "• Raw Memory & Casts: *0x20002084, mem8/16/32/64(addr), int8..64(x), float32/64(x), abs(x)\n"
             "• CPU Registers & Pass Count: $a0..$a7, $t0..$t6, $s0..$s11, $sp, $ra, $pc, $hits\n"
             "• Real-Time Note: Each false hit briefly halts the CPU (~15–40 ms over USB JTAG) and auto-resumes.\n"
@@ -547,7 +549,7 @@ class BaseBreakpointWidget(BreakpointWatchlistMixin, BreakpointEngineMixin, Base
         self.row_fmt_combo.pack(side="right", padx=2, pady=2)
         ctk.CTkLabel(row_bar, text="Row:", font=("Consolas", 10), text_color="#90A4AE").pack(side="right", padx=1)
 
-        # Autocomplete on '+ var / struct.field / arr[i]' quick-add entry (isolated from tile border)
+        # Autocomplete on '+ var / struct.field / arr[i]' quick-add entry (halted inspection — no volatile nag)
         self.add_watch_ctrl = SymbolAutocomplete(
             entry=self.add_watch_entry,
             textvariable=self.add_watch_var,
@@ -557,6 +559,7 @@ class BaseBreakpointWidget(BreakpointWatchlistMixin, BreakpointEngineMixin, Base
             allow_raw_hex=True,
             allow_aggregate_base=False,
             allow_empty_when=lambda: True,
+            access_role="halted_watch",
             on_commit=self._on_add_watch_committed,
         )
 
