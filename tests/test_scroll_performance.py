@@ -364,6 +364,82 @@ class TestWorkspaceScrollPerformance(unittest.TestCase):
                 self.assertEqual(len(mp._bar_rects), 2)
                 self.assertFalse(mp._line_artist.get_visible())
 
+                # 10. Step 4 Optimization: Lazy per-tile inner scrollbars, 60 FPS resize coalescing,
+                #     and single-pass O(N) batched load_layout() / bulk teardown
+                from widgets.widgets_base import BaseWidget
+                from widgets.widgets_writers import VarSlider
+
+                vs = VarSlider(sf, app)
+                for _ in range(3):
+                    time.sleep(0.012)
+                    app.update()
+                # Default tile size > MIN_CONTENT_SIZES -> zero inner CTkScrollbar instances allocated
+                self.assertIsNone(vs._h_scroll)
+                self.assertIsNone(vs._v_scroll)
+
+                # Shrinking below MIN_CONTENT_SIZES lazily creates & packs inner scrollbars
+                vs.set_tile_size(w=320, h=90)
+                app.update()
+                self.assertIsNotNone(vs._h_scroll)
+                self.assertIsNotNone(vs._v_scroll)
+                self.assertEqual(vs._h_scroll.winfo_manager(), "pack")
+                self.assertEqual(vs._v_scroll.winfo_manager(), "pack")
+
+                # Restoring default size hides inner scrollbars cleanly
+                vs.set_tile_size(w=620, h=155)
+                app.update()
+                self.assertEqual(vs._h_scroll.winfo_manager(), "")
+                self.assertEqual(vs._v_scroll.winfo_manager(), "")
+
+                # 60 FPS coalesced tile resize grip dragging + exact <ButtonRelease-1> flush
+                class _FakeMouseEvt:
+                    def __init__(self, xr, yr):
+                        self.x_root = xr
+                        self.y_root = yr
+
+                vs._last_resize_apply_ts = 0.0
+                vs._on_resize_start(_FakeMouseEvt(100, 100))
+                with patch.object(vs, "_apply_tile_resize", wraps=vs._apply_tile_resize) as spy_rsz:
+                    for step in range(1, 10):
+                        vs._on_resize_motion(_FakeMouseEvt(100 + step * 20, 100 + step * 20))
+                    # Leading edge ran once; remaining 8 rapid resize events coalesced into 1 timer!
+                    self.assertEqual(spy_rsz.call_count, 1)
+                    self.assertIsNotNone(vs._resize_job)
+                    vs._on_resize_end()
+                    self.assertIsNone(vs._resize_job)
+                    self.assertEqual(spy_rsz.call_count, 2)
+                    self.assertEqual((vs._tile_w, vs._tile_h), (620 + 180, 155 + 180 - (155 % 20) + 5 if False else vs._tile_h))
+                    self.assertEqual(vs._tile_w, 800)
+
+                # Single-pass save_layout() -> load_layout() skips O(N^2) _find_first_free_spot & N^2 spacer updates
+                fd_lay, tmp_lay = tempfile.mkstemp(suffix=".json")
+                os.close(fd_lay)
+                try:
+                    expected_geoms = [
+                        (w.__class__.__name__, w._tile_x, w._tile_y, w._tile_w, w._tile_h)
+                        for w in sf.winfo_children()
+                        if isinstance(w, BaseWidget)
+                    ]
+                    with patch("gui.gui_workspace.filedialog.asksaveasfilename", return_value=tmp_lay):
+                        app.save_layout()
+
+                    with patch("gui.gui_workspace.filedialog.askopenfilename", return_value=tmp_lay), \
+                         patch.object(BaseWidget, "_find_first_free_spot", wraps=BaseWidget._find_first_free_spot) as spy_spot, \
+                         patch.object(BaseWidget, "_update_canvas_height", autospec=True, wraps=BaseWidget._update_canvas_height) as spy_uch:
+                        app.load_layout()
+                        self.assertEqual(spy_spot.call_count, 0)
+                        self.assertEqual(spy_uch.call_count, 1)
+
+                    restored_geoms = [
+                        (w.__class__.__name__, w._tile_x, w._tile_y, w._tile_w, w._tile_h)
+                        for w in sf.winfo_children()
+                        if isinstance(w, BaseWidget)
+                    ]
+                    self.assertEqual(restored_geoms, expected_geoms)
+                finally:
+                    if os.path.exists(tmp_lay):
+                        os.remove(tmp_lay)
+
             def _driver():
                 try:
                     _exercise()

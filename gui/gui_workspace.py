@@ -133,9 +133,13 @@ class WorkspaceMixin:
                 except Exception:
                     pass
 
-        # 2. Destroy all workspace widgets and reset canvas scroll region to top
-        for widget in list(self.scrollable_frame.winfo_children()):
-            widget.destroy()
+        # 2. Destroy all workspace widgets in one bulk pass and reset canvas scroll region to top
+        self.scrollable_frame._bulk_destroying = True
+        try:
+            for widget in list(self.scrollable_frame.winfo_children()):
+                widget.destroy()
+        finally:
+            self.scrollable_frame._bulk_destroying = False
 
         if hasattr(self.scrollable_frame, "_tile_spacer"):
             self.scrollable_frame._tile_spacer = None
@@ -237,13 +241,17 @@ class WorkspaceMixin:
             if getattr(self, "detached_context", None) and isinstance(self.detached_context, dict):
                 self.detached_context["armed_bps"] = []
 
-            for widget in list(self.scrollable_frame.winfo_children()):
-                if getattr(widget, "fig", None) is not None:
-                    try:
-                        widget.fig.clear()
-                    except Exception:
-                        pass
-                widget.destroy()
+            self.scrollable_frame._bulk_destroying = True
+            try:
+                for widget in list(self.scrollable_frame.winfo_children()):
+                    if getattr(widget, "fig", None) is not None:
+                        try:
+                            widget.fig.clear()
+                        except Exception:
+                            pass
+                    widget.destroy()
+            finally:
+                self.scrollable_frame._bulk_destroying = False
             if hasattr(self.scrollable_frame, "_tile_spacer"):
                 self.scrollable_frame._tile_spacer = None
                 self.scrollable_frame._tile_spacer_h = 0
@@ -258,18 +266,26 @@ class WorkspaceMixin:
                             pass
                 threading.Thread(target=_disarm_replaced_hw, daemon=True).start()
 
-            loaded_count = 0
-            for state in layout_data:
-                w_type = state.get("widget_type")
-                cls = widget_factory.get(w_type)
-                if cls:
-                    new_w = cls(self.scrollable_frame, self)
-                    new_w._adopt_children_into_viewport()
-                    new_w.set_state(state)
-                    new_w.set_geometry_state(state)
-                    loaded_count += 1
-                else:
-                    self.log_msg(f"Warning: Unknown widget_type '{w_type}' skipped.")
+            loaded_tiles = []
+            self.scrollable_frame._bulk_loading = True
+            try:
+                for state in layout_data:
+                    w_type = state.get("widget_type")
+                    cls = widget_factory.get(w_type)
+                    if cls:
+                        new_w = cls(self.scrollable_frame, self)
+                        new_w._adopt_children_into_viewport()
+                        new_w.set_state(state)
+                        new_w.set_geometry_state(state)
+                        loaded_tiles.append(new_w)
+                    else:
+                        self.log_msg(f"Warning: Unknown widget_type '{w_type}' skipped.")
+            finally:
+                self.scrollable_frame._bulk_loading = False
+
+            if loaded_tiles:
+                loaded_tiles[-1]._update_canvas_height(allow_shrink=True)
+            loaded_count = len(loaded_tiles)
 
             self.log_msg(f"Layout loaded successfully ({loaded_count} widgets) <- {os.path.basename(filepath)}")
         except Exception as e:

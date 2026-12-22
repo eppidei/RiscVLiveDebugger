@@ -2,6 +2,7 @@
 import math
 import struct
 import threading
+import time
 import tkinter as tk
 import customtkinter as ctk
 
@@ -181,6 +182,9 @@ class BaseWidget(ctk.CTkFrame):
         self._resize_start_y = 0
         self._resize_start_w = self._tile_w
         self._resize_start_h = self._tile_h
+        self._pending_resize_size = None
+        self._resize_job = None
+        self._last_resize_apply_ts = 0.0
 
         self._symbol_controllers = []
         self._plot_draw_dirty = False
@@ -368,22 +372,9 @@ class BaseWidget(ctk.CTkFrame):
             highlightthickness=0,
             bd=0,
         )
-        self._h_scroll = ctk.CTkScrollbar(
-            self._vp_container,
-            orientation="horizontal",
-            height=12,
-            command=self._vp_canvas.xview,
-        )
-        self._v_scroll = ctk.CTkScrollbar(
-            self._vp_container,
-            orientation="vertical",
-            width=12,
-            command=self._vp_canvas.yview,
-        )
-        self._vp_canvas.configure(
-            xscrollcommand=self._h_scroll.set,
-            yscrollcommand=self._v_scroll.set,
-        )
+        # Inner tile scrollbars are created lazily only when a tile is resized smaller than MIN_CONTENT_SIZES
+        self._h_scroll = None
+        self._v_scroll = None
 
         self._vp_canvas.pack(side="left", fill="both", expand=True)
 
@@ -414,8 +405,30 @@ class BaseWidget(ctk.CTkFrame):
         finally:
             self._ctx_menu.grab_release()
 
+    def _ensure_h_scrollbar(self):
+        if self._h_scroll is None:
+            self._h_scroll = ctk.CTkScrollbar(
+                self._vp_container,
+                orientation="horizontal",
+                height=12,
+                command=self._vp_canvas.xview,
+            )
+            self._vp_canvas.configure(xscrollcommand=self._h_scroll.set)
+        return self._h_scroll
+
+    def _ensure_v_scrollbar(self):
+        if self._v_scroll is None:
+            self._v_scroll = ctk.CTkScrollbar(
+                self._vp_container,
+                orientation="vertical",
+                width=12,
+                command=self._vp_canvas.yview,
+            )
+            self._vp_canvas.configure(yscrollcommand=self._v_scroll.set)
+        return self._v_scroll
+
     def _on_tile_mousewheel(self, event):
-        if self._v_scroll.winfo_manager() and self.winfo_exists():
+        if self._v_scroll is not None and self._v_scroll.winfo_manager() and self.winfo_exists():
             self._hide_symbol_popups()
             self._vp_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
             return "break"
@@ -473,15 +486,19 @@ class BaseWidget(ctk.CTkFrame):
             avail_w = max(1, cont_w - (sb_px if need_v else 0))
             avail_h = max(1, cont_h - (sb_px if need_h else 0))
 
-            if need_h and not self._h_scroll.winfo_manager():
-                self._h_scroll.pack(side="bottom", fill="x", before=self._vp_canvas)
-            elif not need_h and self._h_scroll.winfo_manager():
+            if need_h:
+                sb_h = self._ensure_h_scrollbar()
+                if not sb_h.winfo_manager():
+                    sb_h.pack(side="bottom", fill="x", before=self._vp_canvas)
+            elif self._h_scroll is not None and self._h_scroll.winfo_manager():
                 self._h_scroll.pack_forget()
                 self._vp_canvas.xview_moveto(0.0)
 
-            if need_v and not self._v_scroll.winfo_manager():
-                self._v_scroll.pack(side="right", fill="y", before=self._vp_canvas)
-            elif not need_v and self._v_scroll.winfo_manager():
+            if need_v:
+                sb_v = self._ensure_v_scrollbar()
+                if not sb_v.winfo_manager():
+                    sb_v.pack(side="right", fill="y", before=self._vp_canvas)
+            elif self._v_scroll is not None and self._v_scroll.winfo_manager():
                 self._v_scroll.pack_forget()
                 self._vp_canvas.yview_moveto(0.0)
 
@@ -600,17 +617,21 @@ class BaseWidget(ctk.CTkFrame):
             self.pack_propagate(False)
             self.grid_propagate(False)
 
-            siblings = [
-                w for w in self.master.winfo_children()
-                if isinstance(w, BaseWidget) and w is not self and w.winfo_exists()
-            ]
-            self._tile_x, self._tile_y = self._find_first_free_spot(siblings)
-
-            self.place(x=self._tile_x, y=self._tile_y)
-            self._install_drag_and_resize_handles()
-            self._update_canvas_height(allow_shrink=True)
-            self.after(15, self._adopt_children_into_viewport)
-            self.after(35, self._reveal_spawned_tile)
+            bulk_loading = bool(getattr(self.master, "_bulk_loading", False))
+            if not bulk_loading:
+                siblings = [
+                    w for w in self.master.winfo_children()
+                    if isinstance(w, BaseWidget) and w is not self and w.winfo_exists()
+                ]
+                self._tile_x, self._tile_y = self._find_first_free_spot(siblings)
+                self.place(x=self._tile_x, y=self._tile_y)
+                self._install_drag_and_resize_handles()
+                self._update_canvas_height(allow_shrink=True)
+                self.after(15, self._adopt_children_into_viewport)
+                self.after(35, self._reveal_spawned_tile)
+            else:
+                self._auto_scroll_on_spawn = False
+                self._install_drag_and_resize_handles()
             return
 
         super().pack(*args, **kwargs)
@@ -645,6 +666,7 @@ class BaseWidget(ctk.CTkFrame):
         self.resize_grip.place(relx=1.0, rely=1.0, x=-2, y=-2, anchor="se")
         self.resize_grip.bind("<ButtonPress-1>", self._on_resize_start)
         self.resize_grip.bind("<B1-Motion>", self._on_resize_motion)
+        self.resize_grip.bind("<ButtonRelease-1>", self._on_resize_end)
 
         self.after(25, self._lift_handles)
 
@@ -788,11 +810,17 @@ class BaseWidget(ctk.CTkFrame):
         self._resize_start_w = self._tile_w
         self._resize_start_h = self._tile_h
 
-    def _on_resize_motion(self, event):
-        dx = self._unscale_px(event.x_root - self._resize_start_x)
-        dy = self._unscale_px(event.y_root - self._resize_start_y)
-        new_w = max(200, round((self._resize_start_w + dx) / self.GRID_SNAP) * self.GRID_SNAP)
-        new_h = max(80, round((self._resize_start_h + dy) / self.GRID_SNAP) * self.GRID_SNAP)
+    def _cancel_resize_job(self):
+        if self._resize_job is not None:
+            try:
+                self.after_cancel(self._resize_job)
+            except Exception:
+                pass
+            self._resize_job = None
+
+    def _apply_tile_resize(self, new_w: int, new_h: int):
+        if not self.winfo_exists():
+            return
         if new_w != self._tile_w or new_h != self._tile_h:
             self._tile_w = int(new_w)
             self._tile_h = int(new_h)
@@ -801,6 +829,40 @@ class BaseWidget(ctk.CTkFrame):
             self._check_orientation()
             self._on_viewport_configure()
             self._update_canvas_height(allow_shrink=True)
+        self._last_resize_apply_ts = time.perf_counter()
+
+    def _flush_pending_resize(self):
+        self._resize_job = None
+        target = self._pending_resize_size
+        self._pending_resize_size = None
+        if target is not None:
+            self._apply_tile_resize(target[0], target[1])
+
+    def _on_resize_motion(self, event):
+        dx = self._unscale_px(event.x_root - self._resize_start_x)
+        dy = self._unscale_px(event.y_root - self._resize_start_y)
+        new_w = int(max(200, round((self._resize_start_w + dx) / self.GRID_SNAP) * self.GRID_SNAP))
+        new_h = int(max(80, round((self._resize_start_h + dy) / self.GRID_SNAP) * self.GRID_SNAP))
+        cur_target = self._pending_resize_size or (self._tile_w, self._tile_h)
+        if (new_w, new_h) == cur_target:
+            return
+
+        self._pending_resize_size = (new_w, new_h)
+        now = time.perf_counter()
+        if self._resize_job is None:
+            if (now - self._last_resize_apply_ts) >= 0.016:
+                self._flush_pending_resize()
+            else:
+                rem_ms = max(1, int(round((0.016 - (now - self._last_resize_apply_ts)) * 1000.0)))
+                self._resize_job = self.after(rem_ms, self._flush_pending_resize)
+
+    def _on_resize_end(self, _event=None):
+        self._cancel_resize_job()
+        if self._pending_resize_size is not None:
+            target = self._pending_resize_size
+            self._pending_resize_size = None
+            self._apply_tile_resize(target[0], target[1])
+        self.flush_deferred_plot_draw()
 
     def set_tile_size(self, w=None, h=None):
         if w is not None:
@@ -873,6 +935,8 @@ class BaseWidget(ctk.CTkFrame):
     def destroy(self):
         self._is_dragging = False
         self._stop_auto_scroll()
+        self._cancel_resize_job()
+        self._pending_resize_size = None
         for ctrl in list(self._symbol_controllers):
             if hasattr(ctrl, "cleanup"):
                 try:
@@ -888,7 +952,11 @@ class BaseWidget(ctk.CTkFrame):
 
         master = self.master
         super().destroy()
-        if master is not None and master.winfo_exists():
+        if (
+            master is not None
+            and master.winfo_exists()
+            and not getattr(master, "_bulk_destroying", False)
+        ):
             remaining = [w for w in master.winfo_children() if isinstance(w, BaseWidget) and w.winfo_exists()]
             if remaining:
                 remaining[0]._update_canvas_height(allow_shrink=True)
@@ -909,9 +977,17 @@ class BaseWidget(ctk.CTkFrame):
     def set_geometry_state(self, state):
         # Suppress spawn auto-scroll when restoring layouts from JSON
         self._auto_scroll_on_spawn = False
+        bulk_loading = bool(getattr(self.master, "_bulk_loading", False))
         if "x" in state and "y" in state:
             self._tile_x = int(state["x"])
             self._tile_y = int(state["y"])
+            self.place(x=self._tile_x, y=self._tile_y)
+        elif bulk_loading:
+            siblings = [
+                w for w in self.master.winfo_children()
+                if isinstance(w, BaseWidget) and w is not self and w.winfo_exists()
+            ]
+            self._tile_x, self._tile_y = self._find_first_free_spot(siblings)
             self.place(x=self._tile_x, y=self._tile_y)
         if "w" in state and "h" in state:
             self._tile_w = int(state["w"])
@@ -919,7 +995,8 @@ class BaseWidget(ctk.CTkFrame):
             self.configure(width=self._tile_w, height=self._tile_h)
         self._lift_handles()
         self._check_orientation()
-        self._update_canvas_height(allow_shrink=True)
+        if not bulk_loading:
+            self._update_canvas_height(allow_shrink=True)
         self.after(20, self._on_viewport_configure)
 
     def _get_elem_bytes(self) -> int:
